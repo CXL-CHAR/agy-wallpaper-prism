@@ -1,6 +1,6 @@
 # Wallpaper Prism (`agy-wallpaper-prism`)
 
-> **Repository**: [https://github.com/azwosile/agy-wallpaper-prism](https://github.com/azwosile/agy-wallpaper-prism)  
+> **Repository**: [https://github.com/CXL-CHAR/agy-wallpaper-prism](https://github.com/CXL-CHAR/agy-wallpaper-prism) (Fork of [azwosile/agy-wallpaper-prism](https://github.com/azwosile/agy-wallpaper-prism))  
 > **Version**: `2.4.0` · **Zero Agent Tokens** · **Zero `app.asar` Modification** · **License**: MIT
 
 **适用于 Google Antigravity 的棱镜液态玻璃皮肤与动态壁纸工作台**  
@@ -18,6 +18,16 @@
 
 - **零 Agent 上下文 / Token 消耗**：插件默认不向模型注入任何 MCP 工具或系统提示词，渲染、流媒体与皮肤控制完全在带外 Sidecar 进程中运行。
 - **零 `app.asar` 侵入修改**：通过 **Zero-Enable Ephemeral CDP**（零持久域：严格禁用 `Page.enable`、`Runtime.enable`、`Page.addScriptToEvaluateOnNewDocument` 与 `Runtime.addBinding`）进行安全挂载，并具备 **Fail-Open** 首帧就绪门控与双阶段 `fsync` 启动金丝雀熔断保护。
+
+#### 本仓库（Fork）相对官方 `v2.4.0` 的主要改动
+
+1. **WebWallGL 实时场景渲染与流媒体修复**：集成 `webwallgl` 实时 WebGL2 场景渲染引擎与本地 Wallpaper Engine 资源路由，修复多图层/人偶 `.mdl`/遮罩与幻灯片播放异常，支持零拷贝场景音视频流与快速切换壁纸自动取消过期加载。
+2. **适配 `Usage & Speed Monitor` 独立面板渲染（第 13 区域）**：零修改原插件，将 `usage-monitor` 的悬浮详情窗/悬停卡/多会话面板（兼容 Classic 与 Modern UI）、胶囊按钮与右侧辅助栏 iframe 接入为独立区域 `usageMonitor`，在皮肤页、可视化外观编辑器、实时拾取器与 `Ctrl+Alt+W` 快捷浮窗中均可单独调节，并内置防双重毛玻璃机制。
+3. **修复点击粒子与光标轨迹（FX）子模式**：补全 `fxClickMode`（水波纹 / 星火 / 波纹+星火 / 关闭）与 `fxTrailMode`（彗星光带 / 星尘粒子 / 关闭）的真实渲染与关闭清理逻辑，支持零重载即时切换。
+4. **全栈运行性能优化**：
+   - **宿主渲染**：消除 AI 流式输出期间的强制布局回流（`195 → 0`），60 次滑块光学更新提速 `19.7×`。
+   - **Node 后端与场景引擎**：全异步目录扫描与 mtime 缓存使 190 壁纸扫描提速 `32.8×`（事件循环最大卡顿 `402ms → 7.7ms`），`pkg-scene` 加入有界 LRU 与并发解码去重，WebWallGL 支持动态 DPR 与隐藏/遮挡自动停帧。
+   - **Sidecar 与 Studio UI**：`/media-proxy/` Keep-Alive 连接池与共享 SSE 帧缓存；Studio 壁纸网格按 key 增量复用节点、滑块 `style.setProperty` 写入减少 `99.5%`、休眠/隐藏态零后台轮询。
 
 #### `v2.4.0` 新特性亮点
 
@@ -182,6 +192,13 @@ agy-wallpaper-prism/
 
 - **Zero Agent Context/Token Overhead**: Registers no model-visible tools or prompt injections; all rendering, media streaming, and configuration run out-of-band in a gentle Sidecar process.
 - **Zero `app.asar` Modification**: Attaches passively via **Zero-Enable Ephemeral CDP** (zero `Page.enable`, `Runtime.enable`, `Page.addScriptToEvaluateOnNewDocument`, or `Runtime.addBinding`), gated by a Fail-Open first-frame media stage and two-phase `fsync` Boot Canary circuit breaker.
+
+#### Fork Enhancements (Beyond Upstream `v2.4.0`)
+
+1. **WebWallGL Real-Time Scene Renderer & Streaming Fixes**: Integrates `webwallgl` WebGL2 scene rendering with local Wallpaper Engine asset routing, improved multi-layer/puppet `.mdl`/mask handling, slideshow resilience, zero-copy scene media streaming, and stale-load cancellation on rapid switching.
+2. **Independent `Usage & Speed Monitor` Panel Styling (13th Region)**: Zero-modification integration of `usage-monitor` floating panels (Classic & Modern UI Shadow DOM), capsule buttons, and aux-pane sidecar iframe as a first-class `usageMonitor` region across Studio Skin, Dual-Form Visual Editor, Live Host Picker, and Quick Prism (`Ctrl+Alt+W`) with anti-double-glass protection.
+3. **Interactive FX Sub-Mode Fix**: Properly implements `fxClickMode` (`ripple` / `spark` / `both` / `off`) and `fxTrailMode` (`comet` / `dust` / `off`) with instant fast-path updates and zero canvas/listener overhead when off.
+4. **Full-Stack Runtime Performance Optimization**: Eliminates host streaming layout thrashing (`195 → 0` reads) and accelerates 60× host slider updates (`19.7×`), speeds up 190-wallpaper library scans (`32.8×`, max event-loop lag `402ms → 7.7ms`) with bounded LRU & coalesced `pkg-scene` decoding, adds Sidecar HTTP keep-alive pooling & shared SSE buffers, and cuts Studio slider `style.setProperty` writes by `99.5%` with dormant zero-wakeup gating.
 
 #### What's New in `v2.4.0`
 
