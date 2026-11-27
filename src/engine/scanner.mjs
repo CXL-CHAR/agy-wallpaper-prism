@@ -37,13 +37,13 @@ import {
   parseWeProjectProperties,
   weColorToHex,
 } from './pkg-scene.mjs';
-import { probeMp4Metadata } from './mp4-vfs.mjs';
+import { probeVideoMetadata } from './mp4-vfs.mjs';
 
 export const WE_APP_ID = '431960';
 const DISCOVERY_TTL_MS = 60_000;
 const SCAN_CHUNK_SIZE = 12;
 const MAX_SLIDESHOW_FRAMES = 2000;
-const INVENTORY_CACHE_VERSION = 4;
+const INVENTORY_CACHE_VERSION = 5;
 const MAX_LOCAL_SCAN_DEPTH = 4;
 const MAX_LOCAL_ITEMS = 5000;
 const MAX_LOCAL_STAT_OPS = 25_000;
@@ -533,7 +533,136 @@ export function readWePlaylists(weInstallDir) {
   }
 }
 
-/** Lightweight header-only image dimension reader (`PNG`, `JPEG`, `GIF`, `WebP`). */
+function probeJpegDimensionsFd(fd, fileSize, initialBuf, initialLen) {
+  const MAX_SEGMENTS = 512;
+  const MAX_SCAN_BYTES = Math.min(fileSize, 16 * 1024 * 1024);
+  const scratch = Buffer.allocUnsafe(16);
+
+  const readAt = (pos, len) => {
+    if (pos < 0 || pos + len > fileSize) return null;
+    if (pos + len <= initialLen) {
+      return initialBuf.subarray(pos, pos + len);
+    }
+    const target = len <= scratch.length ? scratch : Buffer.allocUnsafe(len);
+    const got = readSync(fd, target, 0, len, pos);
+    return got === len ? target.subarray(0, len) : null;
+  };
+
+  let pos = 2;
+  for (let seg = 0; seg < MAX_SEGMENTS && pos + 4 <= MAX_SCAN_BYTES; seg += 1) {
+    // Advance to marker prefix 0xFF (skip padding bytes)
+    let hdr = readAt(pos, 2);
+    if (!hdr) break;
+    if (hdr[0] !== 0xff) {
+      pos += 1;
+      continue;
+    }
+    let marker = hdr[1];
+    while (marker === 0xff && pos + 2 < MAX_SCAN_BYTES) {
+      pos += 1;
+      hdr = readAt(pos, 2);
+      if (!hdr) return null;
+      marker = hdr[1];
+    }
+    if (marker === 0x00 || marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      pos += 2;
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) {
+      // EOI or SOS (entropy-coded scan data started)
+      break;
+    }
+    const lenBuf = readAt(pos + 2, 2);
+    if (!lenBuf) break;
+    const segLen = lenBuf.readUInt16BE(0);
+    if (segLen < 2 || pos + 2 + segLen > fileSize) break;
+    if (
+      (marker >= 0xc0 && marker <= 0xc3)
+      || (marker >= 0xc5 && marker <= 0xc7)
+      || (marker >= 0xc9 && marker <= 0xcb)
+      || (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      const sof = readAt(pos + 4, 5);
+      if (!sof) break;
+      const height = sof.readUInt16BE(1);
+      const width = sof.readUInt16BE(3);
+      if (width > 0 && height > 0) return { width, height };
+      break;
+    }
+    pos += 2 + segLen;
+  }
+  return null;
+}
+
+function probeAvifDimensionsBuf(buf, n) {
+  // Scan ISO BMFF `meta` -> `iprp` -> `ipco` -> `ispe` boxes within the header buffer
+  const findIspe = (start, end, depth = 0) => {
+    if (depth > 5) return null;
+    let best = null;
+    let off = start;
+    while (off + 8 <= end) {
+      const size32 = buf.readUInt32BE(off);
+      const type = buf.toString('latin1', off + 4, off + 8);
+      let header = 8;
+      let size = size32;
+      if (size32 === 1 && off + 16 <= end) {
+        const big = buf.readBigUInt64BE(off + 8);
+        if (big > BigInt(end - off)) break;
+        size = Number(big);
+        header = 16;
+      } else if (size32 === 0) {
+        size = end - off;
+      }
+      if (size < header || off + size > end) break;
+      const boxEnd = off + size;
+      if (type === 'ispe' && size >= header + 12) {
+        const w = buf.readUInt32BE(off + header + 4);
+        const h = buf.readUInt32BE(off + header + 8);
+        if (w > 0 && h > 0 && w <= 65536 && h <= 65536) {
+          if (!best || (w * h) > (best.width * best.height)) {
+            best = { width: w, height: h };
+          }
+        }
+      } else if (type === 'meta' && size > header + 4) {
+        const hit = findIspe(off + header + 4, boxEnd, depth + 1);
+        if (hit && (!best || (hit.width * hit.height) > (best.width * best.height))) best = hit;
+      } else if (type === 'iprp' || type === 'ipco') {
+        const hit = findIspe(off + header, boxEnd, depth + 1);
+        if (hit && (!best || (hit.width * hit.height) > (best.width * best.height))) best = hit;
+      }
+      off = boxEnd;
+    }
+    return best;
+  };
+  return findIspe(0, n, 0);
+}
+
+function probeSvgDimensionsBuf(buf, n) {
+  const text = buf.toString('utf8', 0, Math.min(n, 8192));
+  const svgMatch = text.match(/<svg\b[^>]*>/i);
+  if (!svgMatch) return null;
+  const tag = svgMatch[0];
+  const parsePx = (attrName) => {
+    const m = tag.match(new RegExp(`\\b${attrName}\\s*=\\s*["']\\s*([0-9]+(?:\\.[0-9]+)?)(?:px)?\\s*["']`, 'i'));
+    if (!m) return 0;
+    const v = Math.round(Number(m[1]));
+    return Number.isFinite(v) && v > 0 && v <= 65536 ? v : 0;
+  };
+  const attrW = parsePx('width');
+  const attrH = parsePx('height');
+  if (attrW > 0 && attrH > 0) return { width: attrW, height: attrH };
+  const vbMatch = tag.match(/\bviewBox\s*=\s*["']\s*[-+0-9.eE]+[,\s]+[-+0-9.eE]+[,\s]+([0-9.]+)[,\s]+([0-9.]+)\s*["']/i);
+  if (vbMatch) {
+    const w = Math.round(Number(vbMatch[1]));
+    const h = Math.round(Number(vbMatch[2]));
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 && w <= 65536 && h <= 65536) {
+      return { width: w, height: h };
+    }
+  }
+  return null;
+}
+
+/** Lightweight header-only image dimension reader (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`, `AVIF`, `SVG`). */
 export function probeImageDimensions(absPath) {
   let fd;
   try {
@@ -582,33 +711,42 @@ export function probeImageDimensions(absPath) {
       }
     }
 
-    // JPEG: FF D8 ... SOF0/SOF1/SOF2
-    if (buf[0] === 0xff && buf[1] === 0xd8) {
-      let off = 2;
-      while (off + 9 < n) {
-        if (buf[off] !== 0xff) { off += 1; continue; }
-        const marker = buf[off + 1];
-        if (marker === 0xff) { off += 1; continue; }
-        if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
-          off += 2;
-          continue;
-        }
-        const segLen = buf.readUInt16BE(off + 2);
-        if (segLen < 2 || off + 2 + segLen > n) break;
-        if (
-          (marker >= 0xc0 && marker <= 0xc3)
-          || (marker >= 0xc5 && marker <= 0xc7)
-          || (marker >= 0xc9 && marker <= 0xcb)
-          || (marker >= 0xcd && marker <= 0xcf)
-        ) {
-          const height = buf.readUInt16BE(off + 5);
-          const width = buf.readUInt16BE(off + 7);
-          if (width > 0 && height > 0) return { width, height };
-          break;
-        }
-        off += 2 + segLen;
+    // BMP: 'BM' + DIB header
+    if (buf[0] === 0x42 && buf[1] === 0x4d && n >= 26) {
+      const dibSize = buf.readUInt32LE(14);
+      let width = 0;
+      let height = 0;
+      if (dibSize === 12) {
+        width = buf.readUInt16LE(18);
+        height = buf.readUInt16LE(20);
+      } else if (dibSize >= 40) {
+        width = buf.readInt32LE(18);
+        height = Math.abs(buf.readInt32LE(22));
+      }
+      if (width > 0 && height > 0 && width <= 65536 && height <= 65536) return { width, height };
+    }
+
+    // AVIF / HEIF: ISO BMFF `ftyp` + `ispe`
+    if (n >= 24 && buf.toString('latin1', 4, 8) === 'ftyp') {
+      const brand = buf.toString('latin1', 8, 12);
+      if (brand === 'avif' || brand === 'avis' || brand === 'mif1' || brand === 'msf1' || brand === 'heic' || brand === 'heix') {
+        const dim = probeAvifDimensionsBuf(buf, n);
+        if (dim) return dim;
       }
     }
+
+    // JPEG: FF D8 ... SOF0..SOF15 (streams past large EXIF/XMP/ICC segments > 64 KiB)
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      const dim = probeJpegDimensionsFd(fd, st.size, buf, n);
+      if (dim) return dim;
+    }
+
+    // SVG: `<svg width="..." height="..." viewBox="...">`
+    if (extname(absPath).toLowerCase() === '.svg' || buf.toString('utf8', 0, Math.min(n, 256)).includes('<svg')) {
+      const dim = probeSvgDimensionsBuf(buf, n);
+      if (dim) return dim;
+    }
+
     return null;
   } catch {
     return null;
@@ -675,26 +813,34 @@ function findFirstAudioInDir(projectDir) {
 
 function collectPresetSlides(projectDir, projectObj) {
   const slides = [];
+  const presetVideos = [];
   const seen = new Set();
+  const seenVideos = new Set();
   const absProjectDir = resolve(projectDir);
   let realProjectRoot = absProjectDir;
   try { realProjectRoot = realpathSync(absProjectDir); } catch { /* ignore */ }
 
-  const pushAbsSlide = (absFile) => {
-    if (!absFile || slides.length >= MAX_SLIDESHOW_FRAMES || seen.has(absFile)) return;
-    if (!IMAGE_EXTS.has(extname(absFile).toLowerCase())) return;
-    seen.add(absFile);
-    slides.push(absFile);
+  const pushAbsMedia = (absFile, allowVideo = false) => {
+    if (!absFile) return;
+    const ext = extname(absFile).toLowerCase();
+    if (IMAGE_EXTS.has(ext)) {
+      if (slides.length >= MAX_SLIDESHOW_FRAMES || seen.has(absFile)) return;
+      seen.add(absFile);
+      slides.push(absFile);
+    } else if (allowVideo && VIDEO_EXTS.has(ext)) {
+      if (seenVideos.has(absFile)) return;
+      seenVideos.add(absFile);
+      presetVideos.push(absFile);
+    }
   };
 
   const pushSlide = (relPath) => {
-    if (slides.length >= MAX_SLIDESHOW_FRAMES) return;
     const abs = resolveFencedPath(projectDir, relPath);
     if (!abs) return;
     let st;
     try { st = statSync(abs); } catch { return; }
     if (st.isFile()) {
-      pushAbsSlide(abs);
+      pushAbsMedia(abs, true);
     }
   };
 
@@ -716,7 +862,7 @@ function collectPresetSlides(projectDir, projectObj) {
         if (lst.isDirectory()) {
           walkSlidesDir(real, depth + 1);
         } else if (lst.isFile()) {
-          pushAbsSlide(real);
+          pushAbsMedia(real, false);
         }
       } catch {
         continue;
@@ -756,6 +902,9 @@ function collectPresetSlides(projectDir, projectObj) {
     relative(realProjectRoot, a).split(sep).join('/'),
     relative(realProjectRoot, b).split(sep).join('/'),
   ));
+  if (presetVideos.length > 1) {
+    presetVideos.sort((a, b) => (safeStat(b)?.size || 0) - (safeStat(a)?.size || 0));
+  }
 
   let slideIntervalMs = 30_000;
   const rawTier = Number(
@@ -770,7 +919,23 @@ function collectPresetSlides(projectDir, projectObj) {
     slideIntervalMs = Math.min(86_400_000, Math.max(2000, Math.round(rawTier * 1000)));
   }
 
-  return { slides, slideIntervalMs };
+  return { slides, presetVideos, slideIntervalMs };
+}
+
+function probeBestSlideDimensions(slides) {
+  if (!Array.isArray(slides) || slides.length === 0) return null;
+  const nonPreview = slides.filter((s) => !/^preview\./i.test(basename(s)));
+  const candidates = (nonPreview.length > 0 ? nonPreview : slides).slice(0, 16);
+  let best = null;
+  for (const s of candidates) {
+    const dim = probeImageDimensions(s);
+    if (dim && dim.width > 0 && dim.height > 0) {
+      if (!best || (dim.width * dim.height) > (best.width * best.height)) {
+        best = dim;
+      }
+    }
+  }
+  return best;
 }
 
 export function computeInventoryScopeKey({ steamRoot = undefined, uploadDir = '', customFolders = [] } = {}) {
@@ -790,7 +955,7 @@ function loadInventoryCache(cachePath) {
   if (!cachePath || !isFileSafe(cachePath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-    if ((parsed?.version !== 1 && parsed?.version !== INVENTORY_CACHE_VERSION) || typeof parsed.items !== 'object') {
+    if (parsed?.version !== INVENTORY_CACHE_VERSION || typeof parsed.items !== 'object') {
       return {};
     }
     return parsed.items || {};
@@ -936,11 +1101,13 @@ function inspectWeProjectDir({
     ? resolveFencedPath(projectDir, projectObj.preview.trim())
     : null) || findFallbackPreview(projectDir);
 
-  const { slides, slideIntervalMs } = collectPresetSlides(projectDir, projectObj);
+  const { slides, presetVideos, slideIntervalMs } = collectPresetSlides(projectDir, projectObj);
   const ext = fencedFile ? extname(fencedFile).toLowerCase() : '';
 
   let kind = 'scene';
-  if (slides.length > 1) {
+  if (!fencedFile && presetVideos.length > 0 && (!rawType || rawType === 'preset' || rawType === 'video')) {
+    kind = 'video';
+  } else if (slides.length > 1) {
     kind = 'slideshow';
   } else if (rawType === 'video' || VIDEO_EXTS.has(ext)) {
     kind = 'video';
@@ -955,6 +1122,9 @@ function inspectWeProjectDir({
   }
 
   let primaryAbs = fencedFile;
+  if (kind === 'video' && !primaryAbs && presetVideos.length > 0) {
+    primaryAbs = presetVideos[0];
+  }
   if (kind === 'image' && !primaryAbs && slides.length === 1) {
     primaryAbs = slides[0];
   }
@@ -991,6 +1161,7 @@ function inspectWeProjectDir({
       sceneStat?.mtimeMs || 0,
       sceneStat?.size || 0,
       slides.length,
+      presetVideos.length,
     ].join('|'),
     20,
   );
@@ -1006,13 +1177,13 @@ function inspectWeProjectDir({
     let fileSize = primaryStat?.size || sceneStat?.size || fencedStat?.size || 0;
 
     if (kind === 'video' && primaryAbs) {
-      const mp4 = probeMp4Metadata(primaryAbs);
-      if (mp4) {
-        width = mp4.width;
-        height = mp4.height;
-        durationSec = mp4.durationSec;
-        fps = mp4.fps;
-        fileSize = mp4.fileSize || fileSize;
+      const vid = probeVideoMetadata(primaryAbs);
+      if (vid) {
+        width = vid.width;
+        height = vid.height;
+        durationSec = vid.durationSec;
+        fps = vid.fps;
+        fileSize = vid.fileSize || fileSize;
       }
     } else if (kind === 'image' && primaryAbs) {
       const dim = probeImageDimensions(primaryAbs);
@@ -1020,23 +1191,35 @@ function inspectWeProjectDir({
         width = dim.width;
         height = dim.height;
       }
-    } else if (kind === 'slideshow' && slides[0]) {
-      const dim = probeImageDimensions(slides[0]);
+    } else if (kind === 'slideshow' && slides.length > 0) {
+      const dim = probeBestSlideDimensions(slides);
       if (dim) {
         width = dim.width;
         height = dim.height;
       }
       fileSize = slides.reduce((acc, s) => acc + (safeStat(s)?.size || 0), 0);
     } else if (kind === 'scene' && sceneContainerAbs) {
-      const sceneInfo = inspectSceneContainer(sceneContainerAbs);
+      const sceneInfo = inspectSceneContainer(sceneContainerAbs, { sceneFileName: rawFile });
       hasSceneVideo = Boolean(sceneInfo.hasVideo);
       hasSceneAudio = Boolean(sceneInfo.hasAudio);
-      if (sceneInfo.videoSource?.width && sceneInfo.videoSource?.height) {
+      if (sceneInfo.videoSource?.fileSize && !fileSize) {
+        fileSize = sceneInfo.videoSource.fileSize;
+      }
+      if (sceneInfo.videoSource?.durationSec) {
+        durationSec = sceneInfo.videoSource.durationSec;
+      }
+      if (sceneInfo.videoSource?.fps) {
+        fps = sceneInfo.videoSource.fps;
+      }
+      if (sceneInfo.sceneWidth && sceneInfo.sceneHeight) {
+        width = sceneInfo.sceneWidth;
+        height = sceneInfo.sceneHeight;
+      } else if (sceneInfo.videoSource?.width && sceneInfo.videoSource?.height) {
         width = sceneInfo.videoSource.width;
         height = sceneInfo.videoSource.height;
-      } else if (previewAbs) {
-        const dim = probeImageDimensions(previewAbs);
-        if (dim) { width = dim.width; height = dim.height; }
+      } else if (!sceneInfo.hasSceneJson && sceneInfo.fallbackTexWidth && sceneInfo.fallbackTexHeight) {
+        width = sceneInfo.fallbackTexWidth;
+        height = sceneInfo.fallbackTexHeight;
       }
     }
 
@@ -1138,12 +1321,12 @@ function inspectStandaloneMediaFile({
     let durationSec = null;
     let fps = null;
     if (kind === 'video') {
-      const mp4 = probeMp4Metadata(absPath);
-      if (mp4) {
-        width = mp4.width;
-        height = mp4.height;
-        durationSec = mp4.durationSec;
-        fps = mp4.fps;
+      const vid = probeVideoMetadata(absPath);
+      if (vid) {
+        width = vid.width;
+        height = vid.height;
+        durationSec = vid.durationSec;
+        fps = vid.fps;
       }
     } else {
       const dim = probeImageDimensions(absPath);

@@ -30,6 +30,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
+import {
+  probeMp4MetadataFromBuffer,
+  probeMp4MetadataFromFd,
+  probeVideoMetadata,
+} from './mp4-vfs.mjs';
 
 export const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 export const MAX_PKG_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -347,7 +352,7 @@ export function readPkgFileEntry(absPkgPath, entry) {
 function isLikelyMaskOrHelper(texPath) {
   const lower = String(texPath || '').toLowerCase();
   const skipTokens = [
-    '/masks/', '_mask', 'mask', 'flow', 'wave', 'noise', 'lut', 'distort', 'warp',
+    '/masks/', '_mask', 'mask', '_batch', 'flow', 'wave', 'noise', 'lut', 'distort', 'warp',
     'vortex', 'glow', 'neon', 'strip', 'bulb', 'led', 'combined', 'isometric',
     'lens', 'flare', 'prism', 'diffract', 'black', 'overlay', 'waterripple',
     'waterflow', 'phase', 'normal', 'foliagesway', 'cursorripple', 'particle',
@@ -391,8 +396,8 @@ export function extractMp4FromTexBytes(texInput) {
     const flags = r.i32();
     const texWidth = r.i32();
     const texHeight = r.i32();
-    /* const imgWidth = */ r.i32();
-    /* const imgHeight = */ r.i32();
+    const imgWidth = r.i32();
+    const imgHeight = r.i32();
     /* const unk = */ r.u32();
 
     const texb = r.nstring(16);
@@ -435,19 +440,21 @@ export function extractMp4FromTexBytes(texInput) {
 
     const mp4Start = findMp4MagicOffset(payload);
     if (mp4Start >= 0 && (isVideoMp4 || (flags & 0x20) !== 0 || mp4Start === 0)) {
+      const bestW = (imgWidth > 0 && imgWidth <= 65536 ? imgWidth : 0) || mipW || texWidth || 0;
+      const bestH = (imgHeight > 0 && imgHeight <= 65536 ? imgHeight : 0) || mipH || texHeight || 0;
       return {
         bytes: Buffer.from(payload.subarray(mp4Start)),
-        width: mipW || texWidth || 0,
-        height: mipH || texHeight || 0,
+        width: bestW,
+        height: bestH,
       };
     }
   } catch {
     // Fallback scan if custom TEX header variant still holds a raw non-compressed ftyp/moov/mdat MP4
   }
 
-  // Fallback check on raw uncompressed TEXB0004 header area
+  // Fallback check on raw uncompressed TEXB0003 / TEXB0004 header area
   const headStr = Buffer.from(bytes.subarray(0, Math.min(128, bytes.length))).toString('latin1');
-  if (headStr.includes('TEXV') && headStr.includes('TEXB0004')) {
+  if (headStr.includes('TEXV') && (headStr.includes('TEXB0004') || headStr.includes('TEXB0003'))) {
     const off = findMp4MagicOffset(bytes);
     if (off >= 0 && bytes.length - off >= 64) {
       return { bytes: Buffer.from(bytes.subarray(off)), width: 0, height: 0 };
@@ -457,48 +464,149 @@ export function extractMp4FromTexBytes(texInput) {
 }
 
 const AUDIO_EXT_RE = /\.(mp3|ogg|oga|wav|m4a|flac|aac)$/i;
+const MAX_SCENE_JSON_BYTES = 32 * 1024 * 1024;
+
+function parseSceneJsonInfo(rawInput) {
+  try {
+    const rawText = typeof rawInput === 'string'
+      ? rawInput
+      : Buffer.from(rawInput.buffer, rawInput.byteOffset, rawInput.byteLength).toString('utf8');
+    const stripped = rawText.replace(/^\uFEFF/, '').trim();
+    if (!stripped) return null;
+    let obj;
+    try {
+      obj = JSON.parse(stripped);
+    } catch {
+      obj = JSON.parse(stripped.replace(/,\s*([}\]])/g, '$1'));
+    }
+    if (!obj || typeof obj !== 'object') return null;
+    const ortho = obj?.general?.orthogonalprojection;
+    const w = Math.round(Number(ortho?.width));
+    const h = Math.round(Number(ortho?.height));
+    const validOrtho = Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 && w <= 65536 && h <= 65536;
+    return {
+      hasSceneJson: true,
+      width: validOrtho ? w : 0,
+      height: validOrtho ? h : 0,
+      is3dCamera: Boolean(!validOrtho && obj?.camera),
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Fast header-only probe of `.tex` prefix bytes (`<= 256` bytes) so directory scanning skips
- * multi-megabyte `TEXB0001..0003` static RGBA/DXT textures in `0.02ms` without LZ4 decompression.
+ * multi-megabyte static RGBA/DXT textures in `0.02ms` without LZ4 decompression, while accurately
+ * detecting both `TEXB0003` and `TEXB0004` video textures (`flags & 0x20`, `isVideoMp4`, or `ftyp`).
  */
 function probeTexHeaderFast(headInput) {
   const bytes = headInput instanceof Uint8Array ? headInput : new Uint8Array(headInput);
-  if (bytes.byteLength < 48) return { status: 'not-video' };
+  if (bytes.byteLength < 48) return { status: 'not-video', width: 0, height: 0 };
   try {
     const r = new BinaryReader(bytes, 'tex-head');
     const texv = r.nstring(16);
-    if (!texv.startsWith('TEXV')) return { status: 'not-video' };
+    if (!texv.startsWith('TEXV')) return { status: 'not-video', width: 0, height: 0 };
     const texi = r.nstring(16);
-    if (!texi.startsWith('TEXI')) return { status: 'not-video' };
+    if (!texi.startsWith('TEXI')) return { status: 'not-video', width: 0, height: 0 };
     r.i32(); // format
-    r.i32(); // flags
+    const flags = r.i32();
     const texWidth = r.i32();
     const texHeight = r.i32();
-    r.i32(); // imgWidth
-    r.i32(); // imgHeight
+    const imgWidth = r.i32();
+    const imgHeight = r.i32();
     r.u32(); // unk
     const texb = r.nstring(16);
-    if (!texb.startsWith('TEXB')) return { status: 'not-video' };
+    if (!texb.startsWith('TEXB')) return { status: 'not-video', width: 0, height: 0 };
     const containerVer = Number(texb.slice(4)) || 1;
-    if (containerVer < 4) return { status: 'not-video' };
-    r.i32(); // imageCount
-    r.i32(); // freeImageFormat
-    const isVideoMp4 = r.i32() === 1;
-    const mipCount = r.i32();
+    const isVideoFlag = (flags & 0x20) !== 0;
+
+    if (r.remaining >= 4) r.i32(); // imageCount
+    let freeImageFormat = -1;
+    let isVideoMp4 = false;
+    if (containerVer >= 3 && r.remaining >= 4) {
+      freeImageFormat = r.i32();
+    }
+    if (containerVer >= 4 && r.remaining >= 4) {
+      isVideoMp4 = r.i32() === 1;
+    }
+
     let mipW = 0;
     let mipH = 0;
-    if (mipCount > 0 && r.remaining >= 8) {
-      mipW = r.i32();
-      mipH = r.i32();
+    let lz4Flag = 0;
+    let payloadChecked = false;
+    let hasMp4Magic = false;
+    if (r.remaining >= 4) {
+      const mipCount = r.i32();
+      if (mipCount > 0 && r.remaining >= 8) {
+        mipW = r.i32();
+        mipH = r.i32();
+        if (containerVer >= 2 && r.remaining >= 8) {
+          lz4Flag = r.i32();
+          r.i32(); // decompressedSize
+        }
+        if (r.remaining >= 4) {
+          r.i32(); // byteCount
+          if (r.remaining >= 12) {
+            payloadChecked = true;
+            hasMp4Magic = findMp4MagicOffset(bytes.subarray(r.pos)) >= 0;
+          }
+        }
+      }
     }
+
+    const validImgW = imgWidth > 0 && imgWidth <= 65536 ? imgWidth : 0;
+    const validImgH = imgHeight > 0 && imgHeight <= 65536 ? imgHeight : 0;
+    const validMipW = mipW > 0 && mipW <= 65536 ? mipW : 0;
+    const validMipH = mipH > 0 && mipH <= 65536 ? mipH : 0;
+    const validTexW = texWidth > 0 && texWidth <= 65536 ? texWidth : 0;
+    const validTexH = texHeight > 0 && texHeight <= 65536 ? texHeight : 0;
+    const width = validImgW || validMipW || validTexW;
+    const height = validImgH || validMipH || validTexH;
+
     if (isVideoMp4) {
-      return { status: 'video', width: mipW || texWidth || 0, height: mipH || texHeight || 0 };
+      return { status: 'video', width, height };
     }
-    return { status: 'maybe-video' };
+    if (hasMp4Magic && (isVideoFlag || containerVer >= 3)) {
+      return { status: 'video', width, height };
+    }
+    if (isVideoFlag && containerVer >= 3 && freeImageFormat === -1 && (lz4Flag === 1 || !payloadChecked)) {
+      return { status: 'maybe-video', width, height };
+    }
+    return { status: 'not-video', width, height };
   } catch {
-    return { status: 'maybe-video' };
+    return { status: 'maybe-video', width: 0, height: 0 };
   }
+}
+
+function probePkgMp4EntryMetadata(absPkgPath, entry) {
+  let fd;
+  try {
+    fd = openSync(absPkgPath, 'r');
+    const headLen = Math.min(entry.length, 32);
+    if (headLen < 16) return null;
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const n = readSync(fd, headBuf, 0, headLen, entry.offset);
+    if (n < 16) return null;
+    if (!probeLz4Chain(headBuf.subarray(0, n))) {
+      return probeMp4MetadataFromFd(fd, entry.offset, entry.length);
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  if (entry.length <= 64 * 1024 * 1024) {
+    try {
+      const raw = readPkgFileEntry(absPkgPath, entry);
+      return probeMp4MetadataFromBuffer(raw);
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function readPkgEntryHeaderPrefix(absPkgPath, entry, maxBytes = 256) {
@@ -569,7 +677,7 @@ function persistBufferAtomically(targetPath, bytes) {
  * - Locates the highest-scoring embedded MP4 animation (`TEXB0004` or packaged `.mp4`)
  * - Locates packaged BGM audio (`.mp3/.ogg/.wav/...`)
  */
-export function inspectSceneContainer(fileOrDirAbs) {
+export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
   let st;
   try {
     st = lstatSync(fileOrDirAbs);
@@ -578,9 +686,36 @@ export function inspectSceneContainer(fileOrDirAbs) {
     return { hasVideo: false, hasAudio: false, entriesCount: 0 };
   }
 
+  const wantedSceneJson = typeof opts?.sceneFileName === 'string'
+    && opts.sceneFileName.trim().toLowerCase().endsWith('.json')
+    ? opts.sceneFileName.trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
+    : '';
+
   if (st.isFile() && fileOrDirAbs.toLowerCase().endsWith('.pkg')) {
     try {
       const entries = parsePkgFile(fileOrDirAbs);
+
+      let sceneWidth = 0;
+      let sceneHeight = 0;
+      let hasSceneJson = false;
+      let is3dCamera = false;
+      const sceneJsonEntry = (wantedSceneJson
+        ? entries.find((e) => e.path.toLowerCase() === wantedSceneJson)
+        : null)
+        || entries.find((e) => e.path.toLowerCase() === 'scene.json')
+        || null;
+      if (sceneJsonEntry && sceneJsonEntry.length > 0 && sceneJsonEntry.length <= MAX_SCENE_JSON_BYTES) {
+        try {
+          const sjInfo = parseSceneJsonInfo(readPkgFileEntry(fileOrDirAbs, sceneJsonEntry));
+          if (sjInfo) {
+            hasSceneJson = sjInfo.hasSceneJson;
+            sceneWidth = sjInfo.width;
+            sceneHeight = sjInfo.height;
+            is3dCamera = sjInfo.is3dCamera;
+          }
+        } catch { /* ignore unreadable scene.json */ }
+      }
+
       const texCandidates = entries
         .filter((e) => e.path.toLowerCase().endsWith('.tex') && !isLikelyMaskOrHelper(e.path) && e.length >= 256)
         .sort((a, b) => b.length - a.length);
@@ -591,23 +726,54 @@ export function inspectSceneContainer(fileOrDirAbs) {
         .filter((e) => AUDIO_EXT_RE.test(e.path))
         .sort((a, b) => b.length - a.length)[0] || null;
 
-      let videoSource = directMp4 ? { kind: 'pkg-mp4', entry: directMp4 } : null;
+      let videoSource = null;
+      if (directMp4) {
+        const meta = probePkgMp4EntryMetadata(fileOrDirAbs, directMp4);
+        videoSource = {
+          kind: 'pkg-mp4',
+          entry: directMp4,
+          width: meta?.width || 0,
+          height: meta?.height || 0,
+          durationSec: meta?.durationSec ?? null,
+          fps: meta?.fps ?? null,
+          fileSize: directMp4.length,
+        };
+      }
+
+      let fallbackTexWidth = 0;
+      let fallbackTexHeight = 0;
       if (!videoSource) {
         for (const cand of texCandidates.slice(0, 12)) {
           try {
             const headPrefix = readPkgEntryHeaderPrefix(fileOrDirAbs, cand, 256);
             if (headPrefix) {
               const fast = probeTexHeaderFast(headPrefix);
+              if (fast.width > 0 && fast.height > 0 && (fast.width * fast.height) > (fallbackTexWidth * fallbackTexHeight)) {
+                fallbackTexWidth = fast.width;
+                fallbackTexHeight = fast.height;
+              }
               if (fast.status === 'not-video') continue;
               if (fast.status === 'video') {
-                videoSource = { kind: 'pkg-tex-mp4', entry: cand, width: fast.width, height: fast.height };
+                videoSource = {
+                  kind: 'pkg-tex-mp4',
+                  entry: cand,
+                  width: fast.width,
+                  height: fast.height,
+                  fileSize: cand.length,
+                };
                 break;
               }
             }
             const raw = readPkgFileEntry(fileOrDirAbs, cand);
             const hit = extractMp4FromTexBytes(raw);
             if (hit && hit.bytes.length >= 64) {
-              videoSource = { kind: 'pkg-tex-mp4', entry: cand, width: hit.width, height: hit.height };
+              videoSource = {
+                kind: 'pkg-tex-mp4',
+                entry: cand,
+                width: hit.width,
+                height: hit.height,
+                fileSize: cand.length,
+              };
               break;
             }
           } catch { /* skip unreadable tex */ }
@@ -621,6 +787,12 @@ export function inspectSceneContainer(fileOrDirAbs) {
         videoSource,
         hasAudio: Boolean(audioEntry),
         audioEntry,
+        sceneWidth,
+        sceneHeight,
+        hasSceneJson,
+        is3dCamera,
+        fallbackTexWidth,
+        fallbackTexHeight,
       };
     } catch {
       return { containerKind: 'pkg', entriesCount: 0, hasVideo: false, hasAudio: false };
@@ -631,6 +803,35 @@ export function inspectSceneContainer(fileOrDirAbs) {
   const rootDir = st.isDirectory() ? resolve(fileOrDirAbs) : resolve(fileOrDirAbs, '..');
   let realRoot = rootDir;
   try { realRoot = realpathSync(rootDir); } catch { /* ignore */ }
+
+  let sceneWidth = 0;
+  let sceneHeight = 0;
+  let hasSceneJson = false;
+  let is3dCamera = false;
+  const looseSceneCandidates = [];
+  if (wantedSceneJson && !wantedSceneJson.includes('..')) {
+    looseSceneCandidates.push(wantedSceneJson);
+  }
+  if (!looseSceneCandidates.includes('scene.json')) {
+    looseSceneCandidates.push('scene.json');
+  }
+  for (const relName of looseSceneCandidates) {
+    try {
+      const candidate = resolve(rootDir, relName);
+      const lst = lstatSync(candidate);
+      if (!lst.isFile() || lst.isSymbolicLink() || lst.size <= 0 || lst.size > MAX_SCENE_JSON_BYTES) continue;
+      const real = realpathSync(candidate);
+      if (real !== realRoot && !real.startsWith(realRoot + sep)) continue;
+      const sjInfo = parseSceneJsonInfo(readFileSync(real, 'utf8'));
+      if (sjInfo) {
+        hasSceneJson = sjInfo.hasSceneJson;
+        sceneWidth = sjInfo.width;
+        sceneHeight = sjInfo.height;
+        is3dCamera = sjInfo.is3dCamera;
+        break;
+      }
+    } catch { /* try next candidate */ }
+  }
 
   const texFiles = [];
   const mp4Files = [];
@@ -671,7 +872,22 @@ export function inspectSceneContainer(fileOrDirAbs) {
   texFiles.sort((a, b) => b.size - a.size);
   audioFiles.sort((a, b) => b.size - a.size);
 
-  let videoSource = mp4Files[0] ? { kind: 'loose-mp4', absPath: mp4Files[0].full } : null;
+  let videoSource = null;
+  if (mp4Files[0]) {
+    const meta = probeVideoMetadata(mp4Files[0].full);
+    videoSource = {
+      kind: 'loose-mp4',
+      absPath: mp4Files[0].full,
+      width: meta?.width || 0,
+      height: meta?.height || 0,
+      durationSec: meta?.durationSec ?? null,
+      fps: meta?.fps ?? null,
+      fileSize: mp4Files[0].size,
+    };
+  }
+
+  let fallbackTexWidth = 0;
+  let fallbackTexHeight = 0;
   if (!videoSource) {
     for (const cand of texFiles.slice(0, 12)) {
       try {
@@ -685,14 +901,30 @@ export function inspectSceneContainer(fileOrDirAbs) {
           closeSync(fd);
         }
         const fast = probeTexHeaderFast(headBuf);
+        if (fast.width > 0 && fast.height > 0 && (fast.width * fast.height) > (fallbackTexWidth * fallbackTexHeight)) {
+          fallbackTexWidth = fast.width;
+          fallbackTexHeight = fast.height;
+        }
         if (fast.status === 'not-video') continue;
         if (fast.status === 'video') {
-          videoSource = { kind: 'loose-tex-mp4', absPath: cand.full, width: fast.width, height: fast.height };
+          videoSource = {
+            kind: 'loose-tex-mp4',
+            absPath: cand.full,
+            width: fast.width,
+            height: fast.height,
+            fileSize: cand.size,
+          };
           break;
         }
         const hit = extractMp4FromTexBytes(readFileSync(cand.full));
         if (hit && hit.bytes.length >= 64) {
-          videoSource = { kind: 'loose-tex-mp4', absPath: cand.full, width: hit.width, height: hit.height };
+          videoSource = {
+            kind: 'loose-tex-mp4',
+            absPath: cand.full,
+            width: hit.width,
+            height: hit.height,
+            fileSize: cand.size,
+          };
           break;
         }
       } catch { /* ignore */ }
@@ -706,6 +938,12 @@ export function inspectSceneContainer(fileOrDirAbs) {
     videoSource,
     hasAudio: Boolean(audioFiles[0]),
     audioAbsPath: audioFiles[0] ? audioFiles[0].full : null,
+    sceneWidth,
+    sceneHeight,
+    hasSceneJson,
+    is3dCamera,
+    fallbackTexWidth,
+    fallbackTexHeight,
   };
 }
 
