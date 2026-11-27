@@ -10,6 +10,7 @@ import {
   CONTENT_RATINGS,
   REGION_IDS,
   REGION_OPTICAL_KEYS,
+  DEFAULT_REGION_ENTRY,
   FACTORY_PRESETS,
   DEFAULT_CONFIG,
   PER_WALLPAPER_OVERRIDE_KEYS,
@@ -27,13 +28,21 @@ export const VIRTUAL_SCROLL_THRESHOLD = 30;
 export const OPEN_REGIONS_STORAGE_KEY = 'prism.openRegions.v22';
 
 export const REGION_UI_ORDER = Object.freeze([
+  // Shell Chrome
   'topbar',
   'wco',
   'sidebar',
   'workspace',
+  // Chat Bubbles & Content
+  'userBubble',
+  'assistantBubble',
+  'codeBlock',
+  // Interactive Controls & Overlays
+  'controls',
   'composer',
   'rightPane',
   'popover',
+  // Global Canvas, Media & Visual Extensions
   'global',
 ]);
 
@@ -50,11 +59,16 @@ export const REGION_RESET_EXTRA_KEYS = Object.freeze({
   }),
   workspace: Object.freeze({
     hideWelcomeLogo: DEFAULT_CONFIG.hideWelcomeLogo,
-    codeReadabilityMode: DEFAULT_CONFIG.codeReadabilityMode,
     contrastFloor: DEFAULT_CONFIG.contrastFloor,
     chatGlassFidelity: DEFAULT_CONFIG.chatGlassFidelity,
   }),
   card: Object.freeze({}),
+  userBubble: Object.freeze({}),
+  assistantBubble: Object.freeze({}),
+  codeBlock: Object.freeze({
+    codeReadabilityMode: DEFAULT_CONFIG.codeReadabilityMode,
+  }),
+  controls: Object.freeze({}),
   composer: Object.freeze({ caretColor: DEFAULT_CONFIG.caretColor }),
   rightPane: Object.freeze({ rightSidebarRadius: DEFAULT_CONFIG.rightSidebarRadius }),
   popover: Object.freeze({ floaterSolidBase: DEFAULT_CONFIG.floaterSolidBase }),
@@ -425,6 +439,13 @@ export const store = {
     configFlushPromise: null,
     lastConfigFlushAt: 0,
     pendingConfigPatch: {},
+    configRetryTimer: null,
+    configRetryCount: 0,
+    applyInFlight: false,
+    pendingWallpaperApply: null,
+    applySeq: 0,
+    lastConfirmedWallpaper: null,
+    accentExtractTimer: null,
     saveFadeTimer: null,
     currentStageMediaSig: '',
     slideshowTimer: null,
@@ -568,7 +589,13 @@ export function isStudioViewportActive() {
   try {
     const w = (typeof window !== 'undefined' ? window.innerWidth : 0) || document.documentElement?.clientWidth || 0;
     const h = (typeof window !== 'undefined' ? window.innerHeight : 0) || document.documentElement?.clientHeight || 0;
-    return w > 20 && h > 20;
+    if (w <= 20 || h <= 20) return false;
+    const appEl = document.getElementById('app');
+    if (appEl && appEl.dataset?.prismReady === 'true' && typeof appEl.getBoundingClientRect === 'function') {
+      const r = appEl.getBoundingClientRect();
+      if (r.width <= 20 || r.height <= 20) return false;
+    }
+    return true;
   } catch {
     return true;
   }
@@ -611,7 +638,7 @@ export async function apiFetch(url, init = {}) {
 
 export async function apiJson(url, options = {}) {
   const { timeoutMs: rawTimeoutMs, signal: externalSignal, ...restOptions } = options || {};
-  const init = { ...restOptions };
+  const baseInit = { ...restOptions };
   const timeoutMs =
     rawTimeoutMs === 0
       ? 0
@@ -620,76 +647,116 @@ export async function apiJson(url, options = {}) {
         : API_TIMEOUT_MS;
 
   if (
-    init.body &&
-    typeof init.body === 'object' &&
-    !(typeof Blob !== 'undefined' && init.body instanceof Blob) &&
-    !(init.body instanceof ArrayBuffer) &&
-    !(init.body instanceof Uint8Array)
+    baseInit.body &&
+    typeof baseInit.body === 'object' &&
+    !(typeof Blob !== 'undefined' && baseInit.body instanceof Blob) &&
+    !(baseInit.body instanceof ArrayBuffer) &&
+    !(baseInit.body instanceof Uint8Array)
   ) {
-    const headers = new Headers(init.headers || {});
+    const headers = new Headers(baseInit.headers || {});
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    init.headers = headers;
-    init.body = JSON.stringify(init.body);
+    baseInit.headers = headers;
+    baseInit.body = JSON.stringify(baseInit.body);
   }
 
-  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  let timeoutTimer = null;
-  let onExternalAbort = null;
+  const runOnce = async (targetUrl, effectiveTimeoutMs, useDirectLoopback = false) => {
+    const reqInit = {
+      ...baseInit,
+      headers: new Headers(baseInit.headers || {}),
+    };
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    let timeoutTimer = null;
+    let onExternalAbort = null;
 
-  if (ctrl) {
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        ctrl.abort(externalSignal.reason || new Error('aborted'));
-      } else if (typeof externalSignal.addEventListener === 'function') {
-        onExternalAbort = () => ctrl.abort(externalSignal.reason || new Error('aborted'));
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    if (ctrl) {
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          ctrl.abort(externalSignal.reason || new Error('aborted'));
+        } else if (typeof externalSignal.addEventListener === 'function') {
+          onExternalAbort = () => ctrl.abort(externalSignal.reason || new Error('aborted'));
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      if (effectiveTimeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          ctrl.abort(new Error('timeout'));
+        }, effectiveTimeoutMs);
+      }
+      reqInit.signal = ctrl.signal;
+    }
+
+    try {
+      let res;
+      if (useDirectLoopback) {
+        const tok = getSidecarAuthToken();
+        if (tok && !reqInit.headers.has('X-Sidecar-Token')) {
+          reqInit.headers.set('X-Sidecar-Token', tok);
+        }
+        const directFetchFn =
+          typeof window !== 'undefined' && typeof window.fetch === 'function'
+            ? window.fetch.bind(window)
+            : globalThis.fetch;
+        res = await directFetchFn(targetUrl, reqInit);
+      } else {
+        res = await apiFetch(targetUrl, reqInit);
+      }
+      const text = await res.text();
+      let data = {};
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { raw: text };
+        }
+      }
+      if (!res.ok) {
+        const msg = data?.error || data?.message || `HTTP ${res.status}`;
+        const err = new Error(msg);
+        err.status = res.status;
+        err.code = data?.code || '';
+        err.data = data;
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (err?.name === 'AbortError' || (ctrl && ctrl.signal.aborted)) {
+        const te = new Error(
+          trWithFallback('common.requestTimeout', EXTRA_COPY.zh.requestTimeout, EXTRA_COPY.en.requestTimeout),
+        );
+        te.code = 'ERR_TIMEOUT';
+        te.status = 408;
+        throw te;
+      }
+      throw err;
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === 'function') {
+        externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
-    if (timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
-        ctrl.abort(new Error('timeout'));
-      }, timeoutMs);
-    }
-    init.signal = ctrl.signal;
-  }
+  };
 
   try {
-    const res = await apiFetch(url, init);
-    const text = await res.text();
-    let data = {};
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { raw: text };
-      }
-    }
-    if (!res.ok) {
-      const msg = data?.error || data?.message || `HTTP ${res.status}`;
-      const err = new Error(msg);
-      err.status = res.status;
-      err.code = data?.code || '';
-      err.data = data;
-      throw err;
-    }
-    return data;
+    return await runOnce(url, timeoutMs, false);
   } catch (err) {
-    if (err?.name === 'AbortError' || (ctrl && ctrl.signal.aborted)) {
-      const te = new Error(
-        trWithFallback('common.requestTimeout', EXTRA_COPY.zh.requestTimeout, EXTRA_COPY.en.requestTimeout),
-      );
-      te.code = 'ERR_TIMEOUT';
-      te.status = 408;
-      throw te;
+    const isRetryable = err?.code === 'ERR_TIMEOUT' || err?.name === 'TypeError';
+    const studioOrigin = String(store.studioHttpOrigin || '').replace(/\/+$/, '');
+    const canLoopbackFallback =
+      isRetryable &&
+      !baseInit.keepalive &&
+      !externalSignal?.aborted &&
+      typeof url === 'string' &&
+      url.startsWith('/api/') &&
+      typeof window !== 'undefined' &&
+      window.location?.protocol === 'plugin:' &&
+      /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(studioOrigin);
+    if (canLoopbackFallback) {
+      const fallbackTimeout = Math.min(timeoutMs > 0 ? timeoutMs : API_TIMEOUT_MS, 5000);
+      return await runOnce(`${studioOrigin}${url}`, fallbackTimeout, true);
     }
     throw err;
-  } finally {
-    if (timeoutTimer) clearTimeout(timeoutTimer);
-    if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === 'function') {
-      externalSignal.removeEventListener('abort', onExternalAbort);
-    }
   }
 }
 
@@ -806,13 +873,10 @@ function clearOpticalKeysInRegionsMap(baseRegions) {
   for (const id of REGION_IDS) {
     if (out[id] === null) continue;
     const prev = out[id] && typeof out[id] === 'object' ? { ...out[id] } : {};
-    // Strictly reset ONLY the 6 optical keys; preserve borderStyle/radius/font*/allowRawFontColor/listStyle!
-    prev.glassEnabled = null;
-    prev.blur = null;
-    prev.opacity = null;
-    prev.tone = 0;
-    prev.tint = '';
-    prev.borderOpacity = null;
+    // Strictly reset ONLY the 9 optical keys; preserve borderStyle/radius/font*/allowRawFontColor/listStyle!
+    for (const ok of REGION_OPTICAL_KEYS) {
+      prev[ok] = DEFAULT_REGION_ENTRY[ok];
+    }
     out[id] = prev;
   }
   return out;
@@ -824,14 +888,11 @@ function extractMirroredOpticalRegionsFromSurfaceTints(tintsObj) {
   for (const [id, sVal] of Object.entries(tintsObj)) {
     if (!REGION_IDS.includes(id)) continue;
     if (sVal === null) {
-      mirrored[id] = {
-        glassEnabled: null,
-        blur: null,
-        opacity: null,
-        tone: 0,
-        tint: '',
-        borderOpacity: null,
-      };
+      const cleared = {};
+      for (const ok of REGION_OPTICAL_KEYS) {
+        cleared[ok] = DEFAULT_REGION_ENTRY[ok];
+      }
+      mirrored[id] = cleared;
     } else if (sVal && typeof sVal === 'object') {
       const opt = {};
       for (const ok of REGION_OPTICAL_KEYS) {
@@ -1148,6 +1209,11 @@ export function queueConfigPatch(rawPatch, immediate = false, routeThroughPin = 
   const rt = store.runtime;
   const patch = applyLocalPatch(rawPatch, routeThroughPin);
   rt.pendingConfigPatch = mergeConfigPatches(rt.pendingConfigPatch, patch);
+  if (rt.configRetryTimer) {
+    clearTimeout(rt.configRetryTimer);
+    rt.configRetryTimer = null;
+  }
+  rt.configRetryCount = 0;
   setSaveStatus('saving');
 
   if (immediate) {
@@ -1184,6 +1250,10 @@ export async function flushConfigPatch({ flush = false, keepalive = false } = {}
     clearTimeout(rt.configDebounceTimer);
     rt.configDebounceTimer = null;
   }
+  if (rt.configRetryTimer) {
+    clearTimeout(rt.configRetryTimer);
+    rt.configRetryTimer = null;
+  }
 
   if (rt.configFlushInFlight) {
     const hasNewEdits = Boolean(rt.pendingConfigPatch && Object.keys(rt.pendingConfigPatch).length > 0);
@@ -1201,9 +1271,8 @@ export async function flushConfigPatch({ flush = false, keepalive = false } = {}
         // handled inside active flush
       }
     }
-    // If another edit or force-flush arrived right after the in-flight run drained, drain it too (unless in error state).
     const stillHasWork = Boolean(
-      store.saveStatus !== 'error' &&
+      !rt.configRetryTimer &&
         ((rt.pendingConfigPatch && Object.keys(rt.pendingConfigPatch).length > 0) || rt.configFlushPendingForce),
     );
     if (!stillHasWork) return;
@@ -1251,6 +1320,7 @@ export async function flushConfigPatch({ flush = false, keepalive = false } = {}
           const reqOpts = { method: 'POST', body };
           if (useKeepalive) reqOpts.keepalive = true;
           const res = await apiJson('/api/config', reqOpts);
+          rt.configRetryCount = 0;
           const hasMoreWork = Boolean(
             (rt.pendingConfigPatch && Object.keys(rt.pendingConfigPatch).length > 0) ||
               rt.configFlushPending ||
@@ -1272,6 +1342,18 @@ export async function flushConfigPatch({ flush = false, keepalive = false } = {}
           if (useFlush) {
             rt.configFlushPendingForce = true;
           }
+          const isTransient = !useKeepalive && (err?.code === 'ERR_TIMEOUT' || !err?.status || err.status >= 500);
+          if (isTransient && rt.configRetryCount < 2) {
+            rt.configRetryCount += 1;
+            const retryDelay = rt.configRetryCount === 1 ? 350 : 900;
+            setSaveStatus('saving');
+            rt.configRetryTimer = setTimeout(() => {
+              rt.configRetryTimer = null;
+              void flushConfigPatch({ flush: useFlush });
+            }, retryDelay);
+            break;
+          }
+          rt.configRetryCount = 0;
           const msg = err?.message || tr('autosave.error');
           setSaveStatus('error', msg);
           showToast(msg, 'danger');

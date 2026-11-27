@@ -43,7 +43,7 @@ export const WE_APP_ID = '431960';
 const DISCOVERY_TTL_MS = 60_000;
 const SCAN_CHUNK_SIZE = 12;
 const MAX_SLIDESHOW_FRAMES = 2000;
-const INVENTORY_CACHE_VERSION = 5;
+const INVENTORY_CACHE_VERSION = 8;
 const MAX_LOCAL_SCAN_DEPTH = 4;
 const MAX_LOCAL_ITEMS = 5000;
 const MAX_LOCAL_STAT_OPS = 25_000;
@@ -279,24 +279,63 @@ function readHiddenWorkshopSet(dirs) {
   return hidden;
 }
 
+function scoreWeInstallDir(dir) {
+  if (!dir || !isDirSafe(dir)) return 0;
+  let score = 0;
+  if (isDirSafe(join(dir, 'assets', 'materials'))) score += 8;
+  if (
+    isDirSafe(join(dir, 'projects', 'defaultprojects'))
+    || isDirSafe(join(dir, 'distribution', 'projects', 'defaultprojects'))
+  ) {
+    score += 4;
+  }
+  if (
+    isFileSafe(join(dir, 'launcher.exe'))
+    || isFileSafe(join(dir, 'version.json'))
+    || isDirSafe(join(dir, 'ui'))
+  ) {
+    score += 2;
+  }
+  if (isFileSafe(join(dir, 'wallpaper64.exe')) || isFileSafe(join(dir, 'wallpaper32.exe'))) {
+    score += 1;
+  }
+  return score;
+}
+
 function loadCachedSteamRootsDisk(steamCachePath) {
   if (!steamCachePath || !isFileSafe(steamCachePath)) return null;
   try {
     const saved = JSON.parse(readFileSync(steamCachePath, 'utf8'));
-    if (saved?.version !== 1 || !Array.isArray(saved.steamRoots)) return null;
+    if (saved?.version !== 2 || !Array.isArray(saved.steamRoots)) return null;
     if (saved.steamRoots.length === 0 && !saved.weInstallDir) return null;
     for (const r of saved.steamRoots) {
       if (!isDirSafe(r)) return null;
     }
     if (saved.weInstallDir && !isDirSafe(saved.weInstallDir)) return null;
+    const weInstallDirs = [];
+    const seenWe = new Set();
+    const pushWe = (cand) => {
+      if (!cand || !isDirSafe(cand)) return;
+      const abs = resolve(cand);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seenWe.has(key)) return;
+      seenWe.add(key);
+      weInstallDirs.push(abs);
+    };
+    if (Array.isArray(saved.weInstallDirs)) {
+      for (const d of saved.weInstallDirs) pushWe(d);
+    }
+    if (saved.weInstallDir) pushWe(saved.weInstallDir);
+    weInstallDirs.sort((a, b) => scoreWeInstallDir(b) - scoreWeInstallDir(a));
+    const bestWeInstallDir = weInstallDirs[0] || '';
     for (const ws of saved.workshopDirs || []) {
       if (!isDirSafe(ws)) return null;
     }
-    const visDirs = [...(saved.workshopDirs || [])];
-    if (saved.weInstallDir) visDirs.push(saved.weInstallDir);
+    const visDirs = [...(saved.workshopDirs || []), ...weInstallDirs];
     return {
       steamRoots: saved.steamRoots,
-      weInstallDir: saved.weInstallDir || '',
+      weInstallDir: bestWeInstallDir,
+      weInstallDirs,
       defaultProjectsDirs: (saved.defaultProjectsDirs || []).filter(isDirSafe),
       myProjectsDirs: (saved.myProjectsDirs || []).filter(isDirSafe),
       workshopDirs: (saved.workshopDirs || []).filter(isDirSafe),
@@ -317,10 +356,11 @@ function saveCachedSteamRootsDisk(steamCachePath, data) {
     writeFileSync(
       tmp,
       JSON.stringify({
-        version: 1,
+        version: 2,
         updatedAt: Date.now(),
         steamRoots: data.steamRoots || [],
         weInstallDir: data.weInstallDir || '',
+        weInstallDirs: Array.isArray(data.weInstallDirs) ? data.weInstallDirs : [],
         defaultProjectsDirs: data.defaultProjectsDirs || [],
         myProjectsDirs: data.myProjectsDirs || [],
         workshopDirs: data.workshopDirs || [],
@@ -411,7 +451,16 @@ export async function discoverSteamWeEnvironment(opts = {}) {
       }
     }
 
-    let weInstallDir = '';
+    const weInstallDirs = [];
+    const seenWeInstall = new Set();
+    const addWeInstallDir = (cand) => {
+      if (!cand || !isDirSafe(cand)) return;
+      const abs = resolve(cand);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seenWeInstall.has(key)) return;
+      seenWeInstall.add(key);
+      weInstallDirs.push(abs);
+    };
     const defaultProjectsDirs = [];
     const myProjectsDirs = [];
     const workshopDirs = [];
@@ -421,7 +470,7 @@ export async function discoverSteamWeEnvironment(opts = {}) {
       const steamapps = isDirSafe(join(lib, 'steamapps')) ? join(lib, 'steamapps') : lib;
       const weDir = join(steamapps, 'common', 'wallpaper_engine');
       if (isDirSafe(weDir)) {
-        if (!weInstallDir) weInstallDir = weDir;
+        addWeInstallDir(weDir);
         visibilityCheckDirs.push(weDir);
         const defCandidates = [
           join(weDir, 'projects', 'defaultprojects'),
@@ -445,9 +494,18 @@ export async function discoverSteamWeEnvironment(opts = {}) {
     if (explicitOverride && isDirSafe(explicitOverride)) {
       const absOv = resolve(explicitOverride);
       visibilityCheckDirs.push(absOv);
-      if (isDirSafe(join(absOv, 'projects', 'defaultprojects'))) {
-        if (!weInstallDir) weInstallDir = absOv;
+      const ovHasDefault = isDirSafe(join(absOv, 'projects', 'defaultprojects'));
+      const ovHasDistDefault = isDirSafe(join(absOv, 'distribution', 'projects', 'defaultprojects'));
+      const ovHasAssets = isDirSafe(join(absOv, 'assets', 'materials'));
+      if (ovHasDefault || ovHasDistDefault || ovHasAssets) {
+        addWeInstallDir(absOv);
+      }
+      if (ovHasDefault) {
         const d = join(absOv, 'projects', 'defaultprojects');
+        if (!defaultProjectsDirs.includes(d)) defaultProjectsDirs.push(d);
+      }
+      if (ovHasDistDefault) {
+        const d = join(absOv, 'distribution', 'projects', 'defaultprojects');
         if (!defaultProjectsDirs.includes(d)) defaultProjectsDirs.push(d);
       }
       if (basename(absOv) === WE_APP_ID && !workshopDirs.includes(absOv)) {
@@ -455,10 +513,14 @@ export async function discoverSteamWeEnvironment(opts = {}) {
       }
     }
 
+    weInstallDirs.sort((a, b) => scoreWeInstallDir(b) - scoreWeInstallDir(a));
+    const weInstallDir = weInstallDirs[0] || '';
+
     const hiddenWorkshopIds = readHiddenWorkshopSet(visibilityCheckDirs);
     const result = {
       steamRoots: libraryRoots,
       weInstallDir,
+      weInstallDirs,
       defaultProjectsDirs,
       myProjectsDirs,
       workshopDirs,
@@ -898,10 +960,56 @@ function collectPresetSlides(projectDir, projectObj) {
     }
   }
 
-  slides.sort((a, b) => naturalCollator.compare(
-    relative(realProjectRoot, a).split(sep).join('/'),
-    relative(realProjectRoot, b).split(sep).join('/'),
-  ));
+  const isPreviewSlide = (absPath) => /^preview\./i.test(basename(absPath));
+  const hasNonPreviewSlide = slides.some((s) => !isPreviewSlide(s));
+  if (slides.length > 1 && slides.length <= 32) {
+    const metaBySlide = new Map();
+    let hasLandscapeHi = false;
+    let hasNonLandscapeOrSmall = false;
+    for (const s of slides) {
+      const previewFlag = hasNonPreviewSlide && isPreviewSlide(s);
+      const dim = probeImageDimensions(s);
+      const w = dim?.width || 0;
+      const h = dim?.height || 0;
+      const area = w * h;
+      let tier = 2;
+      if (previewFlag) tier = 3;
+      else if (w >= 1200 && w > h) { tier = 0; hasLandscapeHi = true; }
+      else if (w > h) { tier = 1; }
+      else { hasNonLandscapeOrSmall = true; }
+      if (previewFlag) hasNonLandscapeOrSmall = true;
+      metaBySlide.set(s, { tier, area });
+    }
+    const useDimPriority = Boolean(projectObj?.dependency || (hasLandscapeHi && hasNonLandscapeOrSmall));
+    slides.sort((a, b) => {
+      const ma = metaBySlide.get(a);
+      const mb = metaBySlide.get(b);
+      if (useDimPriority) {
+        if (ma.tier !== mb.tier) return ma.tier - mb.tier;
+        if (ma.tier === 0 && ma.area !== mb.area) return mb.area - ma.area;
+      } else if (hasNonPreviewSlide) {
+        const pa = isPreviewSlide(a) ? 1 : 0;
+        const pb = isPreviewSlide(b) ? 1 : 0;
+        if (pa !== pb) return pa - pb;
+      }
+      return naturalCollator.compare(
+        relative(realProjectRoot, a).split(sep).join('/'),
+        relative(realProjectRoot, b).split(sep).join('/'),
+      );
+    });
+  } else {
+    slides.sort((a, b) => {
+      if (hasNonPreviewSlide) {
+        const pa = isPreviewSlide(a) ? 1 : 0;
+        const pb = isPreviewSlide(b) ? 1 : 0;
+        if (pa !== pb) return pa - pb;
+      }
+      return naturalCollator.compare(
+        relative(realProjectRoot, a).split(sep).join('/'),
+        relative(realProjectRoot, b).split(sep).join('/'),
+      );
+    });
+  }
   if (presetVideos.length > 1) {
     presetVideos.sort((a, b) => (safeStat(b)?.size || 0) - (safeStat(a)?.size || 0));
   }
@@ -1173,6 +1281,7 @@ function inspectWeProjectDir({
     let durationSec = null;
     let fps = null;
     let hasSceneVideo = false;
+    let hasSceneImage = false;
     let hasSceneAudio = false;
     let fileSize = primaryStat?.size || sceneStat?.size || fencedStat?.size || 0;
 
@@ -1201,6 +1310,7 @@ function inspectWeProjectDir({
     } else if (kind === 'scene' && sceneContainerAbs) {
       const sceneInfo = inspectSceneContainer(sceneContainerAbs, { sceneFileName: rawFile });
       hasSceneVideo = Boolean(sceneInfo.hasVideo);
+      hasSceneImage = Boolean(sceneInfo.hasImage && sceneInfo.imageSource);
       hasSceneAudio = Boolean(sceneInfo.hasAudio);
       if (sceneInfo.videoSource?.fileSize && !fileSize) {
         fileSize = sceneInfo.videoSource.fileSize;
@@ -1217,13 +1327,19 @@ function inspectWeProjectDir({
       } else if (sceneInfo.videoSource?.width && sceneInfo.videoSource?.height) {
         width = sceneInfo.videoSource.width;
         height = sceneInfo.videoSource.height;
+      } else if (hasSceneImage && sceneInfo.imageSource.width > 0 && sceneInfo.imageSource.height > 0) {
+        width = sceneInfo.imageSource.width;
+        height = sceneInfo.imageSource.height;
       } else if (!sceneInfo.hasSceneJson && sceneInfo.fallbackTexWidth && sceneInfo.fallbackTexHeight) {
         width = sceneInfo.fallbackTexWidth;
         height = sceneInfo.fallbackTexHeight;
+      } else if (previewAbs) {
+        const dim = probeImageDimensions(previewAbs);
+        if (dim) { width = dim.width; height = dim.height; }
       }
     }
 
-    probe = { width, height, durationSec, fps, hasSceneVideo, hasSceneAudio, fileSize };
+    probe = { width, height, durationSec, fps, hasSceneVideo, hasSceneImage, hasSceneAudio, fileSize };
   }
   nextCacheMap[id] = { fp: fingerprint, probe };
 
@@ -1238,10 +1354,10 @@ function inspectWeProjectDir({
   let sceneMode = null;
   if (kind === 'scene') {
     const failedLive = Array.isArray(config?.sceneLiveFailures) && config.sceneLiveFailures.includes(id);
-    if (probe.hasSceneVideo) {
-      sceneMode = 'video';
-    } else if (config?.sceneLive !== false && !failedLive) {
+    if (config?.sceneLive !== false && !failedLive) {
       sceneMode = 'live';
+    } else if (probe.hasSceneVideo) {
+      sceneMode = 'video';
     } else {
       sceneMode = 'preview';
     }
@@ -1280,6 +1396,7 @@ function inspectWeProjectDir({
       slidesAbs: slides,
       sceneContainerAbs,
       hasSceneVideo: Boolean(probe.hasSceneVideo),
+      hasSceneImage: Boolean(probe.hasSceneImage),
       hasSceneAudio: Boolean(probe.hasSceneAudio),
       looseAudioAbs,
       webEntryRel: kind === 'web' && primaryAbs
@@ -1778,6 +1895,7 @@ export async function scanWallpaperLibrary({
     steamFound: discovery.steamRoots.length > 0,
     weInstalled: Boolean(discovery.weInstallDir),
     weInstallDir: discovery.weInstallDir || '',
+    weInstallDirs: Array.isArray(discovery.weInstallDirs) ? discovery.weInstallDirs : [],
     steamRootsCount: discovery.steamRoots.length,
     workshopDirsCount: discovery.workshopDirs.length,
     hiddenWorkshopCount: discovery.hiddenWorkshopIds.size,

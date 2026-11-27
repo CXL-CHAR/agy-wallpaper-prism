@@ -306,7 +306,7 @@ export function writeAtomicJsonSync(targetPath, data) {
   }
 }
 
-/** Non-blocking async atomic JSON writer (`.tmp<pid>.<seq>` -> `rename`). */
+/** Non-blocking async atomic JSON writer (`.tmp<pid>.<seq>` -> `rename` with Windows backoff retry). */
 export async function writeAtomicJsonAsync(targetPath, data) {
   const dir = dirname(targetPath);
   await mkdirAsync(dir, { recursive: true });
@@ -315,22 +315,32 @@ export async function writeAtomicJsonAsync(targetPath, data) {
   const payload = `${JSON.stringify(data, null, 2)}\n`;
 
   await writeFileAsync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-  try {
-    await renameAsync(tmpPath, targetPath);
-  } catch (err) {
-    if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY')) {
-      try {
-        if (existsSync(targetPath)) await unlinkAsync(targetPath);
-        await renameAsync(tmpPath, targetPath);
-        return;
-      } catch (retryErr) {
-        try { await unlinkAsync(tmpPath); } catch { /* ignore */ }
-        throw retryErr;
+  const retryDelays = [15, 45, 120];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    try {
+      await renameAsync(tmpPath, targetPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY')) {
+        if (attempt < retryDelays.length) {
+          await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+          continue;
+        }
+        try {
+          if (existsSync(targetPath)) await unlinkAsync(targetPath);
+          await renameAsync(tmpPath, targetPath);
+          return;
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
       }
+      break;
     }
-    try { await unlinkAsync(tmpPath); } catch { /* ignore */ }
-    throw err;
   }
+  try { await unlinkAsync(tmpPath); } catch { /* ignore */ }
+  throw lastErr;
 }
 
 function sweepOrphanTempFiles(dir) {
@@ -631,7 +641,13 @@ export async function createPrismStore(opts = {}) {
     const snapshot = { ...config };
     const waiters = pendingFlushResolvers.splice(0);
     return enqueueWrite(async () => {
-      await writeAtomicJsonAsync(configPath, snapshot);
+      try {
+        await writeAtomicJsonAsync(configPath, snapshot);
+      } catch (err) {
+        // Never crash the sidecar on transient Windows AV/filesystem lock; re-mark dirty so next write retries cleanly
+        configDirty = true;
+        throw err;
+      }
     }).finally(() => {
       for (const r of waiters) r();
     });
@@ -643,7 +659,7 @@ export async function createPrismStore(opts = {}) {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
-        flushConfigNow();
+        void flushConfigNow().catch(() => {});
       }, debounceMs);
       if (typeof debounceTimer.unref === 'function') debounceTimer.unref();
       return Promise.resolve();
@@ -659,7 +675,7 @@ export async function createPrismStore(opts = {}) {
       if (!microtaskScheduled) {
         microtaskScheduled = true;
         queueMicrotask(() => {
-          flushConfigNow();
+          void flushConfigNow().catch(() => {});
         });
       }
     });
@@ -848,6 +864,27 @@ export async function createPrismStore(opts = {}) {
       && patch.preset !== config.preset
     ) {
       mergedPatch = { ...SCENE_PRESETS[patch.preset].patch, ...patch };
+    }
+
+    // Merge incremental `accentCache` deltas server-side (capped to 250 recent entries)
+    // so Studio can send 1-entry patches without overwriting concurrent entries or bloating payloads.
+    if (
+      mergedPatch.accentCache
+      && typeof mergedPatch.accentCache === 'object'
+      && !Array.isArray(mergedPatch.accentCache)
+      && Object.keys(mergedPatch.accentCache).length > 0
+    ) {
+      const combined = { ...(config.accentCache || {}), ...mergedPatch.accentCache };
+      const keys = Object.keys(combined);
+      if (keys.length > 250) {
+        const trimmed = {};
+        for (const k of keys.slice(keys.length - 250)) {
+          trimmed[k] = combined[k];
+        }
+        mergedPatch.accentCache = trimmed;
+      } else {
+        mergedPatch.accentCache = combined;
+      }
     }
 
     // Mutate in-memory config synchronously (`<0.05ms`)

@@ -290,6 +290,131 @@ export function buildVirtualFaststartFromFile(absPath, maxMoovBytes = MP4_VFS_MA
   }
 }
 
+/**
+ * Compute a zero-disk-copy virtual faststart layout over a contiguous byte slice `[sliceOffset, sliceOffset + sliceLength)`
+ * inside a larger container file (e.g. an uncompressed `TEXB0004`/`.mp4` entry inside `scene.pkg`).
+ */
+export function buildVirtualFaststartFromFileSlice(
+  absPath,
+  sliceOffset,
+  sliceLength,
+  maxMoovBytes = MP4_VFS_MAX_MOOV_BYTES,
+) {
+  if (
+    !Number.isSafeInteger(sliceOffset) || sliceOffset < 0
+    || !Number.isSafeInteger(sliceLength) || sliceLength < 32
+  ) {
+    return { kind: 'none', reason: 'invalid-slice' };
+  }
+
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch {
+    return { kind: 'none', reason: 'stat-failed' };
+  }
+  if (!st.isFile() || sliceOffset + sliceLength > st.size) {
+    return { kind: 'none', reason: 'slice-out-of-bounds' };
+  }
+
+  let fd;
+  try {
+    fd = openSync(absPath, 'r');
+  } catch {
+    return { kind: 'none', reason: 'open-failed' };
+  }
+
+  try {
+    const topRes = listTopBoxes(fd, sliceLength, { earlyStopOnFrontMoov: true, baseOffset: sliceOffset });
+    if (!topRes) return { kind: 'none', reason: 'bad-top-boxes' };
+    if (topRes.earlyFrontMoov) {
+      return { kind: 'plain', size: sliceLength, mtimeMs: Math.round(st.mtimeMs), sliceOffset };
+    }
+    const boxes = topRes.boxes;
+    const moovs = boxes.filter((b) => b.type === 'moov');
+    const mdats = boxes.filter((b) => b.type === 'mdat');
+    if (moovs.length !== 1 || mdats.length === 0) {
+      return { kind: 'none', reason: 'multi-or-missing-moov-mdat' };
+    }
+    const moov = moovs[0];
+    const firstMdat = mdats[0];
+    const lastMdat = mdats[mdats.length - 1];
+
+    if (moov.start < firstMdat.start) {
+      return { kind: 'plain', size: sliceLength, mtimeMs: Math.round(st.mtimeMs), sliceOffset };
+    }
+    if (lastMdat.end > moov.start) {
+      return { kind: 'none', reason: 'mdat-after-moov' };
+    }
+    if (moov.size > maxMoovBytes) {
+      return { kind: 'none', reason: 'moov-too-large' };
+    }
+
+    const moovRaw = Buffer.allocUnsafe(moov.size);
+    const n = readSync(fd, moovRaw, 0, moov.size, sliceOffset + moov.start);
+    if (n !== moov.size) return { kind: 'none', reason: 'short-moov-read' };
+    if (hasBailMarker(moovRaw)) return { kind: 'none', reason: 'fragmented-or-encrypted' };
+
+    const parsed = chunkOffsetTables(moovRaw);
+    if (!parsed) return { kind: 'none', reason: 'unsupported-stbl' };
+
+    const insertAt = firstMdat.start;
+    const delta = moov.size;
+    const mdatSpan = { start: firstMdat.start, end: lastMdat.end };
+    const patched = patchMoovBuffer(moovRaw, parsed.tables, delta, mdatSpan);
+    if (!patched) return { kind: 'none', reason: 'offset-out-of-bounds' };
+
+    const segments = [];
+    let vPos = 0;
+    const pushFile = (relOffset, length) => {
+      if (length <= 0) return;
+      segments.push({
+        kind: 'file',
+        fileOffset: sliceOffset + relOffset,
+        length,
+        virtualStart: vPos,
+        virtualEnd: vPos + length,
+      });
+      vPos += length;
+    };
+    const pushMem = (buffer) => {
+      segments.push({
+        kind: 'mem',
+        buffer,
+        length: buffer.length,
+        virtualStart: vPos,
+        virtualEnd: vPos + buffer.length,
+      });
+      vPos += buffer.length;
+    };
+
+    pushFile(0, insertAt);
+    pushMem(patched.buf);
+    pushFile(insertAt, moov.start - insertAt);
+    pushFile(moov.end, sliceLength - moov.end);
+
+    if (vPos !== sliceLength) {
+      return { kind: 'none', reason: 'size-mismatch' };
+    }
+
+    return {
+      kind: 'virtual',
+      size: sliceLength,
+      mtimeMs: Math.round(st.mtimeMs),
+      sliceOffset,
+      moov: patched.buf,
+      segments,
+      delta,
+      patched: patched.patched,
+      tracks: parsed.tracks,
+    };
+  } catch {
+    return { kind: 'none', reason: 'exception' };
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
 /** Materialize a byte slice `[start, endInclusive]` from a virtual layout into a Buffer (great for tests/small ranges). */
 export function readVirtualSliceSync(absPath, layout, start = 0, endInclusive = layout.size - 1) {
   const s = Math.max(0, start);
@@ -447,6 +572,47 @@ export function createMp4VfsKit({
     return layout.kind === 'virtual' ? layout : null;
   }
 
+  function layoutForSlice(absPath, sliceOffset, sliceLength) {
+    const fileKey = stampOf(absPath);
+    if (!fileKey) return { kind: 'none', reason: 'missing' };
+    const key = `${fileKey}:${sliceOffset}:${sliceLength}`;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+    const res = buildVirtualFaststartFromFileSlice(absPath, sliceOffset, sliceLength, maxMoovBytes);
+    cache.set(key, res);
+    if (res.kind === 'virtual' && res.moov) {
+      cachedBytes += res.moov.length;
+    }
+    evictIfNeeded();
+    return res;
+  }
+
+  function pinnedFaststartSliceVariant(absPath, sliceOffset, sliceLength, token) {
+    const fileKey = stampOf(absPath);
+    if (!fileKey) return null;
+    const sliceStamp = `${fileKey}:${sliceOffset}:${sliceLength}`;
+    const pinKey = String(token || `${absPath}:${sliceOffset}`);
+    const prev = pinnedByToken.get(pinKey);
+    if (prev && prev.stamp === sliceStamp) {
+      pinnedByToken.delete(pinKey);
+      pinnedByToken.set(pinKey, prev);
+      return prev.layout.kind === 'virtual' ? prev.layout : null;
+    }
+    const layout = layoutForSlice(absPath, sliceOffset, sliceLength);
+    if (pinnedByToken.has(pinKey)) pinnedByToken.delete(pinKey);
+    pinnedByToken.set(pinKey, { stamp: sliceStamp, layout });
+    while (pinnedByToken.size > pinLimit) {
+      const first = pinnedByToken.keys().next();
+      if (first.done) break;
+      pinnedByToken.delete(first.value);
+    }
+    return layout.kind === 'virtual' ? layout : null;
+  }
+
   function matchesPinToken(pinKey, token) {
     return pinKey === token
       || pinKey.startsWith(`${token}:`)
@@ -495,6 +661,7 @@ export function createMp4VfsKit({
   return {
     layoutFor,
     pinnedFaststartVariant,
+    pinnedFaststartSliceVariant,
     unpin,
     unpinExcept,
     clear,

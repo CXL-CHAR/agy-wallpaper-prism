@@ -22,13 +22,21 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { Writable } from 'node:stream';
 import { createMp4VfsKit, createVirtualSegmentStream, probeMp4Metadata } from './mp4-vfs.mjs';
 import {
-  extractSceneAudioPayload,
-  extractSceneVideoPayload,
+  extractSceneAudioPayloadAsync,
+  extractSceneBackgroundImageAsync,
+  extractSceneImagePayload,
+  extractSceneLayerMaskAsync,
+  extractScenePuppetMeshAsync,
+  extractSceneVideoPayloadAsync,
+  inspectSceneAudioSlice,
+  inspectSceneVideoSlice,
+  inspectSceneVisualPlan,
 } from './pkg-scene.mjs';
 import {
   buildBuiltinAuroraSvg,
@@ -36,6 +44,44 @@ import {
   injectWebWallpaperHtml,
 } from './runtime/web-shim.mjs';
 import { cleanHostEnv } from './scanner.mjs';
+import { handleLocalAssetsRequest, validateWeAssetsDir } from './we-assets.mjs';
+
+const require = createRequire(import.meta.url);
+const WEBWALLGL_ENGINE_ALLOWED_EXTS = new Set(['.js', '.mjs', '.wasm', '.map']);
+let cachedWebWallGLPkgDir = '';
+let cachedWebWallGLEngineVer = '';
+
+/**
+ * Resolves the installed `webwallgl` npm package directory lazily so runtime
+ * installs without process restart can be picked up cleanly.
+ */
+export function resolveWebWallGLPkgDir() {
+  if (cachedWebWallGLPkgDir && existsSync(join(cachedWebWallGLPkgDir, 'webwallgl.global.min.js'))) {
+    return cachedWebWallGLPkgDir;
+  }
+  try {
+    const pkgJsonPath = require.resolve('webwallgl/package.json');
+    const pkgDir = dirname(pkgJsonPath);
+    if (existsSync(join(pkgDir, 'webwallgl.global.min.js'))) {
+      cachedWebWallGLPkgDir = pkgDir;
+      cachedWebWallGLEngineVer = '';
+      return pkgDir;
+    }
+  } catch { /* webwallgl not installed */ }
+  return '';
+}
+
+function getWebWallGLEngineVersion(pkgDir = resolveWebWallGLPkgDir()) {
+  if (!pkgDir) return '0';
+  if (cachedWebWallGLEngineVer) return cachedWebWallGLEngineVer;
+  try {
+    const buf = readFileSync(join(pkgDir, 'webwallgl.global.min.js'));
+    cachedWebWallGLEngineVer = createHash('sha256').update(buf).digest('hex').slice(0, 12);
+  } catch {
+    cachedWebWallGLEngineVer = '0';
+  }
+  return cachedWebWallGLEngineVer;
+}
 
 const MIME_BY_EXT = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -43,6 +89,7 @@ const MIME_BY_EXT = Object.freeze({
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.cjs': 'text/javascript; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
@@ -74,10 +121,15 @@ const MIME_BY_EXT = Object.freeze({
   '.otf': 'font/otf',
   '.glb': 'model/gltf-binary',
   '.gltf': 'model/gltf+json',
+  '.pkg': 'application/octet-stream',
+  '.tex': 'application/octet-stream',
+  '.mdl': 'application/octet-stream',
   '.txt': 'text/plain; charset=utf-8',
   '.frag': 'text/plain; charset=utf-8',
   '.vert': 'text/plain; charset=utf-8',
   '.glsl': 'text/plain; charset=utf-8',
+  '.hlsl': 'text/plain; charset=utf-8',
+  '.h': 'text/plain; charset=utf-8',
 });
 
 const SAFE_TOKEN_RE = /^[a-zA-Z0-9_-]{1,120}$/;
@@ -87,6 +139,8 @@ const MSE_HEAD_PROBE_BYTES = 65536;
 const MSE_TAIL_PROBE_BYTES = 262144;
 const MSE_MAX_CONCURRENCY = 2;
 const ANIMATABLE_PREVIEW_EXTS = new Set(['.gif', '.webp']);
+const DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES = 1024 * 1024; // 1 MiB bounded 206 chunks
+const MAX_HEADER_RANGE_CAP_BYTES = 4 * 1024 * 1024;
 
 let cachedFfmpegResolution = null;
 
@@ -120,6 +174,42 @@ function resolveFfmpegCapability() {
   }
   cachedFfmpegResolution = { available: false, bin: '' };
   return cachedFfmpegResolution;
+}
+
+let cachedHwH264Encoder = null;
+let hwH264ProbeInflight = null;
+
+/** Lazily probe hardware H.264 encoders (`h264_nvenc` -> `h264_qsv` -> `h264_amf`) once, falling back to `libx264`. */
+export async function resolveHwH264EncoderAsync(ffmpegBin = '') {
+  if (cachedHwH264Encoder) return cachedHwH264Encoder;
+  const bin = ffmpegBin || resolveFfmpegCapability().bin;
+  if (!bin) {
+    cachedHwH264Encoder = 'libx264';
+    return cachedHwH264Encoder;
+  }
+  if (hwH264ProbeInflight) return hwH264ProbeInflight;
+
+  hwH264ProbeInflight = (async () => {
+    for (const enc of ['h264_nvenc', 'h264_qsv', 'h264_amf']) {
+      const ok = await new Promise((resolveProbe) => {
+        execFile(
+          bin,
+          ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.04', '-frames:v', '1', '-c:v', enc, '-f', 'null', '-'],
+          { timeout: 2500, windowsHide: true, env: cleanHostEnv() },
+          (err) => resolveProbe(!err),
+        );
+      });
+      if (ok) {
+        cachedHwH264Encoder = enc;
+        return enc;
+      }
+    }
+    cachedHwH264Encoder = 'libx264';
+    return cachedHwH264Encoder;
+  })().finally(() => {
+    hwH264ProbeInflight = null;
+  });
+  return hwH264ProbeInflight;
 }
 
 function detectMseCodecInBuffer(slice) {
@@ -193,6 +283,34 @@ export function mimeForPath(filePath, fallback = 'application/octet-stream') {
   return MIME_BY_EXT[ext] || fallback;
 }
 
+function sniffImageMime(absPath, fallbackMime) {
+  let fd = -1;
+  try {
+    fd = openSync(absPath, 'r');
+    const hdr = Buffer.allocUnsafe(12);
+    const n = readSync(fd, hdr, 0, 12, 0);
+    if (n >= 12 && hdr[0] === 0x52 && hdr[1] === 0x49 && hdr[2] === 0x46 && hdr[3] === 0x46
+      && hdr[8] === 0x57 && hdr[9] === 0x45 && hdr[10] === 0x42 && hdr[11] === 0x50) {
+      return 'image/webp';
+    }
+    if (n >= 4 && hdr[0] === 0x89 && hdr[1] === 0x50 && hdr[2] === 0x4e && hdr[3] === 0x47) return 'image/png';
+    if (n >= 3 && hdr[0] === 0xff && hdr[1] === 0xd8 && hdr[2] === 0xff) return 'image/jpeg';
+    if (n >= 4 && hdr[0] === 0x47 && hdr[1] === 0x49 && hdr[2] === 0x46 && hdr[3] === 0x38) return 'image/gif';
+    if (n >= 2 && hdr[0] === 0x42 && hdr[1] === 0x4d) return 'image/bmp';
+  } catch { /* ignore */ } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  return fallbackMime;
+}
+
+function resolveProxyOriginBase(req) {
+  const raw = String(req.headers['x-prism-proxy-base'] || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  return /^plugin:\/\/[a-z0-9._-]+(?::\d+)?\/media-proxy$/i.test(raw) ? raw : '';
+}
+
 export function tokenForWallpaperId(id) {
   const s = String(id || '').trim();
   if (SAFE_TOKEN_RE.test(s)) return s;
@@ -263,13 +381,16 @@ function resolveWebAssetPath(rootDir, subSegments) {
   const absRoot = resolve(rootDir);
   let realRoot;
   try {
-    realRoot = realpathSync(absRoot);
+    realRoot = typeof realpathSync.native === 'function' ? realpathSync.native(absRoot) : realpathSync(absRoot);
   } catch {
     return { status: 404, absPath: null };
   }
 
-  const candidate = resolve(absRoot, ...decodedSegs);
-  const relCheck = relative(absRoot, candidate);
+  const candidate = resolve(realRoot, ...decodedSegs);
+  const relCheck = relative(
+    process.platform === 'win32' ? realRoot.toLowerCase() : realRoot,
+    process.platform === 'win32' ? candidate.toLowerCase() : candidate,
+  );
   if (!relCheck || relCheck.startsWith('..') || relCheck.includes(`..${sep}`)) {
     return { status: 403, absPath: null };
   }
@@ -283,8 +404,10 @@ function resolveWebAssetPath(rootDir, subSegments) {
     if (lst.isSymbolicLink()) {
       return { status: 403, absPath: null };
     }
-    const realCand = realpathSync(candidate);
-    if (realCand !== realRoot && !realCand.startsWith(realRoot + sep)) {
+    const realCand = typeof realpathSync.native === 'function' ? realpathSync.native(candidate) : realpathSync(candidate);
+    const rLow = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+    const cLow = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+    if (cLow !== rLow && !cLow.startsWith(rLow + sep)) {
       return { status: 403, absPath: null };
     }
     if (!lst.isFile()) {
@@ -312,6 +435,7 @@ export function parseByteRange(rangeHeader, totalSize) {
 
   let start;
   let end;
+  let openEnded = false;
   if (startStr === '') {
     // Suffix byte-range-spec: bytes=-500
     const suffixLen = Number(endStr);
@@ -320,12 +444,13 @@ export function parseByteRange(rangeHeader, totalSize) {
     end = totalSize - 1;
   } else {
     start = Number(startStr);
-    end = endStr === '' ? totalSize - 1 : Number(endStr);
+    openEnded = endStr === '';
+    end = openEnded ? totalSize - 1 : Number(endStr);
     if (!Number.isInteger(start) || !Number.isInteger(end)) return { valid: false };
     if (start < 0 || start >= totalSize || start > end) return { valid: false };
     end = Math.min(end, totalSize - 1);
   }
-  return { valid: true, start, end };
+  return { valid: true, start, end, openEnded };
 }
 
 export function buildVideoStageHtml({ mediaSrc, audioSrc = '', posterSrc = '', sid = '', cfg = {} } = {}) {
@@ -426,11 +551,11 @@ try { window.__agyDomTranslatorInitialized = true; } catch (_) {}
   v.loop=Boolean(S.loop);
   v.playbackRate=S.playbackRate||1;
   if(S.posterSrc)v.poster=S.posterSrc;
+  var audioLoaded=false;
   if(S.audioSrc){
     a=document.createElement('audio');
     a.loop=true;
-    a.preload='auto';
-    a.src=S.audioSrc;
+    a.preload='none';
     document.body.appendChild(a);
   }
   var armRvfc=function(){
@@ -448,10 +573,19 @@ try { window.__agyDomTranslatorInitialized = true; } catch (_) {}
   var syncAudio=function(){
     if(!a)return;
     try{
+      var wantSound=!S.paused&&!S.muted&&S.volume>0.005;
       a.volume=S.muted?0:Math.max(0,Math.min(1,Number(S.volume)||0));
       a.muted=Boolean(S.muted);
-      if(S.paused||S.muted)a.pause();
-      else a.play().catch(function(){});
+      if(!wantSound){
+        if(audioLoaded)a.pause();
+        return;
+      }
+      if(!audioLoaded&&S.audioSrc){
+        audioLoaded=true;
+        a.preload='auto';
+        a.src=S.audioSrc;
+      }
+      a.play().catch(function(){});
     }catch(_){}
   };
   var tryUnmute=function(force){
@@ -633,13 +767,23 @@ export async function createMediaServer(opts = {}) {
   const cacheDirGetter = typeof opts.getCacheDir === 'function'
     ? opts.getCacheDir
     : () => (typeof opts.cacheDir === 'string' ? opts.cacheDir : '');
+  let weAssetsDirGetter = typeof opts.getWeAssetsDir === 'function'
+    ? opts.getWeAssetsDir
+    : () => (typeof opts.weAssetsDir === 'string' ? opts.weAssetsDir : '');
+  const isWeAssetsAvailable = () => Boolean(validateWeAssetsDir(weAssetsDirGetter()));
 
   const vfsKit = createMp4VfsKit();
   const registry = new Map(); // token -> entry
   const sockets = new Set();
   const activeStreams = new Set();
+  const activeStreamTokens = new Map(); // stream -> { token, isPreview }
   const activeProcs = new Set();
-  const activeMseHandles = new Set(); // { ff, killFf, res } in FIFO insertion order
+  const activeMseHandles = new Set(); // { ff, killFf, res, token } in FIFO insertion order
+  let activeWallpaperToken = '';
+  const sceneTokenAborts = new Map(); // token -> AbortController
+  const SCENE_EXTRACT_MAX_CONCURRENCY = 2;
+  let sceneExtractActive = 0;
+  const sceneExtractQueue = []; // { token, signal, run, resolve }
 
   // Bounded LRU for extracted `scene.pkg` MP4 / audio buffers
   const scenePayloadCache = new Map();
@@ -905,7 +1049,56 @@ export async function createMediaServer(opts = {}) {
     return job;
   }
 
+  const sceneFilePathCache = new Map();
+  const sceneExtractInflight = new Map();
+  const sceneVisualPlanCache = new Map();
+  const sceneSliceCache = new Map();
+  const SCENE_FILE_CACHE_MAX_ENTRIES = 96;
+  const SCENE_PLAN_CACHE_MAX_ENTRIES = 96;
+
+  function getCachedSceneVisualPlan(containerAbs, mtimeTag) {
+    const key = `${containerAbs}|${mtimeTag}`;
+    if (sceneVisualPlanCache.has(key)) {
+      const hit = sceneVisualPlanCache.get(key);
+      sceneVisualPlanCache.delete(key);
+      sceneVisualPlanCache.set(key, hit);
+      return hit;
+    }
+    const plan = inspectSceneVisualPlan(containerAbs);
+    sceneVisualPlanCache.set(key, plan || null);
+    while (sceneVisualPlanCache.size > SCENE_PLAN_CACHE_MAX_ENTRIES) {
+      const oldest = sceneVisualPlanCache.keys().next().value;
+      sceneVisualPlanCache.delete(oldest);
+    }
+    return plan;
+  }
+
+  function getCachedSceneSlice(containerAbs, mtimeTag, kind) {
+    const key = `${containerAbs}|${mtimeTag}|${kind}`;
+    if (sceneSliceCache.has(key)) {
+      const hit = sceneSliceCache.get(key);
+      sceneSliceCache.delete(key);
+      sceneSliceCache.set(key, hit);
+      return hit;
+    }
+    const slice = kind === 'vid'
+      ? inspectSceneVideoSlice(containerAbs)
+      : inspectSceneAudioSlice(containerAbs);
+    sceneSliceCache.set(key, slice || null);
+    while (sceneSliceCache.size > SCENE_PLAN_CACHE_MAX_ENTRIES) {
+      const oldest = sceneSliceCache.keys().next().value;
+      sceneSliceCache.delete(oldest);
+    }
+    return slice || null;
+  }
+
   function getCachedSceneBuffer(cacheKey, loaderFn) {
+    const fileHit = sceneFilePathCache.get(cacheKey);
+    if (fileHit && fileHit.absPath && existsSync(fileHit.absPath)) {
+      sceneFilePathCache.delete(cacheKey);
+      sceneFilePathCache.set(cacheKey, fileHit);
+      return fileHit;
+    }
     const hit = scenePayloadCache.get(cacheKey);
     if (hit) {
       scenePayloadCache.delete(cacheKey);
@@ -914,6 +1107,14 @@ export async function createMediaServer(opts = {}) {
     }
     const loaded = loaderFn();
     if (!loaded) return null;
+    if (loaded.kind === 'file' && loaded.absPath) {
+      sceneFilePathCache.set(cacheKey, loaded);
+      while (sceneFilePathCache.size > SCENE_FILE_CACHE_MAX_ENTRIES) {
+        const oldest = sceneFilePathCache.keys().next().value;
+        sceneFilePathCache.delete(oldest);
+      }
+      return loaded;
+    }
     if (loaded.kind === 'buffer' && loaded.bytes && loaded.bytes.byteLength <= SCENE_BUFFER_CACHE_MAX_BYTES) {
       while (
         scenePayloadCache.size > 0
@@ -932,11 +1133,114 @@ export async function createMediaServer(opts = {}) {
     return loaded;
   }
 
+  function getTokenAbortController(token) {
+    const tok = String(token || '').trim();
+    if (!tok) return new AbortController();
+    let ac = sceneTokenAborts.get(tok);
+    if (!ac || ac.signal.aborted) {
+      ac = new AbortController();
+      sceneTokenAborts.set(tok, ac);
+    }
+    return ac;
+  }
+
+  function drainSceneExtractQueue() {
+    while (sceneExtractActive < SCENE_EXTRACT_MAX_CONCURRENCY && sceneExtractQueue.length > 0 && !serverClosed) {
+      const task = sceneExtractQueue.shift();
+      if (!task) continue;
+      if (task.signal?.aborted || (task.token && activeWallpaperToken && task.token !== activeWallpaperToken)) {
+        try { task.resolve(null); } catch { /* ignore */ }
+        continue;
+      }
+      sceneExtractActive += 1;
+      Promise.resolve()
+        .then(() => task.run())
+        .then(task.resolve, () => task.resolve(null))
+        .finally(() => {
+          sceneExtractActive = Math.max(0, sceneExtractActive - 1);
+          drainSceneExtractQueue();
+        });
+    }
+  }
+
+  function enqueueSceneExtract(token, signal, fn) {
+    if (serverClosed || signal?.aborted) return Promise.resolve(null);
+    if (token && activeWallpaperToken && token !== activeWallpaperToken) return Promise.resolve(null);
+    return new Promise((resolveTask) => {
+      const item = { token: String(token || ''), signal, run: fn, resolve: resolveTask };
+      if (activeWallpaperToken && item.token === activeWallpaperToken) {
+        let insertAt = sceneExtractQueue.findIndex((q) => q.token !== activeWallpaperToken);
+        if (insertAt < 0) insertAt = sceneExtractQueue.length;
+        sceneExtractQueue.splice(insertAt, 0, item);
+      } else {
+        sceneExtractQueue.push(item);
+      }
+      drainSceneExtractQueue();
+    });
+  }
+
+  function getOrExtractScenePayloadAsync(cacheKey, asyncLoaderFn, { token = '' } = {}) {
+    const fileHit = sceneFilePathCache.get(cacheKey);
+    if (fileHit && fileHit.absPath && existsSync(fileHit.absPath)) {
+      sceneFilePathCache.delete(cacheKey);
+      sceneFilePathCache.set(cacheKey, fileHit);
+      return Promise.resolve(fileHit);
+    }
+    const hit = scenePayloadCache.get(cacheKey);
+    if (hit) {
+      scenePayloadCache.delete(cacheKey);
+      scenePayloadCache.set(cacheKey, hit);
+      return Promise.resolve(hit);
+    }
+    if (token && activeWallpaperToken && token !== activeWallpaperToken) {
+      return Promise.resolve(null);
+    }
+    if (sceneExtractInflight.has(cacheKey)) {
+      return sceneExtractInflight.get(cacheKey);
+    }
+    const ac = token ? getTokenAbortController(token) : null;
+    const signal = ac ? ac.signal : null;
+    const job = enqueueSceneExtract(token, signal, () => asyncLoaderFn(signal))
+      .then((loaded) => {
+        if (!loaded || signal?.aborted) return null;
+        if (token && activeWallpaperToken && token !== activeWallpaperToken) return null;
+        if (loaded.kind === 'file' && loaded.absPath) {
+          sceneFilePathCache.set(cacheKey, loaded);
+          while (sceneFilePathCache.size > SCENE_FILE_CACHE_MAX_ENTRIES) {
+            const oldest = sceneFilePathCache.keys().next().value;
+            sceneFilePathCache.delete(oldest);
+          }
+          return loaded;
+        }
+        if (loaded.kind === 'buffer' && loaded.bytes && loaded.bytes.byteLength <= SCENE_BUFFER_CACHE_MAX_BYTES) {
+          while (
+            scenePayloadCache.size > 0
+            && (
+              scenePayloadCache.size >= SCENE_BUFFER_CACHE_MAX_ENTRIES
+              || sceneCacheBytes + loaded.bytes.byteLength > SCENE_BUFFER_CACHE_MAX_BYTES
+            )
+          ) {
+            const [oldestKey, oldestVal] = scenePayloadCache.entries().next().value;
+            scenePayloadCache.delete(oldestKey);
+            sceneCacheBytes = Math.max(0, sceneCacheBytes - (oldestVal.bytes?.byteLength || 0));
+          }
+          scenePayloadCache.set(cacheKey, loaded);
+          sceneCacheBytes += loaded.bytes.byteLength;
+        }
+        return loaded;
+      })
+      .finally(() => {
+        sceneExtractInflight.delete(cacheKey);
+      });
+    sceneExtractInflight.set(cacheKey, job);
+    return job;
+  }
+
   function setCorsHeaders(res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, If-None-Match');
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, ETag, X-Prism-Mse-Mime, X-Prism-Animated-Preview');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, If-None-Match, If-Modified-Since');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-Prism-Mse-Mime, X-Prism-Animated-Preview');
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Timing-Allow-Origin', '*');
@@ -954,32 +1258,45 @@ export async function createMediaServer(opts = {}) {
     else res.end(body);
   }
 
-  function pipeTrackedStream(stream, req, res) {
+  function pipeTrackedStream(stream, req, res, { token = '', isPreview = false } = {}) {
     activeStreams.add(stream);
+    if (token) activeStreamTokens.set(stream, { token, isPreview: Boolean(isPreview) });
     let cleaned = false;
+    const dropStream = () => {
+      activeStreams.delete(stream);
+      activeStreamTokens.delete(stream);
+    };
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      activeStreams.delete(stream);
+      dropStream();
       try { stream.destroy(); } catch { /* ignore */ }
     };
     req.on('aborted', cleanup);
     res.on('close', () => {
       if (!res.writableEnded) cleanup();
-      else activeStreams.delete(stream);
+      else dropStream();
     });
     stream.on('error', () => {
-      activeStreams.delete(stream);
+      dropStream();
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
       }
       try { res.end(); } catch { /* ignore */ }
     });
-    stream.on('end', () => activeStreams.delete(stream));
+    stream.on('end', dropStream);
     stream.pipe(res);
   }
 
-  function serveBufferWithRange(req, res, bytes, mime, etag = '') {
+  function resolveOpenEndedRangeCap(req, defaultCap = 0) {
+    const rawHdr = Number(req.headers['x-prism-range-cap']);
+    if (Number.isInteger(rawHdr) && rawHdr >= 65536) {
+      return Math.min(rawHdr, MAX_HEADER_RANGE_CAP_BYTES);
+    }
+    return Number.isInteger(defaultCap) && defaultCap > 0 ? defaultCap : 0;
+  }
+
+  function serveBufferWithRange(req, res, bytes, mime, etag = '', { cacheControl = 'public, max-age=300', maxOpenEndedRangeBytes = 0 } = {}) {
     const buf = Buffer.isBuffer(bytes)
       ? bytes
       : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -987,7 +1304,7 @@ export async function createMediaServer(opts = {}) {
     const headers = {
       'Content-Type': mime,
       'Accept-Ranges': 'bytes',
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': cacheControl,
     };
     if (etag) {
       headers.ETag = etag;
@@ -1010,10 +1327,12 @@ export async function createMediaServer(opts = {}) {
     }
 
     if (range && range.valid) {
-      const slice = buf.subarray(range.start, range.end + 1);
+      const cap = resolveOpenEndedRangeCap(req, maxOpenEndedRangeBytes);
+      const end = range.openEnded && cap > 0 ? Math.min(range.end, range.start + cap - 1) : range.end;
+      const slice = buf.subarray(range.start, end + 1);
       res.writeHead(206, {
         ...headers,
-        'Content-Range': `bytes ${range.start}-${range.end}/${totalSize}`,
+        'Content-Range': `bytes ${range.start}-${end}/${totalSize}`,
         'Content-Length': slice.length,
       });
       if (req.method === 'HEAD') res.end();
@@ -1033,7 +1352,18 @@ export async function createMediaServer(opts = {}) {
     req,
     res,
     absPath,
-    { useMp4Vfs = false, sessionKey = '', cacheControl = 'public, max-age=300', extraHeaders = null } = {},
+    {
+      useMp4Vfs = false,
+      sessionKey = '',
+      cacheControl = 'public, max-age=300',
+      extraHeaders = null,
+      maxOpenEndedRangeBytes = 0,
+      sliceOffset = 0,
+      sliceLength = 0,
+      mimeOverride = '',
+      token = '',
+      isPreview = false,
+    } = {},
   ) {
     let st;
     try {
@@ -1048,25 +1378,46 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
-    const mime = mimeForPath(absPath);
-    const ext = extname(absPath).toLowerCase();
-    const vfsVariant = useMp4Vfs && (ext === '.mp4' || ext === '.m4v' || ext === '.mov')
-      ? vfsKit.pinnedFaststartVariant(absPath, sessionKey || absPath)
-      : null;
-    const layout = vfsVariant || { kind: 'plain', absPath, size: st.size };
+    const isSlice = Number.isInteger(sliceLength) && sliceLength > 0;
+    if (isSlice && (!Number.isInteger(sliceOffset) || sliceOffset < 0 || sliceOffset + sliceLength > st.size)) {
+      sendJson(req, res, 416, { error: 'Requested slice out of bounds' });
+      return;
+    }
 
-    const totalSize = layout.kind === 'virtual' ? layout.size : st.size;
-    const etag = `"${totalSize.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}-${layout.kind === 'virtual' ? 'vfs' : 'raw'}"`;
+    const baseMime = mimeOverride || mimeForPath(absPath);
+    const mime = !isSlice && baseMime.startsWith('image/')
+      ? sniffImageMime(absPath, baseMime)
+      : baseMime;
+    const ext = extname(absPath).toLowerCase();
+    const isMp4Media = mime === 'video/mp4' || ext === '.mp4' || ext === '.m4v' || ext === '.mov';
+    const vfsVariant = useMp4Vfs && isMp4Media
+      ? (isSlice
+          ? vfsKit.pinnedFaststartSliceVariant(absPath, sliceOffset, sliceLength, sessionKey || `${absPath}:${sliceOffset}`)
+          : vfsKit.pinnedFaststartVariant(absPath, sessionKey || absPath))
+      : null;
+    const rawSize = isSlice ? sliceLength : st.size;
+    const layout = vfsVariant || { kind: 'plain', absPath, size: rawSize, sliceOffset: isSlice ? sliceOffset : 0 };
+
+    const totalSize = layout.kind === 'virtual' ? layout.size : rawSize;
+    const etag = isSlice
+      ? `"${totalSize.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}-${sliceOffset.toString(16)}-${layout.kind === 'virtual' ? 'svfs' : 'sraw'}"`
+      : `"${totalSize.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}-${layout.kind === 'virtual' ? 'vfs' : 'raw'}"`;
 
     const baseHeaders = {
       'Content-Type': mime,
       'Accept-Ranges': 'bytes',
       'Cache-Control': cacheControl,
       ETag: etag,
+      'Last-Modified': st.mtime.toUTCString(),
       ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
     };
 
-    if (!req.headers.range && req.headers['if-none-match'] === etag) {
+    const inm = req.headers['if-none-match'];
+    const ims = req.headers['if-modified-since'];
+    const imsMs = typeof ims === 'string' && ims.trim() ? Date.parse(ims) : NaN;
+    const notModifiedByEtag = typeof inm === 'string' && inm === etag;
+    const notModifiedByDate = Number.isFinite(imsMs) && Math.floor(st.mtimeMs / 1000) <= Math.floor(imsMs / 1000);
+    if (!req.headers.range && (notModifiedByEtag || (!inm && notModifiedByDate))) {
       res.writeHead(304, baseHeaders);
       res.end();
       return;
@@ -1083,8 +1434,10 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
+    const cap = resolveOpenEndedRangeCap(req, maxOpenEndedRangeBytes);
     const start = range ? range.start : 0;
-    const end = range ? range.end : Math.max(0, totalSize - 1);
+    const rawEnd = range ? range.end : Math.max(0, totalSize - 1);
+    const end = range && range.openEnded && cap > 0 ? Math.min(rawEnd, start + cap - 1) : rawEnd;
     const contentLength = totalSize === 0 ? 0 : (end - start + 1);
     const status = range ? 206 : 200;
     const headers = {
@@ -1099,13 +1452,14 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
+    const baseOff = isSlice ? sliceOffset : 0;
     const stream = layout.kind === 'virtual'
       ? createVirtualSegmentStream(absPath, layout, start, end)
-      : createReadStream(absPath, { start, end, highWaterMark: 512 * 1024 });
-    pipeTrackedStream(stream, req, res);
+      : createReadStream(absPath, { start: baseOff + start, end: baseOff + end, highWaterMark: 512 * 1024 });
+    pipeTrackedStream(stream, req, res, { token, isPreview });
   }
 
-  function resolveMseVideoSource(entry, token) {
+  async function resolveMseVideoSourceAsync(entry, token) {
     const fsMeta = entry?._fs || {};
     const isSceneSource = entry?.kind === 'scene' || (!fsMeta.primaryAbs && Boolean(fsMeta.hasSceneVideo));
     if (isSceneSource) {
@@ -1115,15 +1469,10 @@ export async function createMediaServer(opts = {}) {
       let mtimeTag = '0';
       try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
       const cacheDir = cacheDirGetter() || join(tmpdir(), 'agy-wallpaper-prism-cache');
-      const payload = getCachedSceneBuffer(
+      const payload = await getOrExtractScenePayloadAsync(
         `vid:${token}:${mtimeTag}:disk`,
-        () => {
-          try {
-            return extractSceneVideoPayload(fsMeta.sceneContainerAbs, { cacheDir });
-          } catch {
-            return null;
-          }
-        },
+        () => extractSceneVideoPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }).catch(() => null),
+        { token },
       );
       if (!payload || payload.kind !== 'file' || !payload.absPath) {
         return { status: 404, error: 'Scene embedded video could not be materialized to disk for MSE fMP4' };
@@ -1194,8 +1543,56 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
+    if (parts[0] === 'api' && parts[1] === 'local-assets') {
+      void handleLocalAssetsRequest(req, res, {
+        getAssetsDir: weAssetsDirGetter,
+        sendJson,
+        serveFileWithRange,
+      }).catch(() => {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          sendJson(req, res, 500, { error: 'WE local assets handler failed' });
+        }
+      });
+      return;
+    }
+
+    if (parts[0] === 'scene-live' && parts[1] === 'engine') {
+      const pkgDir = resolveWebWallGLPkgDir();
+      if (!pkgDir) {
+        sendJson(req, res, 404, { error: 'webwallgl engine package not installed' });
+        return;
+      }
+      const subParts = parts.slice(2);
+      const resolved = resolveWebAssetPath(pkgDir, subParts);
+      if (resolved.status === 403) {
+        sendJson(req, res, 403, { error: 'Forbidden: path outside webwallgl package' });
+        return;
+      }
+      if (resolved.status !== 200 || !resolved.absPath) {
+        sendJson(req, res, 404, { error: 'WebWallGL engine asset not found' });
+        return;
+      }
+      if (!WEBWALLGL_ENGINE_ALLOWED_EXTS.has(extname(resolved.absPath).toLowerCase())) {
+        sendJson(req, res, 403, { error: 'Forbidden: disallowed webwallgl engine file type' });
+        return;
+      }
+      serveFileWithRange(req, res, resolved.absPath, {
+        useMp4Vfs: false,
+        cacheControl: 'private, max-age=0, must-revalidate',
+      });
+      return;
+    }
+
     const route = parts[0];
-    const token = parts[1] ? decodeURIComponent(parts[1]) : '';
+    let token = '';
+    if (parts[1]) {
+      try {
+        token = decodeURIComponent(parts[1]);
+      } catch {
+        sendJson(req, res, 400, { error: 'Malformed media token' });
+        return;
+      }
+    }
     const entry = token ? registry.get(token) : null;
 
     // Security: even for unknown tokens on `/web/` or `/scene-files/`, traversal was caught above;
@@ -1215,96 +1612,188 @@ export async function createMediaServer(opts = {}) {
       serveFileWithRange(req, res, fsMeta.primaryAbs, {
         useMp4Vfs: true,
         sessionKey: `${token}:${parsedUrl.searchParams.get('s') || 'main'}`,
+        cacheControl: 'no-store',
+        token,
       });
       return;
     }
 
     if (route === 'mse-fmp4') {
-      const src = resolveMseVideoSource(entry, token);
-      if (src.status !== 200 || !src.absPath) {
-        sendJson(req, res, src.status || 404, { error: src.error || 'No video file for MSE fMP4 stream' });
+      if (req.method !== 'HEAD' && activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale MSE stream' });
         return;
       }
-      const cap = resolveFfmpegCapability();
-      if (!cap.available || !cap.bin) {
-        sendJson(req, res, 501, { error: 'ffmpeg is not available for MSE fMP4 remuxing' });
-        return;
-      }
-      const mseMime = probeMseVideoMime(src.absPath);
-      const mseHeaders = {
-        'Content-Type': 'video/mp4',
-        'X-Prism-Mse-Mime': mseMime,
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Expose-Headers': 'X-Prism-Mse-Mime',
-      };
-      if (req.method === 'HEAD') {
-        res.writeHead(200, mseHeaders);
-        res.end();
-        return;
-      }
-      while (activeMseHandles.size >= MSE_MAX_CONCURRENCY) {
-        const oldest = activeMseHandles.values().next().value;
-        if (!oldest) break;
-        oldest.killFf();
-        try { if (!oldest.res.writableEnded) oldest.res.end(); } catch { /* ignore */ }
-      }
-      const ff = spawn(
-        cap.bin,
-        [
-          '-nostdin',
-          '-hide_banner',
-          '-loglevel', 'error',
-          '-i', src.absPath,
-          '-map', '0:v:0',
-          '-c:v', 'copy',
-          '-an',
-          '-f', 'mp4',
-          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-          'pipe:1',
-        ],
-        {
-          windowsHide: true,
-          env: cleanHostEnv(),
-          stdio: ['ignore', 'pipe', 'ignore'],
-        },
-      );
-      let killed = false;
-      let mseHandle = null;
-      const cleanupMseTracking = () => {
-        activeProcs.delete(ff);
-        if (mseHandle) activeMseHandles.delete(mseHandle);
-      };
-      const killFf = () => {
-        if (killed) return;
-        killed = true;
-        cleanupMseTracking();
-        try {
-          if (!ff.killed && ff.exitCode === null) {
-            ff.kill('SIGKILL');
+      const transcodeH264 = (parsedUrl.searchParams.get('transcode') || '').trim().toLowerCase() === 'h264';
+      resolveMseVideoSourceAsync(entry, token)
+        .then(async (src) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (req.method !== 'HEAD' && activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale MSE stream' });
+            return;
           }
-        } catch { /* ignore */ }
-        try { ff.stdout?.destroy(); } catch { /* ignore */ }
-      };
-      mseHandle = { ff, killFf, res };
-      activeProcs.add(ff);
-      activeMseHandles.add(mseHandle);
-      req.on('aborted', killFf);
-      res.on('close', () => {
-        if (!res.writableEnded) killFf();
-        else cleanupMseTracking();
-      });
-      ff.on('exit', cleanupMseTracking);
-      ff.on('error', () => {
-        cleanupMseTracking();
-        if (!res.headersSent) {
-          sendJson(req, res, 501, { error: 'Failed to spawn ffmpeg for MSE fMP4 remuxing' });
-        } else {
-          try { res.end(); } catch { /* ignore */ }
-        }
-      });
-      res.writeHead(200, mseHeaders);
-      ff.stdout.pipe(res);
+          if (src.status !== 200 || !src.absPath) {
+            sendJson(req, res, src.status || 404, { error: src.error || 'No video file for MSE fMP4 stream' });
+            return;
+          }
+          const cap = resolveFfmpegCapability();
+          if (!cap.available || !cap.bin) {
+            sendJson(req, res, 501, { error: 'ffmpeg is not available for MSE fMP4 remuxing' });
+            return;
+          }
+          const mseMime = transcodeH264 ? 'video/mp4; codecs="avc1.640028"' : probeMseVideoMime(src.absPath);
+          const mseHeaders = {
+            'Content-Type': 'video/mp4',
+            'X-Prism-Mse-Mime': mseMime,
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Expose-Headers': 'X-Prism-Mse-Mime',
+          };
+          if (req.method === 'HEAD') {
+            res.writeHead(200, mseHeaders);
+            res.end();
+            return;
+          }
+          while (activeMseHandles.size >= MSE_MAX_CONCURRENCY) {
+            const oldest = activeMseHandles.values().next().value;
+            if (!oldest) break;
+            oldest.killFf();
+            try { if (!oldest.res.writableEnded) oldest.res.end(); } catch { /* ignore */ }
+          }
+
+          const buildTranscodeArgs = (encoderName) => {
+            let vCodecArgs;
+            if (encoderName === 'h264_nvenc') {
+              vCodecArgs = ['-c:v', 'h264_nvenc', '-preset', 'p1', '-cq', '22', '-b:v', '0'];
+            } else if (encoderName === 'h264_qsv') {
+              vCodecArgs = ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '22'];
+            } else if (encoderName === 'h264_amf') {
+              vCodecArgs = ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '22', '-qp_p', '22'];
+            } else {
+              vCodecArgs = ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '22'];
+            }
+            return [
+              '-nostdin',
+              '-hide_banner',
+              '-loglevel', 'error',
+              '-i', src.absPath,
+              '-map', '0:v:0',
+              ...vCodecArgs,
+              '-pix_fmt', 'yuv420p',
+              '-vf', "scale='min(2560,iw)':-2",
+              '-an',
+              '-f', 'mp4',
+              '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+              'pipe:1',
+            ];
+          };
+
+          const remuxArgs = [
+            '-nostdin',
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-i', src.absPath,
+            '-map', '0:v:0',
+            '-c:v', 'copy',
+            '-an',
+            '-f', 'mp4',
+            '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+            'pipe:1',
+          ];
+
+          const chosenEnc = transcodeH264 ? await resolveHwH264EncoderAsync(cap.bin) : '';
+          if (res.writableEnded || res.destroyed) return;
+
+          const runFfmpegAttempt = (encoderName) => {
+            const ffArgs = transcodeH264 ? buildTranscodeArgs(encoderName) : remuxArgs;
+            const ff = spawn(
+              cap.bin,
+              ffArgs,
+              {
+                windowsHide: true,
+                env: cleanHostEnv(),
+                stdio: ['ignore', 'pipe', 'ignore'],
+              },
+            );
+            let killed = false;
+            let emittedBytes = false;
+            let fellBackToCpu = false;
+            let mseHandle = null;
+            const cleanupMseTracking = () => {
+              activeProcs.delete(ff);
+              if (mseHandle) activeMseHandles.delete(mseHandle);
+            };
+            const killFf = () => {
+              if (killed) return;
+              killed = true;
+              cleanupMseTracking();
+              try {
+                if (!ff.killed && ff.exitCode === null) {
+                  ff.kill('SIGKILL');
+                }
+              } catch { /* ignore */ }
+              try { ff.stdout?.destroy(); } catch { /* ignore */ }
+            };
+            mseHandle = { ff, killFf, res, token };
+            activeProcs.add(ff);
+            activeMseHandles.add(mseHandle);
+            req.on('aborted', killFf);
+            res.on('close', () => {
+              if (!res.writableEnded) killFf();
+              else cleanupMseTracking();
+            });
+            ff.stdout.once('data', () => {
+              emittedBytes = true;
+              if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+                res.writeHead(200, mseHeaders);
+              }
+            });
+            ff.on('exit', (code) => {
+              cleanupMseTracking();
+              if (!killed && !emittedBytes && !res.headersSent && transcodeH264 && encoderName !== 'libx264' && code !== 0 && !res.writableEnded && !res.destroyed) {
+                fellBackToCpu = true;
+                cachedHwH264Encoder = 'libx264';
+                runFfmpegAttempt('libx264');
+              } else if (!fellBackToCpu && !res.headersSent && !res.writableEnded && !res.destroyed) {
+                sendJson(req, res, 500, { error: 'ffmpeg produced empty MSE fMP4 stream' });
+              }
+            });
+            ff.on('error', () => {
+              cleanupMseTracking();
+              if (!fellBackToCpu && !res.headersSent && transcodeH264 && encoderName !== 'libx264' && !res.writableEnded && !res.destroyed) {
+                fellBackToCpu = true;
+                cachedHwH264Encoder = 'libx264';
+                runFfmpegAttempt('libx264');
+              } else if (!res.headersSent) {
+                sendJson(req, res, 501, { error: 'Failed to spawn ffmpeg for MSE fMP4 remuxing' });
+              } else {
+                try { res.end(); } catch { /* ignore */ }
+              }
+            });
+            ff.stdout.on('data', (chunk) => {
+              if (res.writableEnded || res.destroyed) return;
+              if (!res.write(chunk)) {
+                ff.stdout.pause();
+                res.once('drain', () => {
+                  if (!killed && !res.writableEnded && !res.destroyed) {
+                    ff.stdout.resume();
+                  }
+                });
+              }
+            });
+            ff.stdout.on('end', () => {
+              if (!fellBackToCpu && res.headersSent && !res.writableEnded && !res.destroyed) {
+                try { res.end(); } catch { /* ignore */ }
+              }
+            });
+          };
+
+          runFfmpegAttempt(chosenEnc);
+        })
+        .catch(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(req, res, 500, { error: 'Failed to prepare MSE fMP4 stream' });
+          }
+        });
       return;
     }
 
@@ -1327,7 +1816,7 @@ export async function createMediaServer(opts = {}) {
             } catch { /* ignore */ }
           }
           if (cachedStaticReady && cachedLoc) {
-            serveFileWithRange(req, res, cachedLoc.outPath, { cacheControl: 'public, max-age=86400' });
+            serveFileWithRange(req, res, cachedLoc.outPath, { cacheControl: 'public, max-age=86400', token, isPreview: true });
             return;
           }
           const cap = resolveFfmpegCapability();
@@ -1335,6 +1824,8 @@ export async function createMediaServer(opts = {}) {
             serveFileWithRange(req, res, fsMeta.previewAbs, {
               cacheControl: 'public, max-age=3600',
               extraHeaders: { 'X-Prism-Animated-Preview': '1' },
+              token,
+              isPreview: true,
             });
             return;
           }
@@ -1342,11 +1833,13 @@ export async function createMediaServer(opts = {}) {
             .then((staticAbs) => {
               if (res.writableEnded || res.destroyed) return;
               if (staticAbs) {
-                serveFileWithRange(req, res, staticAbs, { cacheControl: 'public, max-age=86400' });
+                serveFileWithRange(req, res, staticAbs, { cacheControl: 'public, max-age=86400', token, isPreview: true });
               } else {
                 serveFileWithRange(req, res, fsMeta.previewAbs, {
                   cacheControl: 'public, max-age=3600',
                   extraHeaders: { 'X-Prism-Animated-Preview': '1' },
+                  token,
+                  isPreview: true,
                 });
               }
             })
@@ -1355,12 +1848,14 @@ export async function createMediaServer(opts = {}) {
                 serveFileWithRange(req, res, fsMeta.previewAbs, {
                   cacheControl: 'public, max-age=3600',
                   extraHeaders: { 'X-Prism-Animated-Preview': '1' },
+                  token,
+                  isPreview: true,
                 });
               }
             });
           return;
         }
-        serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600' });
+        serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
         return;
       }
       if (entry.kind === 'video' && fsMeta.primaryAbs) {
@@ -1371,7 +1866,7 @@ export async function createMediaServer(opts = {}) {
               sendJson(req, res, 404, { error: 'No preview image available' });
               return;
             }
-            serveFileWithRange(req, res, thumbAbs, { cacheControl: 'public, max-age=86400' });
+            serveFileWithRange(req, res, thumbAbs, { cacheControl: 'public, max-age=86400', token, isPreview: true });
           })
           .catch(() => {
             if (!res.writableEnded && !res.destroyed) {
@@ -1386,7 +1881,8 @@ export async function createMediaServer(opts = {}) {
 
     if (route === 'slides') {
       const slides = Array.isArray(fsMeta.slidesAbs) ? fsMeta.slidesAbs : [];
-      const urls = slides.map((_, idx) => `${origin}/slide/${encodeURIComponent(token)}/${idx}`);
+      const slideOrigin = resolveProxyOriginBase(req) || origin;
+      const urls = slides.map((_, idx) => `${slideOrigin}/slide/${encodeURIComponent(token)}/${idx}`);
       sendJson(req, res, 200, {
         id: entry.id,
         count: urls.length,
@@ -1403,7 +1899,7 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'Slide index out of bounds' });
         return;
       }
-      serveFileWithRange(req, res, slides[idx], { cacheControl: 'public, max-age=600' });
+      serveFileWithRange(req, res, slides[idx], { cacheControl: 'public, max-age=600', token });
       return;
     }
 
@@ -1412,11 +1908,80 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No loose audio file' });
         return;
       }
-      serveFileWithRange(req, res, fsMeta.looseAudioAbs);
+      serveFileWithRange(req, res, fsMeta.looseAudioAbs, {
+        cacheControl: 'no-store',
+        token,
+      });
       return;
     }
 
     if (route === 'scene-video') {
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene video request' });
+        return;
+      }
+      if (!fsMeta.sceneContainerAbs) {
+        sendJson(req, res, 404, { error: 'No scene container' });
+        return;
+      }
+      let mtimeTag = '0';
+      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const fastSlice = getCachedSceneSlice(fsMeta.sceneContainerAbs, mtimeTag, 'vid');
+      if (fastSlice && (fastSlice.kind === 'file' || fastSlice.kind === 'slice')) {
+        serveFileWithRange(req, res, fastSlice.absPath, {
+          useMp4Vfs: true,
+          sessionKey: `scene-vid:${token}`,
+          cacheControl: 'no-store',
+          maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+          sliceOffset: fastSlice.kind === 'slice' ? fastSlice.offset : 0,
+          sliceLength: fastSlice.kind === 'slice' ? fastSlice.length : 0,
+          mimeOverride: fastSlice.mime || 'video/mp4',
+          token,
+        });
+        return;
+      }
+      const cacheDir = cacheDirGetter();
+      getOrExtractScenePayloadAsync(
+        `vid:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
+        () => extractSceneVideoPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }),
+        { token },
+      )
+        .then((payload) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene video request' });
+            return;
+          }
+          if (!payload) {
+            sendJson(req, res, 404, { error: 'No embedded video inside scene container' });
+            return;
+          }
+          if (payload.kind === 'file' && payload.absPath) {
+            serveFileWithRange(req, res, payload.absPath, {
+              useMp4Vfs: true,
+              sessionKey: `scene-vid:${token}`,
+              cacheControl: 'no-store',
+              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+              token,
+            });
+          } else if (payload.kind === 'buffer' && payload.bytes) {
+            serveBufferWithRange(req, res, payload.bytes, payload.mime || 'video/mp4', `"sv-${token}-${mtimeTag}"`, {
+              cacheControl: 'no-store',
+              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+            });
+          } else {
+            sendJson(req, res, 404, { error: 'Empty scene video payload' });
+          }
+        })
+        .catch(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(req, res, 500, { error: 'Scene video extraction failed' });
+          }
+        });
+      return;
+    }
+
+    if (route === 'scene-image') {
       if (!fsMeta.sceneContainerAbs) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
@@ -1425,24 +1990,218 @@ export async function createMediaServer(opts = {}) {
       try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
       const cacheDir = cacheDirGetter();
       const payload = getCachedSceneBuffer(
-        `vid:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
-        () => extractSceneVideoPayload(fsMeta.sceneContainerAbs, { cacheDir }),
+        `img:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
+        () => extractSceneImagePayload(fsMeta.sceneContainerAbs, { cacheDir }),
       );
       if (!payload) {
-        sendJson(req, res, 404, { error: 'No embedded video inside scene container' });
+        sendJson(req, res, 404, { error: 'No static image texture inside scene container' });
         return;
       }
       if (payload.kind === 'file' && payload.absPath) {
-        serveFileWithRange(req, res, payload.absPath, { useMp4Vfs: true, sessionKey: `scene-vid:${token}` });
+        serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400' });
       } else if (payload.kind === 'buffer' && payload.bytes) {
-        serveBufferWithRange(req, res, payload.bytes, payload.mime || 'video/mp4', `"sv-${token}-${mtimeTag}"`);
+        serveBufferWithRange(req, res, payload.bytes, payload.mime || 'image/png', `"si-${token}-${mtimeTag}"`);
       } else {
-        sendJson(req, res, 404, { error: 'Empty scene video payload' });
+        sendJson(req, res, 404, { error: 'Empty scene image payload' });
       }
       return;
     }
 
     if (route === 'scene-audio') {
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene audio request' });
+        return;
+      }
+      if (!fsMeta.sceneContainerAbs) {
+        sendJson(req, res, 404, { error: 'No scene container' });
+        return;
+      }
+      let mtimeTag = '0';
+      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const fastSlice = getCachedSceneSlice(fsMeta.sceneContainerAbs, mtimeTag, 'aud');
+      if (fastSlice && (fastSlice.kind === 'file' || fastSlice.kind === 'slice')) {
+        serveFileWithRange(req, res, fastSlice.absPath, {
+          cacheControl: 'no-store',
+          maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+          sliceOffset: fastSlice.kind === 'slice' ? fastSlice.offset : 0,
+          sliceLength: fastSlice.kind === 'slice' ? fastSlice.length : 0,
+          mimeOverride: fastSlice.mime || 'audio/mpeg',
+          token,
+        });
+        return;
+      }
+      const cacheDir = cacheDirGetter();
+      getOrExtractScenePayloadAsync(
+        `aud:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
+        () => extractSceneAudioPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }),
+        { token },
+      )
+        .then((payload) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene audio request' });
+            return;
+          }
+          if (!payload) {
+            sendJson(req, res, 404, { error: 'No embedded audio inside scene container' });
+            return;
+          }
+          if (payload.kind === 'file' && payload.absPath) {
+            serveFileWithRange(req, res, payload.absPath, {
+              cacheControl: 'no-store',
+              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+              token,
+            });
+          } else if (payload.kind === 'buffer' && payload.bytes) {
+            serveBufferWithRange(req, res, payload.bytes, payload.mime || 'audio/mpeg', `"sa-${token}-${mtimeTag}"`, {
+              cacheControl: 'no-store',
+              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+            });
+          } else {
+            sendJson(req, res, 404, { error: 'Empty scene audio payload' });
+          }
+        })
+        .catch(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(req, res, 500, { error: 'Scene audio extraction failed' });
+          }
+        });
+      return;
+    }
+
+    if (route === 'scene-bg') {
+      const layerIdx = parts[2] !== undefined ? Number(parts[2]) : 0;
+      if (!Number.isInteger(layerIdx) || layerIdx < 0 || layerIdx > 40) {
+        sendJson(req, res, 400, { error: 'Invalid scene background layer index' });
+        return;
+      }
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene request' });
+        return;
+      }
+      if (!fsMeta.sceneContainerAbs) {
+        if (layerIdx === 0 && fsMeta.previewAbs) {
+          serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+          return;
+        }
+        sendJson(req, res, 404, { error: 'No scene container' });
+        return;
+      }
+      let mtimeTag = '0';
+      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const cacheDir = cacheDirGetter();
+      const plan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, mtimeTag);
+      getOrExtractScenePayloadAsync(
+        `bg:${token}:${mtimeTag}:${layerIdx}:${cacheDir ? 'disk' : 'mem'}`,
+        (signal) => extractSceneBackgroundImageAsync(fsMeta.sceneContainerAbs, {
+          cacheDir,
+          layerIndex: layerIdx,
+          plan,
+          signal,
+        }),
+        { token },
+      )
+        .then((payload) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+            return;
+          }
+          if (payload && payload.kind === 'file' && payload.absPath) {
+            serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
+            return;
+          }
+          if (payload && payload.kind === 'buffer' && payload.bytes) {
+            serveBufferWithRange(
+              req,
+              res,
+              payload.bytes,
+              payload.mime || 'image/png',
+              `"sbg-${token}-${mtimeTag}-${layerIdx}"`,
+            );
+            return;
+          }
+          if (layerIdx === 0 && fsMeta.previewAbs) {
+            serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+            return;
+          }
+          sendJson(req, res, 404, { error: 'No scene background artwork available' });
+        })
+        .catch(() => {
+          if (res.writableEnded || res.destroyed) return;
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+          } else if (layerIdx === 0 && fsMeta.previewAbs) {
+            serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+          } else {
+            sendJson(req, res, 500, { error: 'Scene background extraction failed' });
+          }
+        });
+      return;
+    }
+
+    if (route === 'scene-mesh') {
+      const layerIdx = parts[2] !== undefined ? Number(parts[2]) : 0;
+      if (!Number.isInteger(layerIdx) || layerIdx < 0 || layerIdx > 40) {
+        sendJson(req, res, 400, { error: 'Invalid scene mesh layer index' });
+        return;
+      }
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene request' });
+        return;
+      }
+      if (!fsMeta.sceneContainerAbs) {
+        sendJson(req, res, 404, { error: 'No scene container' });
+        return;
+      }
+      let mtimeTag = '0';
+      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const plan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, mtimeTag);
+      getOrExtractScenePayloadAsync(
+        `mesh:${token}:${mtimeTag}:${layerIdx}`,
+        (signal) => extractScenePuppetMeshAsync(fsMeta.sceneContainerAbs, { layerIndex: layerIdx, plan, signal }),
+        { token },
+      )
+        .then((payload) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+            return;
+          }
+          if (payload && payload.bytes) {
+            serveBufferWithRange(
+              req,
+              res,
+              payload.bytes,
+              'application/octet-stream',
+              `"smesh-${token}-${mtimeTag}-${layerIdx}"`,
+            );
+            return;
+          }
+          sendJson(req, res, 404, { error: 'No puppet mesh available for layer' });
+        })
+        .catch(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            if (activeWallpaperToken && token !== activeWallpaperToken) {
+              sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+            } else {
+              sendJson(req, res, 500, { error: 'Scene mesh extraction failed' });
+            }
+          }
+        });
+      return;
+    }
+
+    if (route === 'scene-mask') {
+      const layerIdx = parts[2] !== undefined ? Number(parts[2]) : 0;
+      if (!Number.isInteger(layerIdx) || layerIdx < 0 || layerIdx > 40) {
+        sendJson(req, res, 400, { error: 'Invalid scene mask layer index' });
+        return;
+      }
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene request' });
+        return;
+      }
       if (!fsMeta.sceneContainerAbs) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
@@ -1450,21 +2209,43 @@ export async function createMediaServer(opts = {}) {
       let mtimeTag = '0';
       try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
       const cacheDir = cacheDirGetter();
-      const payload = getCachedSceneBuffer(
-        `aud:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
-        () => extractSceneAudioPayload(fsMeta.sceneContainerAbs, { cacheDir }),
-      );
-      if (!payload) {
-        sendJson(req, res, 404, { error: 'No embedded audio inside scene container' });
-        return;
-      }
-      if (payload.kind === 'file' && payload.absPath) {
-        serveFileWithRange(req, res, payload.absPath);
-      } else if (payload.kind === 'buffer' && payload.bytes) {
-        serveBufferWithRange(req, res, payload.bytes, payload.mime || 'audio/mpeg', `"sa-${token}-${mtimeTag}"`);
-      } else {
-        sendJson(req, res, 404, { error: 'Empty scene audio payload' });
-      }
+      const plan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, mtimeTag);
+      getOrExtractScenePayloadAsync(
+        `mask:${token}:${mtimeTag}:${layerIdx}:${cacheDir ? 'disk' : 'mem'}`,
+        (signal) => extractSceneLayerMaskAsync(fsMeta.sceneContainerAbs, { cacheDir, layerIndex: layerIdx, plan, signal }),
+        { token },
+      )
+        .then((payload) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+            return;
+          }
+          if (payload && payload.kind === 'file' && payload.absPath) {
+            serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
+            return;
+          }
+          if (payload && payload.kind === 'buffer' && payload.bytes) {
+            serveBufferWithRange(
+              req,
+              res,
+              payload.bytes,
+              payload.mime || 'image/png',
+              `"smask-${token}-${mtimeTag}-${layerIdx}"`,
+            );
+            return;
+          }
+          sendJson(req, res, 404, { error: 'No opacity mask available for layer' });
+        })
+        .catch(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            if (activeWallpaperToken && token !== activeWallpaperToken) {
+              sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+            } else {
+              sendJson(req, res, 500, { error: 'Scene mask extraction failed' });
+            }
+          }
+        });
       return;
     }
 
@@ -1502,10 +2283,152 @@ export async function createMediaServer(opts = {}) {
     if (route === 'scene-live') {
       const ctx = runtimeContextGetter(entry) || {};
       const cfg = ctx.config || {};
+      const encToken = encodeURIComponent(token);
+      const pkgDir = resolveWebWallGLPkgDir();
+      const hasWebWallGLManifest = Boolean(
+        fsMeta.projectDir
+        && (
+          existsSync(join(fsMeta.projectDir, 'project.json'))
+          || existsSync(join(fsMeta.projectDir, 'scene.pkg'))
+          || existsSync(join(fsMeta.projectDir, 'scene.json'))
+        ),
+      );
+      const canUseWebWallGL = Boolean(!fsMeta.isBuiltinAurora && hasWebWallGLManifest && pkgDir);
+      const relThumbUrl = entry.thumbUrl ? `../preview/${encToken}` : '';
+      const relSceneVideoUrl = entry.sceneVideoUrl ? `../scene-video/${encToken}` : '';
+      const relSceneImageUrl = entry.sceneImageUrl ? `../scene-image/${encToken}` : '';
+      const relAudioUrl = fsMeta.hasSceneAudio
+        ? `../scene-audio/${encToken}`
+        : fsMeta.looseAudioAbs
+          ? `../audio/${encToken}`
+          : '';
+
+      if (canUseWebWallGL) {
+        const html = buildLiveSceneHtml(entry, cfg, {
+          useWebWallGL: true,
+          token,
+          workshopId: entry.workshopId || '',
+          sceneFilesBase: `../scene-files/${encToken}`,
+          engineScriptUrl: `./engine/webwallgl.global.min.js?v=${getWebWallGLEngineVersion(pkgDir)}`,
+          weAssetsAvailable: isWeAssetsAvailable(),
+          wireProps: ctx.wireProps || entry.wireProps || {},
+          sceneVideoUrl: relSceneVideoUrl,
+          sceneImageUrl: relSceneImageUrl,
+          sceneBgUrl: fsMeta.sceneContainerAbs ? `../scene-bg/${encToken}` : '',
+          thumbUrl: relThumbUrl,
+          audioUrl: relAudioUrl,
+        });
+        const body = Buffer.from(html, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': body.length,
+          'Cache-Control': 'no-store',
+        });
+        if (req.method === 'HEAD') res.end();
+        else res.end(body);
+        return;
+      }
+
+      let visualPlan = null;
+      let sceneMtimeTag = '0';
+      if (fsMeta.sceneContainerAbs && !fsMeta.isBuiltinAurora && !fsMeta.hasSceneVideo) {
+        try { sceneMtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+        visualPlan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, sceneMtimeTag);
+      }
+      const needsLayeredStage = Boolean(
+        visualPlan
+        && Array.isArray(visualPlan.layers)
+        && (
+          visualPlan.layers.length > 1
+          || (
+            visualPlan.layers.length === 1
+            && (
+              visualPlan.layers[0].hasMesh
+              || visualPlan.layers[0].hasMask
+              || Math.abs(visualPlan.layers[0].angleZ || 0) > 0.005
+            )
+          )
+        ),
+      );
+      const sceneLayers = needsLayeredStage
+        ? visualPlan.layers.map((l) => ({
+            url: `../scene-bg/${encToken}/${l.index}`,
+            leftPct: l.leftPct,
+            topPct: l.topPct,
+            widthPct: l.widthPct,
+            heightPct: l.heightPct,
+            flipX: l.flipX,
+            flipY: l.flipY,
+            angleZ: l.angleZ || 0,
+            alpha: l.alpha,
+            blend: l.blend,
+            parallaxX: l.parallaxX || 0,
+            parallaxY: l.parallaxY || 0,
+            meshUrl: l.hasMesh ? `../scene-mesh/${encToken}/${l.index}` : '',
+            maskUrl: l.hasMask ? `../scene-mask/${encToken}/${l.index}` : '',
+            worldOriginX: l.worldOriginX,
+            worldOriginY: l.worldOriginY,
+            worldScaleX: l.worldScaleX,
+            worldScaleY: l.worldScaleY,
+          }))
+        : null;
+      if (
+        visualPlan
+        && Array.isArray(visualPlan.layers)
+        && visualPlan.layers.length > 0
+        && req.method !== 'HEAD'
+        && (!activeWallpaperToken || token === activeWallpaperToken)
+      ) {
+        const warmCacheDir = cacheDirGetter();
+        const warmKeyMode = warmCacheDir ? 'disk' : 'mem';
+        const wl = visualPlan.layers[0];
+        void getOrExtractScenePayloadAsync(
+          `bg:${token}:${sceneMtimeTag}:${wl.index}:${warmKeyMode}`,
+          (signal) => extractSceneBackgroundImageAsync(fsMeta.sceneContainerAbs, {
+            cacheDir: warmCacheDir,
+            layerIndex: wl.index,
+            plan: visualPlan,
+            signal,
+          }),
+          { token },
+        ).catch(() => {});
+        if (wl.hasMask) {
+          void getOrExtractScenePayloadAsync(
+            `mask:${token}:${sceneMtimeTag}:${wl.index}:${warmKeyMode}`,
+            (signal) => extractSceneLayerMaskAsync(fsMeta.sceneContainerAbs, {
+              cacheDir: warmCacheDir,
+              layerIndex: wl.index,
+              plan: visualPlan,
+              signal,
+            }),
+            { token },
+          ).catch(() => {});
+        }
+        if (wl.hasMesh) {
+          void getOrExtractScenePayloadAsync(
+            `mesh:${token}:${sceneMtimeTag}:${wl.index}`,
+            (signal) => extractScenePuppetMeshAsync(fsMeta.sceneContainerAbs, {
+              layerIndex: wl.index,
+              plan: visualPlan,
+              signal,
+            }),
+            { token },
+          ).catch(() => {});
+        }
+      }
+      const sceneBgUrl = visualPlan && visualPlan.layers?.length > 0
+        ? `../scene-bg/${encToken}`
+        : '';
       const html = buildLiveSceneHtml(entry, cfg, {
-        sceneVideoUrl: entry.sceneVideoUrl || '',
-        thumbUrl: entry.thumbUrl || '',
-        audioUrl: entry.audioUrl || '',
+        useWebWallGL: false,
+        sceneVideoUrl: relSceneVideoUrl,
+        sceneImageUrl: relSceneImageUrl,
+        sceneBgUrl,
+        sceneLayers,
+        orthoWidth: visualPlan?.orthoWidth || entry.width || 0,
+        orthoHeight: visualPlan?.orthoHeight || entry.height || 0,
+        thumbUrl: relThumbUrl,
+        audioUrl: relAudioUrl,
       });
       const body = Buffer.from(html, 'utf8');
       res.writeHead(200, {
@@ -1518,7 +2441,38 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
-    if (route === 'web' || route === 'scene-files') {
+    if (route === 'scene-files') {
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene-files request' });
+        return;
+      }
+      if (!fsMeta.projectDir) {
+        sendJson(req, res, 404, { error: 'No project directory mapped' });
+        return;
+      }
+      const subParts = parts.slice(2);
+      if (subParts.length === 0) {
+        sendJson(req, res, 404, { error: 'Missing scene asset path' });
+        return;
+      }
+      const resolved = resolveWebAssetPath(fsMeta.projectDir, subParts);
+      if (resolved.status === 403) {
+        sendJson(req, res, 403, { error: 'Forbidden: path outside wallpaper directory' });
+        return;
+      }
+      if (resolved.status !== 200 || !resolved.absPath) {
+        sendJson(req, res, 404, { error: 'Scene asset not found' });
+        return;
+      }
+      serveFileWithRange(req, res, resolved.absPath, {
+        useMp4Vfs: false,
+        cacheControl: 'private, max-age=0, must-revalidate',
+        token,
+      });
+      return;
+    }
+
+    if (route === 'web') {
       if (!fsMeta.projectDir) {
         sendJson(req, res, 404, { error: 'No project directory mapped' });
         return;
@@ -1553,7 +2507,8 @@ export async function createMediaServer(opts = {}) {
         const fps = Number(cfg.fpsCap) > 0 ? Number(cfg.fpsCap) : 30;
         const dirRel = posix.dirname(resolved.relPosix);
         const baseSuffix = dirRel && dirRel !== '.' ? `${encodeUrlSubpath(dirRel)}/` : '';
-        const baseHref = `${origin}/web/${encodeURIComponent(token)}/${baseSuffix}`;
+        const webOrigin = resolveProxyOriginBase(req) || origin;
+        const baseHref = `${webOrigin}/web/${encodeURIComponent(token)}/${baseSuffix}`;
         const injected = injectWebWallpaperHtml(rawHtml, {
           baseHref,
           seedProps,
@@ -1574,6 +2529,7 @@ export async function createMediaServer(opts = {}) {
       serveFileWithRange(req, res, resolved.absPath, {
         useMp4Vfs: true,
         sessionKey: `web:${token}:${resolved.relPosix}`,
+        token,
       });
       return;
     }
@@ -1635,7 +2591,11 @@ export async function createMediaServer(opts = {}) {
         ? `${origin}/preview/${encToken}`
         : '';
       const sceneVideoUrl = fsMeta.hasSceneVideo ? `${origin}/scene-video/${encToken}` : '';
+      const sceneImageUrl = fsMeta.hasSceneImage ? `${origin}/scene-image/${encToken}` : '';
       const sceneLiveUrl = raw.kind === 'scene' ? `${origin}/scene-live/${encToken}` : '';
+      const sceneBgUrl = raw.kind === 'scene' && !fsMeta.isBuiltinAurora && fsMeta.sceneContainerAbs
+        ? `${origin}/scene-bg/${encToken}`
+        : '';
       const videoStageUrl = (raw.kind === 'video' && fsMeta.primaryAbs)
         ? `${origin}/video-stage/${encToken}`
         : fsMeta.hasSceneVideo
@@ -1683,7 +2643,9 @@ export async function createMediaServer(opts = {}) {
         slidesUrl,
         ...(slides ? { slides } : {}),
         sceneVideoUrl,
+        sceneImageUrl,
         sceneLiveUrl,
+        sceneBgUrl,
         videoStageUrl,
         mseFmp4Url,
         webUrl,
@@ -1821,10 +2783,62 @@ export async function createMediaServer(opts = {}) {
     return vfsKit.unpinExcept(keepList);
   }
 
+  function setActiveWallpaper(wallpaperIdOrToken = '') {
+    const raw = String(wallpaperIdOrToken || '').trim();
+    const nextTok = raw ? tokenForWallpaperId(raw) : '';
+    activeWallpaperToken = nextTok;
+
+    for (const [tok, ac] of [...sceneTokenAborts.entries()]) {
+      if (!nextTok || tok !== nextTok) {
+        try { ac.abort(); } catch { /* ignore */ }
+        sceneTokenAborts.delete(tok);
+      }
+    }
+
+    if (sceneExtractQueue.length > 0) {
+      const kept = [];
+      for (const q of sceneExtractQueue) {
+        if (q.signal?.aborted || (q.token && (!nextTok || q.token !== nextTok))) {
+          try { q.resolve(null); } catch { /* ignore */ }
+        } else {
+          kept.push(q);
+        }
+      }
+      sceneExtractQueue.length = 0;
+      sceneExtractQueue.push(...kept);
+    }
+
+    for (const handle of [...activeMseHandles]) {
+      if (!nextTok || (handle.token && handle.token !== nextTok)) {
+        handle.killFf();
+        try { if (!handle.res.writableEnded) handle.res.end(); } catch { /* ignore */ }
+      }
+    }
+
+    for (const [stream, meta] of [...activeStreamTokens.entries()]) {
+      if (!meta?.isPreview && (!nextTok || (meta?.token && meta.token !== nextTok))) {
+        activeStreamTokens.delete(stream);
+        activeStreams.delete(stream);
+        try { stream.destroy(); } catch { /* ignore */ }
+      }
+    }
+
+    return prunePinnedSessions(nextTok);
+  }
+
   async function close() {
     serverClosed = true;
+    activeWallpaperToken = '';
     thumbQueue.length = 0;
     thumbInflight.clear();
+    for (const ac of sceneTokenAborts.values()) {
+      try { ac.abort(); } catch { /* ignore */ }
+    }
+    sceneTokenAborts.clear();
+    while (sceneExtractQueue.length > 0) {
+      const q = sceneExtractQueue.shift();
+      try { q?.resolve(null); } catch { /* ignore */ }
+    }
     for (const proc of activeProcs) {
       try { proc.kill('SIGKILL'); } catch { /* ignore */ }
     }
@@ -1834,11 +2848,15 @@ export async function createMediaServer(opts = {}) {
       try { stream.destroy(); } catch { /* ignore */ }
     }
     activeStreams.clear();
+    activeStreamTokens.clear();
     for (const sock of sockets) {
       try { sock.destroy(); } catch { /* ignore */ }
     }
     sockets.clear();
     scenePayloadCache.clear();
+    sceneFilePathCache.clear();
+    sceneExtractInflight.clear();
+    sceneVisualPlanCache.clear();
     sceneCacheBytes = 0;
     vfsKit.clear();
     await new Promise((resolveClose) => {
@@ -1860,6 +2878,11 @@ export async function createMediaServer(opts = {}) {
     registerEntry,
     registerFile,
     setRuntimeContextGetter,
+    setWeAssetsDirGetter: (fn) => {
+      if (typeof fn === 'function') weAssetsDirGetter = fn;
+    },
+    isWeAssetsAvailable,
+    setActiveWallpaper,
     prunePinnedSessions,
     releaseOldVideoPins: prunePinnedSessions,
     inject,

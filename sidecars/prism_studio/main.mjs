@@ -5,7 +5,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, closeSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer, request as httpRequest } from 'node:http';
+import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,6 +27,7 @@ import {
   hasRawTraversalAttempt,
   resolveDefaultPrismDataDir,
 } from '../../src/engine/index.mjs';
+import { tokenForWallpaperId } from '../../src/engine/media-server.mjs';
 import { createPrismUpdater, isManagedSidecar } from '../../src/engine/updater.mjs';
 import * as hostModule from '../../src/host/index.mjs';
 import {
@@ -55,6 +56,10 @@ const FALLBACK_REGION_IDS = Object.freeze([
   'sidebar',
   'workspace',
   'card',
+  'userBubble',
+  'assistantBubble',
+  'codeBlock',
+  'controls',
   'composer',
   'rightPane',
   'popover',
@@ -773,6 +778,7 @@ export async function createPrismStudioServer(options = {}) {
     return p > 0 ? `plugin://agy-wallpaper-prism--prism_studio-${p}` : '';
   };
 
+
   const envPort = parseInt(
     process.env.ANTIGRAVITY_SIDECAR_WEB_PORT ||
       process.env.ANTIGRAVITY_SIDECAR_PORT ||
@@ -1184,6 +1190,86 @@ export async function createPrismStudioServer(options = {}) {
   let studioBroadcastPending = false;
   let studioBroadcastForce = false;
 
+  const MEDIA_PROXY_STREAM_ROUTES = new Set(['media', 'scene-video', 'audio', 'scene-audio', 'mse-fmp4']);
+  const MEDIA_PROXY_STAGE_ROUTES = new Set([
+    'media',
+    'scene-video',
+    'audio',
+    'scene-audio',
+    'mse-fmp4',
+    'scene-live',
+    'scene-bg',
+    'scene-mask',
+    'scene-mesh',
+    'scene-image',
+    'video-stage',
+    'web',
+    'slide',
+    'slides',
+    'scene-files',
+  ]);
+  const MAX_CONCURRENT_STREAM_PROXIES = Math.max(1, Number(options.maxConcurrentStreamProxies || 4));
+  const STREAM_BACKPRESSURE_STALL_MS = Math.max(50, Number(options.streamBackpressureStallMs || 10000));
+  const MEDIA_PROXY_RANGE_MAX_MS = 20_000;
+  const mediaProxyAgent = new HttpAgent({
+    keepAlive: true,
+    keepAliveMsecs: 1000,
+    maxSockets: 12,
+    maxFreeSockets: 4,
+    timeout: 4000,
+  });
+  const activeMediaProxies = new Set();
+  const activeStageProxies = new Set();
+  let mediaProxySweepTimer = null;
+
+  const stopMediaProxySweepIfIdle = () => {
+    if (activeMediaProxies.size === 0 && mediaProxySweepTimer) {
+      clearInterval(mediaProxySweepTimer);
+      mediaProxySweepTimer = null;
+    }
+  };
+
+  const ensureMediaProxySweep = () => {
+    if (mediaProxySweepTimer) return;
+    mediaProxySweepTimer = setInterval(() => {
+      const now = Date.now();
+      for (const handle of [...activeMediaProxies]) {
+        const idleMs = now - handle.lastActivityAt;
+        const ageMs = now - handle.startedAt;
+        const maxAgeExceeded = handle.subRoute !== 'mse-fmp4' && ageMs > MEDIA_PROXY_RANGE_MAX_MS;
+        if (idleMs > STREAM_BACKPRESSURE_STALL_MS || maxAgeExceeded) {
+          handle.abort(maxAgeExceeded ? 'max-age-timeout' : 'stall-timeout');
+        }
+      }
+      stopMediaProxySweepIfIdle();
+    }, Math.min(2000, Math.max(50, Math.floor(STREAM_BACKPRESSURE_STALL_MS / 3))));
+    mediaProxySweepTimer.unref?.();
+  };
+
+  const evictStaleMediaProxies = (keepWallpaperId = '') => {
+    const raw = String(keepWallpaperId || '').trim();
+    if (typeof engine.mediaServer?.setActiveWallpaper === 'function') {
+      engine.mediaServer.setActiveWallpaper(raw);
+    }
+    engine.mediaServer?.prunePinnedSessions?.(raw);
+    const keepTokens = new Set();
+    if (raw) {
+      keepTokens.add(raw);
+      keepTokens.add(tokenForWallpaperId(raw));
+    }
+    for (const handle of [...activeMediaProxies]) {
+      if (keepTokens.size === 0 || (handle.token && !keepTokens.has(handle.token))) {
+        handle.abort('wallpaper-switched');
+      }
+    }
+    for (const handle of [...activeStageProxies]) {
+      if (keepTokens.size === 0 || (handle.token && !keepTokens.has(handle.token))) {
+        handle.abort('wallpaper-switched');
+      }
+    }
+    stopMediaProxySweepIfIdle();
+  };
+
   const broadcastStudioEvent = (eventName, payload = {}) => {
     if (studioSseClients.size === 0) return 0;
     const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -1284,21 +1370,54 @@ export async function createPrismStudioServer(options = {}) {
     }
   };
 
+  let wakeScheduled = false;
+  let wakePending = false;
+  let wakeForceProbe = false;
+  const wakeAndPushToHost = ({ forceProbe = false } = {}) => {
+    void broadcastStudioState();
+    if (!cdpBridge) return pushToHost();
+    if (forceProbe) wakeForceProbe = true;
+    if (wakeScheduled) {
+      wakePending = true;
+      return Promise.resolve();
+    }
+    wakeScheduled = true;
+    return (async () => {
+      try {
+        do {
+          wakePending = false;
+          const fp = wakeForceProbe;
+          wakeForceProbe = false;
+          await cdpBridge.wake({ forceProbe: fp }).catch(() => {});
+          void broadcastStudioState();
+        } while (wakePending);
+      } finally {
+        wakeScheduled = false;
+      }
+    })();
+  };
+
   const REGION_OPTICAL_KEYS = Object.freeze([
+    'style',
     'glassEnabled',
     'blur',
+    'saturation',
     'opacity',
     'tone',
     'tint',
     'borderOpacity',
+    'elevation',
   ]);
   const REGION_OPTICAL_RESET_VALUES = Object.freeze({
+    style: null,
     glassEnabled: null,
     blur: null,
+    saturation: null,
     opacity: null,
     tone: 0,
     tint: '',
     borderOpacity: null,
+    elevation: null,
   });
   const isPlainObj = (x) => Boolean(x && typeof x === 'object' && !Array.isArray(x));
   const hasOwn = (o, k) => Boolean(o && Object.prototype.hasOwnProperty.call(o, k));
@@ -1407,7 +1526,7 @@ export async function createPrismStudioServer(options = {}) {
         } else if (k === 'surfaceTints') {
           if (v === null) {
             nextOv.surfaceTints = null;
-            // Hard invariant: SCENE_PRESETS (`surfaceTints: null`) resets only optical 6 keys, preserving non-optical keys in `nextOv.regions`.
+            // Hard invariant: SCENE_PRESETS (`surfaceTints: null`) resets only optical 9 keys, preserving non-optical keys in `nextOv.regions`.
             if (!hasPatchRegions && isPlainObj(nextOv.regions)) {
               const clearedRegions = { ...nextOv.regions };
               for (const [rid, rEntry] of Object.entries(clearedRegions)) {
@@ -1513,13 +1632,9 @@ export async function createPrismStudioServer(options = {}) {
       },
       { ensureRevBump: true },
     );
-    if (cdpBridge) {
-      await cdpBridge.wake({ forceProbe: false });
-      void broadcastStudioState();
-    } else {
-      await pushToHost();
-    }
     const state = await buildCanonicalState();
+    evictStaleMediaProxies(state.activeItem?.id || state.config?.activeWallpaperId || '');
+    void wakeAndPushToHost({ forceProbe: false });
     return {
       state,
       preset: applied?.preset || null,
@@ -1553,34 +1668,33 @@ export async function createPrismStudioServer(options = {}) {
     },
     'config.reset': async (params = {}) => {
       await withDeferredPush(() => engine.resetConfig(params.scope || 'all'), { ensureRevBump: true });
-      await pushToHost();
+      void pushToHost();
       return buildCanonicalState();
     },
     'prefs.reset': async (params = {}) => {
       await withDeferredPush(() => engine.resetConfig(params.scope || 'all'), { ensureRevBump: true });
-      await pushToHost();
+      void pushToHost();
       return buildCanonicalState();
     },
     'wallpaper.apply': async (params = {}) => {
       const wid = String(params.wallpaperId || params.id || '');
       localSessionAwake = true;
+      evictStaleMediaProxies(wid);
       await withDeferredPush(
         () => engine.applyWallpaper(wid, { ...(params.patch || {}), skinEnabled: true }),
         { ensureRevBump: true },
       );
-      if (cdpBridge) {
-        await cdpBridge.wake({ forceProbe: false });
-        void broadcastStudioState();
-      } else {
-        await pushToHost();
-      }
-      return buildCanonicalState();
+      const state = await buildCanonicalState();
+      void wakeAndPushToHost({ forceProbe: false });
+      return state;
     },
     'playlist.step': async (params = {}) => {
       const dir = Number(params.direction) === -1 ? -1 : 1;
       await withDeferredPush(() => engine.stepPlaylist(dir, String(params.reason || 'rpc')), { ensureRevBump: true });
+      const state = await buildCanonicalState();
+      evictStaleMediaProxies(state.activeItem?.id || state.config?.activeWallpaperId || '');
       await pushToHost();
-      return buildCanonicalState();
+      return state;
     },
     'preset.apply': async (params = {}) => {
       localSessionAwake = true;
@@ -1616,19 +1730,22 @@ export async function createPrismStudioServer(options = {}) {
       ) {
         return { ok: true, extractedAccent: entry, unchanged: true };
       }
-      const accentCache = { ...(cfg.accentCache || {}) };
-      if (wid) accentCache[wid] = entry;
-      await withDeferredPush(() => engine.updateConfig({ extractedAccent: entry, accentCache }), { ensureRevBump: true });
-      await pushToHost();
+      const updatePayload = wid
+        ? { extractedAccent: entry, accentCache: { [wid]: entry } }
+        : { extractedAccent: entry };
+      await withDeferredPush(() => engine.updateConfig(updatePayload), { ensureRevBump: true });
+      void pushToHost();
       return { ok: true, extractedAccent: entry };
     },
     'skin.restore': async () => {
+      evictStaleMediaProxies('');
       await withDeferredPush(() => engine.updateConfig({ skinEnabled: false }), { ensureRevBump: true });
-      await pushToHost();
+      void pushToHost();
       return buildCanonicalState();
     },
     'skin.panicRestore': async () => {
       localSessionAwake = false;
+      evictStaleMediaProxies('');
       await withDeferredPush(async () => {
         await engine.updateConfig({ skinEnabled: false });
         await engine.store?.flush?.();
@@ -1673,6 +1790,7 @@ export async function createPrismStudioServer(options = {}) {
           await pushToHost();
         }
       } else {
+        evictStaleMediaProxies('');
         await withDeferredPush(() => engine.updateConfig({ skinEnabled: false }), { ensureRevBump: true });
         await pushToHost();
       }
@@ -1934,8 +2052,8 @@ export async function createPrismStudioServer(options = {}) {
         'Access-Control-Allow-Origin': reqOrigin,
         Vary: 'Origin',
         'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Sidecar-Token, X-Prism-Token, Cache-Control, Range, If-Range, If-None-Match',
-        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag, X-Prism-Mse-Mime, X-Prism-Animated-Preview',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Sidecar-Token, X-Prism-Token, Cache-Control, Range, If-Range, If-None-Match, If-Modified-Since',
+        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-Prism-Mse-Mime, X-Prism-Animated-Preview',
         'Access-Control-Allow-Private-Network': 'true',
         'Cross-Origin-Resource-Policy': 'cross-origin',
       });
@@ -2068,6 +2186,9 @@ export async function createPrismStudioServer(options = {}) {
 
       if (req.method === 'GET' && asset === 'events') {
         const isInMemory = typeof req.socket?.setNoDelay !== 'function';
+        if (!isInMemory) {
+          req.socket?.setTimeout?.(0);
+        }
         res.writeHead(200, {
           ...hostHeaders,
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -2095,36 +2216,24 @@ export async function createPrismStudioServer(options = {}) {
       }
     }
 
-    // ---- Secure `plugin://` Same-Origin Streaming Media Proxy (`/media-proxy/<subRoute>/*`) ----
-    if (pathname.startsWith('/media-proxy/')) {
-      const proxyCors = {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-        'Access-Control-Allow-Headers': 'Range, If-Range, If-None-Match, Content-Type',
-        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag, X-Prism-Mse-Mime, X-Prism-Animated-Preview',
-        'Access-Control-Allow-Private-Network': 'true',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-      };
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, proxyCors);
-        return;
-      }
-      if (hasRawTraversalAttempt(req.url || '')) {
-        sendJson(res, 403, { ok: false, error: 'Forbidden: path traversal blocked' }, proxyCors);
-        return;
-      }
-      const proxyMatch = /^\/media-proxy\/(media|preview|slide|slides|audio|scene-video|scene-audio|video-stage|scene-live|web|scene-files|mse-fmp4)(\/.*)?$/.exec(pathname);
-      if (!proxyMatch) {
-        sendJson(res, 404, { ok: false, error: 'Unsupported media-proxy sub-route' }, proxyCors);
-        return;
-      }
-      const [, subRoute, rest = ''] = proxyMatch;
-      const upstreamPath = `/${subRoute}${rest}${urlObj.search}`;
-      const fwdHeaders = {};
-      if (req.headers.range) fwdHeaders.range = String(req.headers.range);
-      if (req.headers['if-range']) fwdHeaders['if-range'] = String(req.headers['if-range']);
-      if (req.headers['if-none-match']) fwdHeaders['if-none-match'] = String(req.headers['if-none-match']);
+    // ---- Shared Proxy Cors + Media-Server Forwarder (`/media-proxy/*` and `/api/local-assets*`) ----
+    const proxyCors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range, If-Range, If-None-Match, If-Modified-Since, Content-Type',
+      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-Prism-Mse-Mime, X-Prism-Animated-Preview',
+      'Access-Control-Allow-Private-Network': 'true',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    };
 
+    const forwardToMediaServer = async ({
+      upstreamPath,
+      fwdHeaders = {},
+      isStreamingProxy = false,
+      isStageProxy = false,
+      subRoute = '',
+      proxyToken = '',
+    }) => {
       const passthroughKeys = [
         'content-type',
         'content-length',
@@ -2132,9 +2241,11 @@ export async function createPrismStudioServer(options = {}) {
         'accept-ranges',
         'cache-control',
         'etag',
+        'last-modified',
         'x-prism-mse-mime',
         'x-prism-animated-preview',
       ];
+      const isStreamingRoute = MEDIA_PROXY_STREAM_ROUTES.has(subRoute);
 
       const isInMemory = typeof req.socket?.setNoDelay !== 'function';
       if (isInMemory && typeof engine.mediaServer?.inject === 'function') {
@@ -2149,6 +2260,9 @@ export async function createPrismStudioServer(options = {}) {
             outHeaders[hk] = up.headers[hk];
           }
         }
+        if (isStreamingRoute) {
+          outHeaders['cache-control'] = 'no-store';
+        }
         res.writeHead(up.status || up.statusCode || 200, outHeaders);
         if (req.method === 'HEAD') res.end();
         else res.end(up.body);
@@ -2162,15 +2276,78 @@ export async function createPrismStudioServer(options = {}) {
         sendJson(res, 503, { ok: false, error: 'Media server unavailable' }, proxyCors);
         return;
       }
+      if (isStreamingProxy) {
+        while (activeMediaProxies.size >= MAX_CONCURRENT_STREAM_PROXIES) {
+          const oldest = activeMediaProxies.values().next().value;
+          if (!oldest) break;
+          oldest.abort('concurrency-cap');
+        }
+      }
       const targetUrl = new URL(`${mediaOrigin}${upstreamPath}`);
       await new Promise((resolveProxy) => {
         let settled = false;
+        let activeUpRes = null;
+        let upReq = null;
+        let proxyHandle = null;
+        let backpressuredSince = 0;
+        let stallTimer = null;
+        let onResDrain = null;
+        const clearStallTimer = () => {
+          if (stallTimer) {
+            clearInterval(stallTimer);
+            stallTimer = null;
+          }
+        };
+        const cleanupHandle = () => {
+          clearStallTimer();
+          if (onResDrain && typeof res.off === 'function') {
+            try { res.off('drain', onResDrain); } catch { /* ignore */ }
+          }
+          if (proxyHandle) {
+            activeMediaProxies.delete(proxyHandle);
+            activeStageProxies.delete(proxyHandle);
+            proxyHandle = null;
+            stopMediaProxySweepIfIdle();
+          }
+        };
         const finish = () => {
           if (settled) return;
           settled = true;
+          cleanupHandle();
           resolveProxy();
         };
-        const upReq = httpRequest(
+        const abortUpstream = (forceDestroyRes = false) => {
+          cleanupHandle();
+          try { if (activeUpRes && typeof activeUpRes.unpipe === 'function') activeUpRes.unpipe(res); } catch { /* ignore */ }
+          if (activeUpRes) {
+            try { activeUpRes.destroy(); } catch { /* ignore */ }
+          }
+          try { upReq?.destroy(); } catch { /* ignore */ }
+          if (forceDestroyRes && !res.writableEnded && !res.destroyed) {
+            const sock = res.socket || req.socket;
+            if (sock && typeof sock.resetAndDestroy === 'function') {
+              try { sock.resetAndDestroy(); } catch { /* ignore */ }
+            } else {
+              try { res.destroy(); } catch { /* ignore */ }
+            }
+          }
+          finish();
+        };
+        if (isStreamingProxy || isStageProxy) {
+          proxyHandle = {
+            subRoute,
+            token: proxyToken,
+            startedAt: Date.now(),
+            lastActivityAt: Date.now(),
+            abort: () => abortUpstream(true),
+          };
+          if (isStageProxy) activeStageProxies.add(proxyHandle);
+          if (isStreamingProxy) {
+            activeMediaProxies.add(proxyHandle);
+            ensureMediaProxySweep();
+          }
+        }
+        upReq = httpRequest(
           {
             protocol: targetUrl.protocol,
             hostname: targetUrl.hostname,
@@ -2178,12 +2355,25 @@ export async function createPrismStudioServer(options = {}) {
             path: `${targetUrl.pathname}${targetUrl.search}`,
             method: req.method,
             headers: fwdHeaders,
+            agent: mediaProxyAgent,
           },
           (upRes) => {
+            activeUpRes = upRes;
+            if (settled || res.writableEnded || res.destroyed) {
+              try { upRes.destroy(); } catch { /* ignore */ }
+              finish();
+              return;
+            }
             const outHeaders = { ...proxyCors };
             for (const hk of passthroughKeys) {
               if (upRes.headers[hk] !== undefined) {
                 outHeaders[hk] = upRes.headers[hk];
+              }
+            }
+            if (isStreamingRoute) {
+              outHeaders['cache-control'] = 'no-store';
+              if (req.method !== 'HEAD') {
+                outHeaders.Connection = 'close';
               }
             }
             res.writeHead(upRes.statusCode || 200, outHeaders);
@@ -2193,34 +2383,145 @@ export async function createPrismStudioServer(options = {}) {
               finish();
               return;
             }
+            upRes.on('aborted', () => abortUpstream(true));
             upRes.on('error', () => {
               try { res.end(); } catch { /* ignore */ }
               finish();
             });
             res.on('finish', finish);
-            upRes.pipe(res);
+            if (isStreamingRoute) {
+              onResDrain = () => {
+                backpressuredSince = 0;
+                if (proxyHandle) proxyHandle.lastActivityAt = Date.now();
+                if (!settled && activeUpRes && !activeUpRes.destroyed) {
+                  activeUpRes.resume();
+                }
+              };
+              res.on('drain', onResDrain);
+              upRes.on('data', (chunk) => {
+                if (settled || res.writableEnded) return;
+                if (proxyHandle) proxyHandle.lastActivityAt = Date.now();
+                if (!res.write(chunk)) {
+                  if (!backpressuredSince) backpressuredSince = Date.now();
+                  upRes.pause();
+                }
+              });
+              upRes.on('end', () => {
+                backpressuredSince = 0;
+                if (!res.writableEnded) {
+                  try { res.end(); } catch { /* ignore */ }
+                }
+                finish();
+              });
+              const pollMs = Math.min(3000, Math.max(50, Math.floor(STREAM_BACKPRESSURE_STALL_MS / 3)));
+              stallTimer = setInterval(() => {
+                if (!settled && backpressuredSince > 0 && Date.now() - backpressuredSince >= STREAM_BACKPRESSURE_STALL_MS) {
+                  abortUpstream(true);
+                }
+              }, pollMs);
+              stallTimer.unref?.();
+            } else {
+              if (proxyHandle) {
+                upRes.on('data', () => {
+                  proxyHandle.lastActivityAt = Date.now();
+                });
+                res.on('drain', () => {
+                  proxyHandle.lastActivityAt = Date.now();
+                });
+              }
+              upRes.pipe(res);
+            }
           },
         );
-        const abortUpstream = () => {
-          if (!res.writableEnded) {
-            try { upReq.destroy(); } catch { /* ignore */ }
-          }
-          finish();
-        };
-        req.on('aborted', abortUpstream);
+        req.on('aborted', () => abortUpstream(false));
+        res.on('error', () => abortUpstream(false));
+        req.on('close', () => {
+          if (!res.writableEnded) abortUpstream(false);
+        });
         res.on('close', () => {
-          if (!res.writableEnded) abortUpstream();
+          if (!res.writableEnded) abortUpstream(false);
           else finish();
         });
         upReq.on('error', (err) => {
-          if (!res.headersSent) {
+          if (!res.headersSent && !res.destroyed) {
             sendJson(res, 502, { ok: false, error: `Media proxy upstream error: ${err?.message || String(err)}` }, proxyCors);
-          } else {
+          } else if (!res.destroyed) {
             try { res.end(); } catch { /* ignore */ }
           }
           finish();
         });
         upReq.end();
+      });
+    };
+
+    // ---- Read-Only WE Official Local Assets (`/api/local-assets*`) ----
+    if (pathname === '/api/local-assets' || pathname.startsWith('/api/local-assets/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, proxyCors);
+        return;
+      }
+      if (hasRawTraversalAttempt(req.url || '')) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: path traversal blocked' }, proxyCors);
+        return;
+      }
+      const fwdHeaders = {};
+      if (req.headers.range) fwdHeaders.range = String(req.headers.range);
+      if (req.headers['if-range']) fwdHeaders['if-range'] = String(req.headers['if-range']);
+      if (req.headers['if-none-match']) fwdHeaders['if-none-match'] = String(req.headers['if-none-match']);
+      if (req.headers['if-modified-since']) fwdHeaders['if-modified-since'] = String(req.headers['if-modified-since']);
+      await forwardToMediaServer({
+        upstreamPath: `${pathname}${urlObj.search}`,
+        fwdHeaders,
+      });
+      return;
+    }
+
+    // ---- Secure `plugin://` Same-Origin Streaming Media Proxy (`/media-proxy/<subRoute>/*`) ----
+    if (pathname.startsWith('/media-proxy/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, proxyCors);
+        return;
+      }
+      if (hasRawTraversalAttempt(req.url || '')) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: path traversal blocked' }, proxyCors);
+        return;
+      }
+      const proxyMatch = /^\/media-proxy\/(media|preview|slide|slides|audio|scene-video|scene-audio|scene-bg|scene-mesh|scene-mask|scene-image|video-stage|scene-live|web|scene-files|mse-fmp4)(\/.*)?$/.exec(pathname);
+      if (!proxyMatch) {
+        sendJson(res, 404, { ok: false, error: 'Unsupported media-proxy sub-route' }, proxyCors);
+        return;
+      }
+      const [, subRoute, rest = ''] = proxyMatch;
+      const upstreamPath = `/${subRoute}${rest}${urlObj.search}`;
+      const rawSeg = rest.split('/').filter(Boolean)[0] || '';
+      let proxyToken = rawSeg;
+      try {
+        proxyToken = decodeURIComponent(rawSeg);
+      } catch {
+        /* keep raw token */
+      }
+      const isStreamingProxy = req.method === 'GET' && MEDIA_PROXY_STREAM_ROUTES.has(subRoute);
+      const isSharedSceneAsset = subRoute === 'scene-live' && (proxyToken === 'engine' || proxyToken === 'renderer.js');
+      const isStageProxy = MEDIA_PROXY_STAGE_ROUTES.has(subRoute) && !isSharedSceneAsset;
+      const fwdHeaders = {};
+      if (req.headers.range) {
+        fwdHeaders.range = String(req.headers.range);
+      }
+      if (req.headers['if-range']) fwdHeaders['if-range'] = String(req.headers['if-range']);
+      if (req.headers['if-none-match']) fwdHeaders['if-none-match'] = String(req.headers['if-none-match']);
+      if (req.headers['if-modified-since']) fwdHeaders['if-modified-since'] = String(req.headers['if-modified-since']);
+      const proxyOriginHeader = getPluginOrigin();
+      if (proxyOriginHeader && (subRoute === 'slides' || subRoute === 'web')) {
+        fwdHeaders['x-prism-proxy-base'] = `${proxyOriginHeader}/media-proxy`;
+      }
+
+      await forwardToMediaServer({
+        upstreamPath,
+        fwdHeaders,
+        isStreamingProxy,
+        isStageProxy,
+        subRoute,
+        proxyToken,
       });
       return;
     }
@@ -2698,6 +2999,9 @@ export async function createPrismStudioServer(options = {}) {
     // ---- GET APIs ----
     if (req.method === 'GET' && pathname === '/api/events') {
       const isInMemory = typeof req.socket?.setNoDelay !== 'function';
+      if (!isInMemory) {
+        req.socket?.setTimeout?.(0);
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -2906,7 +3210,7 @@ export async function createPrismStudioServer(options = {}) {
 
       if (pathname === '/api/config/reset') {
         await withDeferredPush(() => engine.resetConfig(body?.scope || 'all'), { ensureRevBump: true });
-        await pushToHost();
+        void pushToHost();
         const state = await buildCanonicalState();
         sendJson(res, 200, { ok: true, stateRev: state.stateRev, state });
         return;
@@ -2916,17 +3220,13 @@ export async function createPrismStudioServer(options = {}) {
         const wallpaperId = String(body?.wallpaperId ?? body?.id ?? '');
         const extraPatch = body?.patch && typeof body.patch === 'object' ? body.patch : {};
         localSessionAwake = true;
+        evictStaleMediaProxies(wallpaperId);
         await withDeferredPush(
           () => engine.applyWallpaper(wallpaperId, { ...extraPatch, skinEnabled: true }),
           { ensureRevBump: true },
         );
-        if (cdpBridge) {
-          await cdpBridge.wake({ forceProbe: false });
-          void broadcastStudioState();
-        } else {
-          await pushToHost();
-        }
         const state = await buildCanonicalState();
+        void wakeAndPushToHost({ forceProbe: false });
         sendJson(res, 200, { ok: true, stateRev: state.stateRev, state });
         return;
       }
@@ -2937,8 +3237,9 @@ export async function createPrismStudioServer(options = {}) {
           () => engine.stepPlaylist(direction, String(body?.reason || 'manual')),
           { ensureRevBump: true },
         );
-        await pushToHost();
         const state = await buildCanonicalState();
+        evictStaleMediaProxies(state.activeItem?.id || state.config?.activeWallpaperId || '');
+        void pushToHost();
         sendJson(res, 200, { ok: true, stateRev: state.stateRev, state });
         return;
       }
@@ -3079,7 +3380,7 @@ export async function createPrismStudioServer(options = {}) {
           () => engine.updateUserProps(String(body?.wallpaperId || ''), body?.props || {}),
           { ensureRevBump: true },
         );
-        await pushToHost();
+        void pushToHost();
         const state = await buildCanonicalState();
         sendJson(res, 200, { ok: true, stateRev: state.stateRev, state });
         return;
@@ -3106,8 +3407,9 @@ export async function createPrismStudioServer(options = {}) {
       }
 
       if (pathname === '/api/skin/restore') {
+        evictStaleMediaProxies('');
         await withDeferredPush(() => engine.updateConfig({ skinEnabled: false }), { ensureRevBump: true });
-        await pushToHost();
+        void pushToHost();
         const state = await buildCanonicalState();
         sendJson(res, 200, { ok: true, stateRev: state.stateRev, state });
         return;
@@ -3202,6 +3504,8 @@ export async function createPrismStudioServer(options = {}) {
       }
     });
   });
+  server.keepAliveTimeout = 4000;
+  server.headersTimeout = 10_000;
 
   let shutdownInFlight = false;
   let wroteServerInfo = false;
@@ -3403,6 +3707,15 @@ export async function createPrismStudioServer(options = {}) {
         clearTimeout(retiredSweepTimer);
         retiredSweepTimer = null;
       }
+      if (mediaProxySweepTimer) {
+        clearInterval(mediaProxySweepTimer);
+        mediaProxySweepTimer = null;
+      }
+      for (const handle of [...activeMediaProxies]) {
+        handle.abort('server-close');
+      }
+      activeMediaProxies.clear();
+      try { mediaProxyAgent.destroy(); } catch { /* ignore */ }
       for (const ka of studioSseKeepalives) clearInterval(ka);
       studioSseKeepalives.clear();
       for (const clientRes of studioSseClients.keys()) {

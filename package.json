@@ -1,7 +1,7 @@
 {
   "name": "agy-wallpaper-prism",
-  "version": "2.3.0",
-  "description": "Obsidian Prism glass skin & Wallpaper Engine studio for Google Antigravity — Steam Workshop 431960, MP4 faststart, PKGV/LZ4 Scene extraction, Floating Island layouts, and adaptive Light/Dark glass.",
+  "version": "2.4.0",
+  "description": "Obsidian Prism glass skin & Wallpaper Engine studio for Google Antigravity — 12-region chat bubbles & controls glassmorphism, 4K60 HEVC MSE streaming, Steam Workshop 431960, PKGV/LZ4/DXT Scene HD extraction, and adaptive Light/Dark glass.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://github.com/azwosile/agy-wallpaper-prism#readme",
@@ -11,6 +11,9 @@
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "webwallgl": "^3.1.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

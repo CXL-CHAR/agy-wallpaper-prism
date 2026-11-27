@@ -15,11 +15,20 @@ import { createMediaServer } from './media-server.mjs';
 import { evaluateWeCondition } from './pkg-scene.mjs';
 import { createPlaylistController } from './playlist.mjs';
 import {
+  discoverSteamWeEnvironment,
   loadWarmInventorySnapshot,
   scanWallpaperLibrary,
   syncDesktopWallpaper,
 } from './scanner.mjs';
 import { createPrismStore, resolveDefaultPrismDataDir, writeFsyncJsonSync } from './store.mjs';
+import {
+  handleLocalAssetsRequest,
+  listWeAssetNames,
+  resolveWeAssetFile,
+  resolveWeAssetsDir,
+  validateWeAssetsDir,
+  WE_ASSETS_SOURCE_ID,
+} from './we-assets.mjs';
 
 // Re-export low-level engine primitives for direct module consumers & verification tests
 export {
@@ -27,7 +36,16 @@ export {
   hasRawTraversalAttempt,
   parseByteRange,
   probeMseVideoMime,
+  resolveWebWallGLPkgDir,
 } from './media-server.mjs';
+export {
+  handleLocalAssetsRequest,
+  listWeAssetNames,
+  resolveWeAssetFile,
+  resolveWeAssetsDir,
+  validateWeAssetsDir,
+  WE_ASSETS_SOURCE_ID,
+} from './we-assets.mjs';
 export {
   boxAt,
   buildVirtualFaststartFromFile,
@@ -112,6 +130,7 @@ export async function createWallpaperPrismEngine(opts = {}) {
     weInstallDir: '',
   };
   let steamPrimaryRoot = '';
+  let weAssetsDir = resolveWeAssetsDir({ explicitDir: opts.weAssetsDir || '' });
   let initialized = false;
   let initPromise = null;
   const DEFAULT_DEFERRED_SCAN_MS = 30_000; // #12: defer background full-library scan from 4s -> 30s idle (or Studio open)
@@ -124,6 +143,7 @@ export async function createWallpaperPrismEngine(opts = {}) {
     port: opts.mediaPort ?? 0,
     keepAlive: Boolean(opts.keepAlive),
     getCacheDir: () => store.getCacheDir(),
+    getWeAssetsDir: () => weAssetsDir,
     getRuntimeContext: (entry) => {
       const cfg = store.getEffectiveConfig(entry?.id);
       const itemOverrides = cfg.userProps?.[entry?.id] || {};
@@ -176,9 +196,9 @@ export async function createWallpaperPrismEngine(opts = {}) {
       let nextRaw = recomputeItemPropsWithOverrides(raw, cfg);
       if (nextRaw.kind === 'scene') {
         const failedLive = Array.isArray(cfg.sceneLiveFailures) && cfg.sceneLiveFailures.includes(nextRaw.id);
-        const sceneMode = nextRaw._fs?.hasSceneVideo
-          ? 'video'
-          : (cfg.sceneLive !== false && !failedLive ? 'live' : 'preview');
+        const sceneMode = cfg.sceneLive !== false && !failedLive
+          ? 'live'
+          : (nextRaw._fs?.hasSceneVideo ? 'video' : 'preview');
         nextRaw = { ...nextRaw, sceneMode };
       }
       return nextRaw;
@@ -195,6 +215,8 @@ export async function createWallpaperPrismEngine(opts = {}) {
       workshop: bySource.workshop || 0,
       uploads: (bySource.upload || 0) + (bySource.local || 0),
       steamRoot: steamPrimaryRoot || lastDiscovery.weInstallDir || '',
+      weAssetsDir,
+      weAssetsAvailable: Boolean(weAssetsDir),
       uploadDir: store.getUploadDir(),
       cacheDir: store.getCacheDir(),
       dataDir: store.dataDir,
@@ -289,6 +311,11 @@ export async function createWallpaperPrismEngine(opts = {}) {
       lastScanStats = scanRes.stats;
       lastDiscovery = scanRes.discovery;
       steamPrimaryRoot = scanRes.discovery.weInstallDir || '';
+      weAssetsDir = resolveWeAssetsDir({
+        explicitDir: opts.weAssetsDir || '',
+        weInstallDir: lastDiscovery.weInstallDir || '',
+        weInstallDirs: lastDiscovery.weInstallDirs || [],
+      });
       syncPublicLibrary();
 
       // Auto-seed Wallpaper Engine playlists once on first boot
@@ -383,8 +410,39 @@ export async function createWallpaperPrismEngine(opts = {}) {
       if (warm) {
         rawLibraryItems = warm.items;
         lastScanStats = warm.stats;
-        lastDiscovery = warm.discovery;
+        lastDiscovery = warm.discovery || { steamFound: false, weInstalled: false, weInstallDir: '', weInstallDirs: [] };
         steamPrimaryRoot = warm.discovery?.weInstallDir || '';
+        weAssetsDir = resolveWeAssetsDir({
+          explicitDir: opts.weAssetsDir || '',
+          weInstallDir: warm.discovery?.weInstallDir || '',
+          weInstallDirs: warm.discovery?.weInstallDirs || [],
+        });
+        if (!weAssetsDir) {
+          const freshDisc = await discoverSteamWeEnvironment({
+            steamRoot: opts.steamRoot,
+            cacheDir: store.getCacheDir(),
+            refresh: false,
+          }).catch(() => null);
+          if (freshDisc) {
+            const discWeDirs = Array.isArray(freshDisc.weInstallDirs) ? freshDisc.weInstallDirs : [];
+            const resolvedWeAssets = resolveWeAssetsDir({
+              explicitDir: opts.weAssetsDir || '',
+              weInstallDir: freshDisc.weInstallDir || '',
+              weInstallDirs: discWeDirs,
+            });
+            if (resolvedWeAssets) weAssetsDir = resolvedWeAssets;
+            if (freshDisc.weInstallDir) {
+              steamPrimaryRoot = freshDisc.weInstallDir;
+              lastDiscovery = {
+                ...lastDiscovery,
+                steamFound: Boolean(freshDisc.steamRoots?.length > 0 || lastDiscovery.steamFound),
+                weInstalled: true,
+                weInstallDir: freshDisc.weInstallDir,
+                weInstallDirs: discWeDirs,
+              };
+            }
+          }
+        }
         syncPublicLibrary();
         scheduleDeferredRefresh(
           warm.staleVersion ? 350 : (Number(opts.deferredScanDelayMs) || DEFAULT_DEFERRED_SCAN_MS),
@@ -450,6 +508,9 @@ export async function createWallpaperPrismEngine(opts = {}) {
   }
 
   async function restoreSkin() {
+    if (typeof mediaServer?.setActiveWallpaper === 'function') {
+      mediaServer.setActiveWallpaper('');
+    }
     return updateConfig({ skinEnabled: false });
   }
 
@@ -467,6 +528,9 @@ export async function createWallpaperPrismEngine(opts = {}) {
     const prevCfg = store.getConfig();
 
     if (!cleanId || cleanId === 'none') {
+      if (typeof mediaServer?.setActiveWallpaper === 'function') {
+        mediaServer.setActiveWallpaper('');
+      }
       await store.updateConfig({
         ...extraPatch,
         activeWallpaperId: '',
@@ -493,6 +557,10 @@ export async function createWallpaperPrismEngine(opts = {}) {
       const err = new Error(`Wallpaper not found: ${cleanId}`);
       err.statusCode = 404;
       throw err;
+    }
+
+    if (typeof mediaServer?.setActiveWallpaper === 'function') {
+      mediaServer.setActiveWallpaper(target.id);
     }
 
     const isDynamicKind =
@@ -727,6 +795,7 @@ export async function createWallpaperPrismEngine(opts = {}) {
     getConfig: () => store.getConfig(),
     getEffectiveConfig: (id) => store.getEffectiveConfig(id),
     getStats,
+    getWeAssetsDir: () => weAssetsDir,
     getActiveItem,
     getActivePayload,
     updateConfig,

@@ -13,6 +13,7 @@ import {
   FACTORY_PRESETS,
   DEFAULT_CONFIG,
   PER_WALLPAPER_OVERRIDE_KEYS,
+  resolveRegionEffectiveStyle,
   resolveSchemeTokens,
   sanitizeConfig,
   sanitizeFontFamily,
@@ -84,6 +85,7 @@ import {
   syncPairedSlidersInDom,
   syncNullableFollowersInDom,
   syncRegionBadgesInDom,
+  syncRegionStyleControlsInDom,
 } from './controls.mjs';
 
 import {
@@ -1045,12 +1047,15 @@ function bootPrismStudioApp() {
         .join('');
     }
 
+    const ws = document.querySelector('.prism-workspace');
+    const prevWsScroll = ws ? ws.scrollTop : 0;
     const scroller = document.getElementById('prism-tab-scroll');
     const prevScroll = scroller ? scroller.scrollTop : 0;
 
     if (scroller) {
       scroller.innerHTML = renderActiveTabContentHtml();
       scroller.scrollTop = prevScroll;
+      if (ws && prevWsScroll > 0) ws.scrollTop = prevWsScroll;
       attachLibraryThumbHoverController(scroller);
     }
 
@@ -1139,13 +1144,29 @@ function bootPrismStudioApp() {
                 </div>
 
                 <div class="mini-island mini-center" data-jump-region="workspace" data-action="jump-to-region" data-region="workspace" title="${esc(tr('region.workspace'))}">
-                  <div style="display:flex;flex-direction:column;gap:3px">
-                    <div class="mini-bubble" data-jump-region="card" data-action="jump-to-region" data-region="card" title="${esc(tr('region.card'))}">
+                  <div class="mini-chat-flow">
+                    <div class="mini-user-bubble" data-jump-region="userBubble" data-action="jump-to-region" data-region="userBubble" title="${esc(tr('region.userBubble'))}">
                       <span class="mini-bubble-line"></span>
                     </div>
-                    <div class="mini-code-card" data-jump-region="card" data-action="jump-to-region" data-region="card">
-                      <span class="mini-code-kw">const</span> prism = <span class="mini-code-fn">glassSkin</span>({ mode: <span class="mini-code-str">'islands'</span> });
+                    <div class="mini-assistant-bubble" data-jump-region="assistantBubble" data-action="jump-to-region" data-region="assistantBubble" title="${esc(tr('region.assistantBubble'))}">
+                      <div class="mini-turn-card">
+                        <span class="mini-bubble-line"></span>
+                      </div>
                     </div>
+                    <div class="mini-code-card" data-jump-region="codeBlock" data-action="jump-to-region" data-region="codeBlock" title="${esc(tr('region.codeBlock'))}">
+                      <div class="mini-code-head">
+                        <span class="mini-code-lang">ts</span>
+                        <div class="mini-ctl-seg" data-jump-region="controls" data-action="jump-to-region" data-region="controls" title="${esc(tr('region.controls'))}">
+                          <span>Raw</span><span class="is-on">UI</span>
+                        </div>
+                      </div>
+                      <div><span class="mini-code-kw">const</span> prism = <span class="mini-code-fn">glassSkin</span>({ mode: <span class="mini-code-str">'islands'</span> });</div>
+                    </div>
+                  </div>
+                  <div class="mini-controls-strip" data-jump-region="controls" data-action="jump-to-region" data-region="controls" title="${esc(tr('region.controls'))}">
+                    <span class="mini-ctl-btn">Apply</span>
+                    <span class="mini-ctl-select">Model</span>
+                    <span class="mini-scroll-pill">↓</span>
                   </div>
                   <div class="mini-composer" data-jump-region="composer" data-action="jump-to-region" data-region="composer" title="${esc(tr('region.composer'))}">
                     <div class="mini-composer-input">
@@ -1160,9 +1181,15 @@ function bootPrismStudioApp() {
                 </div>
 
                 <div class="mini-island mini-aux" data-jump-region="rightPane" data-action="jump-to-region" data-region="rightPane" title="${esc(tr('region.rightPane'))}">
-                  <div class="mini-bar" style="width:58%;margin-bottom:2px"></div>
+                  <div class="mini-aux-tabs" data-jump-region="controls" data-action="jump-to-region" data-region="controls" title="${esc(tr('region.controls'))}">
+                    <span class="mini-aux-tab is-active">Prism</span>
+                    <span class="mini-aux-tab">UI</span>
+                  </div>
                   <div class="mini-nav-row is-active"><span class="mini-bar" style="width:76%"></span></div>
                   <div class="mini-nav-row"><span class="mini-bar" style="width:64%"></span></div>
+                  <div class="mini-standalone-card" data-jump-region="card" data-action="jump-to-region" data-region="card" title="${esc(tr('region.card'))}">
+                    <span class="mini-bar" style="width:68%"></span>
+                  </div>
                 </div>
               </div>
 
@@ -1219,31 +1246,39 @@ function bootPrismStudioApp() {
     `;
 
     app.dataset.prismReady = 'true';
+    if (store.runtime.rootResizeObserver) {
+      try {
+        store.runtime.rootResizeObserver.observe(app);
+      } catch {
+        // ignore observer errors
+      }
+    }
     renderActiveSurface();
 
-    // Virtual scroll + capture-phase <details data-region> toggle persistence on #prism-tab-scroll
+    // Virtual scroll + capture-phase <details data-region> toggle persistence on #prism-tab-scroll & .prism-workspace
     const scroller = document.getElementById('prism-tab-scroll');
+    const ws = document.querySelector('.prism-workspace');
+    let vScrollTicking = false;
+    const scheduleLibraryVirtualRefresh = () => {
+      if (store.activeTab !== 'library' || vScrollTicking) return;
+      vScrollTicking = true;
+      requestAnimationFrame(() => {
+        vScrollTicking = false;
+        const model = computeLibraryModel();
+        if (model.visibleItems.length > VIRTUAL_SCROLL_THRESHOLD) {
+          const nextWin = computeVirtualSlice(model.visibleItems.length);
+          if (nextWin.start !== store.virtualWindow.start || nextWin.end !== store.virtualWindow.end) {
+            const gridHost = document.getElementById('prism-lib-grid-host');
+            if (gridHost) gridHost.innerHTML = renderLibraryGridHtml(model);
+          }
+        }
+      });
+    };
+    if (ws) {
+      ws.addEventListener('scroll', scheduleLibraryVirtualRefresh, { passive: true });
+    }
     if (scroller) {
-      let ticking = false;
-      scroller.addEventListener(
-        'scroll',
-        () => {
-          if (store.activeTab !== 'library' || ticking) return;
-          ticking = true;
-          requestAnimationFrame(() => {
-            ticking = false;
-            const model = computeLibraryModel();
-            if (model.visibleItems.length > VIRTUAL_SCROLL_THRESHOLD) {
-              const nextWin = computeVirtualSlice(model.visibleItems.length);
-              if (nextWin.start !== store.virtualWindow.start || nextWin.end !== store.virtualWindow.end) {
-                const gridHost = document.getElementById('prism-lib-grid-host');
-                if (gridHost) gridHost.innerHTML = renderLibraryGridHtml(model);
-              }
-            }
-          });
-        },
-        { passive: true },
-      );
+      scroller.addEventListener('scroll', scheduleLibraryVirtualRefresh, { passive: true });
 
       // Capture-phase toggle listener because `<details>` toggle event does NOT bubble
       scroller.addEventListener(
@@ -1351,8 +1386,19 @@ function bootPrismStudioApp() {
     }
   }
 
+  // Coalesced latest-wins wallpaper switch queue: rapid clicks never pile up concurrent HTTP calls
+  // or let stale server responses revert the UI back to an earlier selection.
   async function applyWallpaperById(wallpaperId, patch = undefined) {
     if (!wallpaperId) return;
+    const rt = store.runtime;
+    if (!rt.applyInFlight) {
+      rt.lastConfirmedWallpaper = {
+        item: store.activeItem,
+        id: getActiveId(),
+        kind: store.config.kind,
+      };
+    }
+    const seq = ++rt.applySeq;
     const item = store.items.find((x) => x.id === wallpaperId);
     if (item) {
       store.activeItem = item;
@@ -1362,17 +1408,65 @@ function bootPrismStudioApp() {
       updateLeftRailPanels();
       updateTopStatusIndicators();
     }
+
+    rt.pendingWallpaperApply = { wallpaperId, patch, seq };
+    if (rt.applyInFlight) return;
+
+    rt.applyInFlight = true;
     try {
-      const body = patch ? { wallpaperId, patch } : { wallpaperId };
-      const res = await apiJson('/api/wallpaper/apply', { method: 'POST', body });
-      ingestServerState(res);
-      const resolvedId = getActiveId();
-      patchActiveCardsInPlace(resolvedId);
-      syncMiniPreviewMedia();
-      updateLeftRailPanels();
-      updateTopStatusIndicators();
-    } catch (err) {
-      showToast(err.message || 'Failed to apply wallpaper', 'danger');
+      while (rt.pendingWallpaperApply) {
+        const next = rt.pendingWallpaperApply;
+        rt.pendingWallpaperApply = null;
+        try {
+          const body = next.patch ? { wallpaperId: next.wallpaperId, patch: next.patch } : { wallpaperId: next.wallpaperId };
+          let res;
+          try {
+            res = await apiJson('/api/wallpaper/apply', { method: 'POST', body, timeoutMs: 6000 });
+          } catch (firstErr) {
+            const isTransient = firstErr?.code === 'ERR_TIMEOUT' || !firstErr?.status || firstErr.status >= 500;
+            if (!isTransient || rt.pendingWallpaperApply || next.seq !== rt.applySeq) {
+              throw firstErr;
+            }
+            await new Promise((r) => setTimeout(r, 250));
+            if (rt.pendingWallpaperApply || next.seq !== rt.applySeq) {
+              continue;
+            }
+            res = await apiJson('/api/wallpaper/apply', { method: 'POST', body, timeoutMs: 6000 });
+          }
+          const confirmedItem =
+            res?.state?.activeItem ?? res?.activeItem ?? store.items.find((x) => x.id === next.wallpaperId) ?? null;
+          const confirmedId = confirmedItem?.id || res?.state?.config?.activeWallpaperId || next.wallpaperId;
+          const confirmedKind = confirmedItem?.kind || res?.state?.config?.kind || store.config.kind;
+          rt.lastConfirmedWallpaper = { item: confirmedItem, id: confirmedId, kind: confirmedKind };
+          // Only commit server state into DOM if no newer wallpaper click arrived while in flight.
+          if (!rt.pendingWallpaperApply && next.seq === rt.applySeq) {
+            ingestServerState(res);
+            const resolvedId = getActiveId();
+            patchActiveCardsInPlace(resolvedId);
+            syncMiniPreviewMedia();
+            updateLeftRailPanels();
+            updateTopStatusIndicators();
+          }
+        } catch (err) {
+          if (!rt.pendingWallpaperApply && next.seq === rt.applySeq) {
+            const lastOk = rt.lastConfirmedWallpaper;
+            if (lastOk && (lastOk.id || lastOk.item)) {
+              store.activeItem = lastOk.item || store.items.find((x) => x.id === lastOk.id) || null;
+              const rollbackPatch = { activeWallpaperId: lastOk.id || '', wallpaperId: lastOk.id || '' };
+              if (lastOk.kind) rollbackPatch.kind = lastOk.kind;
+              store.config = sanitizeConfig(rollbackPatch, store.config);
+              patchActiveCardsInPlace(getActiveId());
+              syncMiniPreviewMedia();
+              updateLeftRailPanels();
+              updateTopStatusIndicators();
+            }
+            void syncExternalStateNow();
+            showToast(err.message || 'Failed to apply wallpaper', 'danger');
+          }
+        }
+      }
+    } finally {
+      rt.applyInFlight = false;
     }
   }
 
@@ -1973,7 +2067,13 @@ function bootPrismStudioApp() {
       return { sidebarOpacity: rawVal, regions: { sidebar: { opacity: rawVal } } };
     }
     if (sliderKey === 'sidebarBlur') {
-      return { sidebarBlur: rawVal, regions: { sidebar: { blur: rawVal } } };
+      const eff = getEffectiveConfig();
+      const curStyle = resolveRegionEffectiveStyle('sidebar', eff.regions?.sidebar, eff);
+      const regPatch = { blur: rawVal };
+      if (rawVal > 0 && (curStyle === 'none' || curStyle === 'tinted' || curStyle === 'solid')) {
+        regPatch.style = 'frosted';
+      }
+      return { sidebarBlur: rawVal, regions: { sidebar: regPatch } };
     }
     if (sliderKey === 'sidebarFontSize') {
       return { sidebarFontSize: rawVal, regions: { sidebar: { fontSize: rawVal } } };
@@ -1981,10 +2081,22 @@ function bootPrismStudioApp() {
     if (sliderKey.startsWith('regions.')) {
       const [, rid, prop] = sliderKey.split('.');
       if (rid && prop && REGION_IDS.includes(rid)) {
-        const val = prop === 'tone' || prop === 'blur' || prop === 'radius' || prop === 'fontSize'
-          ? rawVal === null ? null : Math.round(rawVal)
-          : rawVal;
-        const patch = { preset: 'custom', regions: { [rid]: { [prop]: val } } };
+        // F-05: Keep elevation float precision (0..2); round integer properties only.
+        const val =
+          prop === 'tone' || prop === 'blur' || prop === 'radius' || prop === 'fontSize' || prop === 'saturation'
+            ? rawVal === null
+              ? null
+              : Math.round(rawVal)
+            : rawVal;
+        const regPatch = { [prop]: val };
+        if (prop === 'blur' && typeof val === 'number' && val > 0) {
+          const eff = getEffectiveConfig();
+          const curStyle = resolveRegionEffectiveStyle(rid, eff.regions?.[rid], eff);
+          if (curStyle === 'none' || curStyle === 'tinted' || curStyle === 'solid') {
+            regPatch.style = 'frosted';
+          }
+        }
+        const patch = { preset: 'custom', regions: { [rid]: regPatch } };
         const isPinned = hasPerWallpaperPin(getActiveId());
         if (rid === 'sidebar' && prop === 'radius') {
           if (!isPinned) patch.leftSidebarRadius = val === null ? 'auto' : String(val);
@@ -2140,6 +2252,13 @@ function bootPrismStudioApp() {
         syncPairedSlidersInDom(sliderKey, rawVal, tEl);
         const patch = buildPatchForSliderKey(sliderKey, rawVal);
         queueConfigPatch(patch, false, sliderKey !== 'liveBootDelay');
+        if (patch?.regions) {
+          for (const [changedRid, changedEntry] of Object.entries(patch.regions)) {
+            if (changedEntry && typeof changedEntry === 'object' && 'style' in changedEntry) {
+              syncRegionStyleControlsInDom(changedRid);
+            }
+          }
+        }
         syncRegionBadgesInDom();
         if (
           sliderKey === 'sidebarOpacity' ||
@@ -2645,10 +2764,19 @@ function bootPrismStudioApp() {
           let parsedVal = val;
           if (prop === 'glassEnabled') {
             parsedVal = val === 'true' ? true : val === 'false' ? false : null;
-          } else if (prop === 'borderStyle') {
+          } else if (prop === 'borderStyle' || prop === 'style') {
             parsedVal = val === 'auto' || !val ? null : val;
           }
-          queueConfigPatch({ preset: 'custom', regions: { [rid]: { [prop]: parsedVal } } }, true, true);
+          const regPatch = { [prop]: parsedVal };
+          const patch = { preset: 'custom', regions: { [rid]: regPatch } };
+          if (prop === 'style' && (parsedVal === 'frosted' || parsedVal === 'crystal')) {
+            const curEntry = getEffectiveConfig().regions?.[rid];
+            if (curEntry && curEntry.blur === 0) {
+              regPatch.blur = null;
+              if (rid === 'sidebar') patch.sidebarBlur = null;
+            }
+          }
+          queueConfigPatch(patch, true, true);
           renderActiveSurface();
           break;
         }
@@ -2755,6 +2883,8 @@ function bootPrismStudioApp() {
             if (!isPinned) {
               patch[key] = val;
             }
+          } else if (key === 'codeReadabilityMode') {
+            patch = { [key]: numCandidate, regions: { codeBlock: { style: null } } };
           } else {
             patch =
               key === 'layoutMode' || key === 'colorScheme'
@@ -3718,7 +3848,10 @@ function bootPrismStudioApp() {
     if (
       store.masterToggleBusy ||
       store.profileOpBusy ||
+      rt.applyInFlight ||
+      rt.pendingWallpaperApply ||
       rt.configDebounceTimer ||
+      rt.configRetryTimer ||
       rt.configFlushInFlight ||
       Object.keys(rt.pendingConfigPatch).length > 0
     ) {
@@ -3775,11 +3908,14 @@ function bootPrismStudioApp() {
             renderVisualEditorHost();
           }
           if (!isEditingField && (store.activeTab === 'skin' || store.activeTab === 'playback')) {
+            const ws = document.querySelector('.prism-workspace');
+            const prevWsScroll = ws ? ws.scrollTop : 0;
             const scroller = document.getElementById('prism-tab-scroll');
             if (scroller) {
               const prevScroll = scroller.scrollTop;
               scroller.innerHTML = renderActiveTabContentHtml();
               scroller.scrollTop = prevScroll;
+              if (ws && prevWsScroll > 0) ws.scrollTop = prevWsScroll;
               bindVirtualPickerScrollListeners();
             }
           }
@@ -4045,6 +4181,7 @@ function bootPrismStudioApp() {
 
     rt.dormantDraftSnapshot = {
       scrollerScrollTop: document.getElementById('prism-tab-scroll')?.scrollTop || 0,
+      workspaceScrollTop: document.querySelector('.prism-workspace')?.scrollTop || 0,
       railScrollTop: document.querySelector('.prism-left-rail')?.scrollTop || 0,
       activeTab: store.activeTab,
       drawer: store.drawer,
@@ -4105,6 +4242,8 @@ function bootPrismStudioApp() {
       if (wasDeep && snap) {
         const sc = document.getElementById('prism-tab-scroll');
         if (sc) sc.scrollTop = snap.scrollerScrollTop || 0;
+        const ws = document.querySelector('.prism-workspace');
+        if (ws) ws.scrollTop = snap.workspaceScrollTop || 0;
         const rail = document.querySelector('.prism-left-rail');
         if (rail) rail.scrollTop = snap.railScrollTop || 0;
       }
@@ -4161,6 +4300,8 @@ function bootPrismStudioApp() {
       try {
         const ro = new window.ResizeObserver(reconcile);
         ro.observe(document.documentElement);
+        const appEl = document.getElementById('app');
+        if (appEl) ro.observe(appEl);
         store.runtime.rootResizeObserver = ro;
       } catch {
         // ignore observer errors
