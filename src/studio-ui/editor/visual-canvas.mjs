@@ -7,7 +7,6 @@
 
 import {
   REGION_IDS,
-  resolveSchemeTokens,
 } from '../../shared/schema.mjs';
 
 import {
@@ -24,6 +23,7 @@ import {
 } from '../state.mjs';
 
 import {
+  resolveSchemeTokens,
   resolveSimRegionSurface,
 } from '../optics.mjs';
 
@@ -103,6 +103,7 @@ export function renderVisualCanvasStageHtml(options = {}) {
   const selected = REGION_IDS.includes(store.selectedRegion) ? store.selectedRegion : 'sidebar';
   const skinAttr = store.skinEnabled ? 'true' : 'false';
   const showPopover = Boolean(store.canvasShowPopover || selected === 'popover');
+  const showUsageMonitor = Boolean(store.canvasShowUsageMonitor || selected === 'usageMonitor');
   const showWelcome = Boolean(store.canvasShowEmptyLogo);
   const isZh = curLocale() === 'zh';
 
@@ -149,6 +150,10 @@ export function renderVisualCanvasStageHtml(options = {}) {
             <div class="mini-topbar">
               <div class="mini-topbar-pill${selCls('topbar')}" ${regAttrs('topbar')}${regTail('topbar')}>
                 <span>${esc(isZh ? '文件  编辑  视图' : 'File  Edit  View')}</span>
+              </div>
+              <div class="mini-um-pill${selCls('usageMonitor')}" ${regAttrs('usageMonitor')}${regTail('usageMonitor')}>
+                <span class="mini-um-dot" aria-hidden="true"></span>
+                <span class="mini-um-txt">⚡ 184t/s</span>
               </div>
               <div class="mini-wco-pill${selCls('wco')}" ${regAttrs('wco')}${regTail('wco')}>
                 <span></span><span></span><span></span>
@@ -246,6 +251,34 @@ export function renderVisualCanvasStageHtml(options = {}) {
             `
                 : ''
             }
+
+            <!-- Floating Usage & Speed Monitor Panel -->
+            ${
+              showUsageMonitor
+                ? `
+              <div class="prism-ve-um-sim mini-um-panel${selCls('usageMonitor')}" ${regAttrs('usageMonitor')}${regTail('usageMonitor')}>
+                <div class="prism-ve-um-head">
+                  <strong>⚡ ${esc(tr('region.usageMonitor'))}</strong>
+                  <span class="prism-ve-um-badge">184 t/s · 3.4s · 31%</span>
+                </div>
+                <div class="prism-ve-um-row">
+                  <div class="prism-ve-um-row-label">
+                    <span>${esc(isZh ? '上下文' : 'Context')}</span>
+                    <span>31%</span>
+                  </div>
+                  <div class="prism-ve-um-track"><span class="prism-ve-um-fill is-ok" style="width:31%"></span></div>
+                </div>
+                <div class="prism-ve-um-row">
+                  <div class="prism-ve-um-row-label">
+                    <span>${esc(isZh ? '配额余量' : 'Quota')}</span>
+                    <span>78%</span>
+                  </div>
+                  <div class="prism-ve-um-track"><span class="prism-ve-um-fill is-accent" style="width:78%"></span></div>
+                </div>
+              </div>
+            `
+                : ''
+            }
           </div>
         </div>
       </div>
@@ -271,6 +304,8 @@ function renderZoomAndPreviewTogglesHtml(eff) {
               data-action="set-enum" data-key="layoutMode" data-val="flush">${esc(isZh ? '平铺' : 'Flush')}</button>
       <button type="button" class="prism-chip ${store.canvasShowPopover ? 'is-active' : ''}"
               data-action="ve-toggle-popover">${esc(tr('editor.previewPopover'))}</button>
+      <button type="button" class="prism-chip ${store.canvasShowUsageMonitor ? 'is-active' : ''}"
+              data-action="ve-toggle-usage-monitor">${esc(tr('editor.previewUsageMonitor'))}</button>
       <button type="button" class="prism-chip ${store.canvasShowEmptyLogo ? 'is-active' : ''}"
               data-action="ve-toggle-welcome">${esc(tr('editor.previewWelcome'))}</button>
     </div>

@@ -11,7 +11,7 @@ import {
   DEFAULT_CONFIG,
   CJK_SAFE_FONT_PRESETS,
   sanitizeConfig,
-  resolveSchemeTokens,
+  resolveSchemeTokens as rawResolveSchemeTokens,
   resolveRegionEffectiveStyle,
   resolveComponentDefaultAlpha,
   sanitizeFontFamily,
@@ -29,6 +29,7 @@ import {
   tr,
   esc,
   withStaticPreviewParam,
+  isStudioDormantOrHidden,
   isStudioViewportActive,
   getActiveId,
   getEffectiveConfig,
@@ -49,6 +50,93 @@ export {
 
 const grainTileCache = { dataUrl: '' };
 const FROZEN_THUMB_LRU_LIMIT = 120;
+const SCHEME_TOKENS_CACHE_LIMIT = 24;
+const SIM_SURFACE_CACHE_LIMIT = 256;
+
+const schemeTokensCache = new Map();
+const simSurfaceCache = new Map();
+const elStyleVarCache = new WeakMap();
+const appliedRegionSurfCache = new WeakMap();
+
+function lruGet(cache, key) {
+  if (!cache.has(key)) return undefined;
+  const val = cache.get(key);
+  cache.delete(key);
+  cache.set(key, val);
+  return val;
+}
+
+function lruSet(cache, key, val, limit) {
+  if (cache.has(key)) cache.delete(key);
+  while (cache.size >= limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  cache.set(key, val);
+}
+
+function buildSchemeTokensKey(config, polarity) {
+  const c = config && typeof config === 'object' ? config : DEFAULT_CONFIG;
+  const tone = polarity === 'light' ? 'light' : 'dark';
+  const mode = c.accentMode || 'dynamic';
+  let extSig = '';
+  if (mode === 'dynamic' && c.extractedAccent) {
+    const ext = c.extractedAccent;
+    extSig = `${ext.darkHex || ''}|${ext.lightHex || ''}|${ext.tintRgb || ''}`;
+  } else if (mode === 'custom') {
+    extSig = c.customAccent || '';
+  }
+  return `${tone}|${c.colorScheme || 'prism-default'}|${mode}|${extSig}`;
+}
+
+export function resolveSchemeTokens(config = DEFAULT_CONFIG, polarity = 'dark') {
+  const c = config && typeof config === 'object' ? config : DEFAULT_CONFIG;
+  const key = buildSchemeTokensKey(c, polarity);
+  const hit = lruGet(schemeTokensCache, key);
+  if (hit) return hit;
+  const resolved = rawResolveSchemeTokens(c, polarity);
+  lruSet(schemeTokensCache, key, resolved, SCHEME_TOKENS_CACHE_LIMIT);
+  return resolved;
+}
+
+function setCssVarIfChanged(el, prop, val) {
+  if (!el || !el.style) return false;
+  let map = elStyleVarCache.get(el);
+  if (!map) {
+    map = new Map();
+    elStyleVarCache.set(el, map);
+  } else if (map.size > 0 && el.style.length === 0) {
+    map.clear();
+  }
+  const next = val === null || val === undefined ? '' : String(val);
+  if (map.get(prop) === next) return false;
+  map.set(prop, next);
+  el.style.setProperty(prop, next);
+  return true;
+}
+
+function setAttrIfChanged(el, name, val) {
+  if (!el) return;
+  const next = String(val);
+  if (el.getAttribute(name) !== next) el.setAttribute(name, next);
+}
+
+function removeAttrIfPresent(el, name) {
+  if (el && el.hasAttribute(name)) el.removeAttribute(name);
+}
+
+function setDatasetIfChanged(el, key, val) {
+  if (!el || !el.dataset) return;
+  const next = String(val);
+  if (el.dataset[key] !== next) el.dataset[key] = next;
+}
+
+function setTextIfChanged(el, val) {
+  if (!el) return;
+  const next = String(val);
+  if (el.textContent !== next) el.textContent = next;
+}
 
 // ============================================================================
 // Color Math & Background Surface Contrast Floor
@@ -370,10 +458,46 @@ function resolveBorderWidths(borderStyle) {
   return { top: '1px', right: '1px', bottom: '1px', left: '1px' };
 }
 
+function buildRegionEntrySig(comp, eff) {
+  const r = eff?.regions?.[comp];
+  const t = eff?.surfaceTints?.[comp];
+  const regSig = r
+    ? `${r.style ?? ''}|${r.glassEnabled ?? ''}|${r.blur ?? ''}|${r.saturation ?? ''}|${r.opacity ?? ''}|${r.tone ?? ''}|${r.tint ?? ''}|${r.borderOpacity ?? ''}|${r.elevation ?? ''}|${r.borderStyle ?? ''}|${r.radius ?? ''}|${r.fontFamily ?? ''}|${r.fontColor ?? ''}|${r.fontSize ?? ''}|${r.allowRawFontColor ? 1 : 0}`
+    : '';
+  const tintSig = t
+    ? `${t.style ?? ''}|${t.glassEnabled ?? ''}|${t.blur ?? ''}|${t.saturation ?? ''}|${t.opacity ?? ''}|${t.tone ?? ''}|${t.tint ?? ''}|${t.borderOpacity ?? ''}|${t.elevation ?? ''}`
+    : '';
+  let extra = '';
+  if (comp === 'sidebar') {
+    extra = `|${eff.sidebarOpacity ?? ''}|${eff.sidebarBlur ?? ''}|${eff.leftSidebarRadius ?? ''}|${eff.sidebarFontSize ?? ''}`;
+  } else if (comp === 'rightPane') {
+    extra = `|${eff.rightSidebarRadius ?? ''}`;
+  } else if (comp === 'codeBlock') {
+    extra = `|${eff.codeReadabilityMode ?? ''}`;
+  } else if (comp === 'popover') {
+    extra = `|${eff.floaterSolidBase === false ? 0 : 1}`;
+  } else if (comp === 'wco') {
+    extra = `|${eff.transparentWindowControls !== false ? 1 : 0}|tb:${buildRegionEntrySig('topbar', eff)}`;
+  }
+  return `${regSig}~${tintSig}${extra}`;
+}
+
+function buildGlobalSurfaceSig(eff) {
+  return `${eff.glassSurfaces === false ? 0 : 1}|${eff.glassOpacity ?? ''}|${eff.glassBlur ?? ''}|${eff.glassFidelity ?? ''}|${eff.chatGlassFidelity ?? ''}|${eff.wallTintMix ?? ''}|${eff.contrastFloor === false ? 0 : 1}|${eff.borders ?? ''}|${eff.shadows ? 1 : 0}|${eff.layoutMode ?? ''}|${eff.cornerStyle ?? ''}|${eff.globalFontFamily ?? ''}|${eff.globalFontColor ?? ''}|${eff.globalFontSize ?? ''}`;
+}
+
+function buildTokensSig(tok) {
+  return `${tok.schemeId || ''}|${tok.tone || ''}|${tok.accent || ''}|${tok.accentRgb || ''}|${tok.wallTintRgb || ''}|${tok.baseRgb || ''}|${tok.fg || ''}`;
+}
+
 export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null, isLight = null) {
   const polarity = isLight === null ? getResolvedPolarity(eff) : isLight ? 'light' : 'dark';
   const light = polarity === 'light';
   const tok = tokens || resolveSchemeTokens(eff, polarity);
+
+  const cacheKey = `${comp}|${polarity}|${buildTokensSig(tok)}|${buildGlobalSurfaceSig(eff)}|${buildRegionEntrySig(comp, eff)}`;
+  const cachedSurf = lruGet(simSurfaceCache, cacheKey);
+  if (cachedSurf) return cachedSurf;
 
   const entry = getRegionEntryMerged(comp, eff);
   const wcoAuto = comp === 'wco' && isWcoEntryAuto(entry);
@@ -429,13 +553,13 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
                 : baseRgb
               : comp === 'controls'
                 ? tint2Rgb
-                : comp === 'popover'
+                : comp === 'popover' || comp === 'usageMonitor'
                   ? popRgb
                   : tint1Rgb;
     const baseWallWeight =
       comp === 'popover'
         ? wallMix * 0.4
-        : comp === 'codeBlock'
+        : comp === 'codeBlock' || comp === 'usageMonitor'
           ? wallMix * 0.5
           : comp === 'composer' || comp === 'card' || comp === 'userBubble'
             ? wallMix
@@ -512,7 +636,8 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
     borderFactor = Math.min(1, borderFactor * 1.35 + 0.08);
   }
 
-  const shadowEnabled = comp === 'popover' ? Boolean(eff.shadows) : Boolean(isIslands && eff.shadows);
+  const shadowEnabled =
+    comp === 'popover' || comp === 'usageMonitor' ? Boolean(eff.shadows) : Boolean(isIslands && eff.shadows);
   const shadowFactor = computeShadowFactor(alpha, shadowEnabled, effectiveElevation);
 
   const specMult = effEdgeStyle === 'crystal' ? 1.45 : effEdgeStyle === 'tinted' ? 0.4 : effEdgeStyle === 'solid' ? 0 : 1;
@@ -541,7 +666,11 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
     shadowParts.push(`inset 0 1px 0 ${specular}`);
   }
   if (shadowFactor > 0.001) {
-    const dropAlpha = clampNum((comp === 'popover' ? (light ? 0.24 : 0.54) : light ? 0.12 : 0.38) * shadowFactor, 0, 0.88);
+    const dropAlpha = clampNum(
+      (comp === 'popover' || comp === 'usageMonitor' ? (light ? 0.24 : 0.54) : light ? 0.12 : 0.38) * shadowFactor,
+      0,
+      0.88,
+    );
     shadowParts.push(`0 6px 16px rgba(0, 0, 0, ${dropAlpha.toFixed(3)})`);
   }
   const shadowCss = shadowParts.length > 0 ? shadowParts.join(', ') : 'none';
@@ -596,6 +725,8 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
   } else if (comp === 'codeBlock') {
     const cbPx = eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 14 : 12;
     radiusCss = `${Math.max(3, Math.round(cbPx * 0.65))}px`;
+  } else if (comp === 'usageMonitor') {
+    radiusCss = `${eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 11 : 8}px`;
   } else if (comp === 'controls') {
     radiusCss = `${Math.max(3, baseR - 4)}px`;
   } else if (comp === 'card' || comp === 'composer' || comp === 'popover' || comp === 'assistantBubble') {
@@ -616,7 +747,7 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
 
   const rgba = `rgba(${finalRgb[0]}, ${finalRgb[1]}, ${finalRgb[2]}, ${alpha.toFixed(3)})`;
 
-  return {
+  const result = {
     rgb: finalRgb,
     preMixRgb,
     alpha,
@@ -633,7 +764,7 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
     borderCss: borderColor,
     borderShorthand,
     borderStyle: effectiveBorderStyle || null,
-    borderWidths,
+    borderWidths: Object.freeze(borderWidths),
     specular,
     sheen,
     shadowCss,
@@ -647,6 +778,8 @@ export function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens
     isAuto: wcoAuto,
     entry,
   };
+  lruSet(simSurfaceCache, cacheKey, result, SIM_SURFACE_CACHE_LIMIT);
+  return result;
 }
 
 /**
@@ -828,28 +961,39 @@ const SIM_KEBAB_ALIASES = Object.freeze({
   userBubble: 'user-bubble',
   assistantBubble: 'assistant-bubble',
   codeBlock: 'code-block',
+  usageMonitor: 'usage-monitor',
 });
 
 function applyRegionVarsToTarget(targetEl, comp, surf) {
-  if (!targetEl || !targetEl.style) return;
+  if (!targetEl || !targetEl.style || !surf) return;
+  let compCache = appliedRegionSurfCache.get(targetEl);
+  if (!compCache) {
+    compCache = new Map();
+    appliedRegionSurfCache.set(targetEl, compCache);
+  } else if (targetEl.style.length === 0) {
+    compCache.clear();
+  }
+  if (compCache.get(comp) === surf) return;
+  compCache.set(comp, surf);
+
   const kebab = SIM_KEBAB_ALIASES[comp];
   const keys = kebab ? [comp, kebab] : [comp];
   for (const k of keys) {
-    targetEl.style.setProperty(`--sim-${k}-bg`, surf.rgba);
-    targetEl.style.setProperty(`--sim-${k}-backdrop`, surf.backdrop);
-    targetEl.style.setProperty(`--sim-${k}-border`, surf.borderShorthand);
-    targetEl.style.setProperty(`--sim-${k}-border-color`, surf.borderColor);
-    targetEl.style.setProperty(`--sim-${k}-bw-top`, surf.borderWidths.top);
-    targetEl.style.setProperty(`--sim-${k}-bw-right`, surf.borderWidths.right);
-    targetEl.style.setProperty(`--sim-${k}-bw-bottom`, surf.borderWidths.bottom);
-    targetEl.style.setProperty(`--sim-${k}-bw-left`, surf.borderWidths.left);
-    targetEl.style.setProperty(`--sim-${k}-shadow`, surf.shadowCss);
-    targetEl.style.setProperty(`--sim-${k}-specular`, surf.specular);
-    targetEl.style.setProperty(`--sim-${k}-sheen`, surf.sheen);
-    targetEl.style.setProperty(`--sim-${k}-radius`, surf.radiusCss);
-    targetEl.style.setProperty(`--sim-${k}-fg`, surf.fg);
-    targetEl.style.setProperty(`--sim-${k}-font-family`, surf.fontFamily || 'inherit');
-    targetEl.style.setProperty(`--sim-${k}-font-size`, surf.fontSize ? `${surf.fontSize}px` : '');
+    setCssVarIfChanged(targetEl, `--sim-${k}-bg`, surf.rgba);
+    setCssVarIfChanged(targetEl, `--sim-${k}-backdrop`, surf.backdrop);
+    setCssVarIfChanged(targetEl, `--sim-${k}-border`, surf.borderShorthand);
+    setCssVarIfChanged(targetEl, `--sim-${k}-border-color`, surf.borderColor);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-top`, surf.borderWidths.top);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-right`, surf.borderWidths.right);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-bottom`, surf.borderWidths.bottom);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-left`, surf.borderWidths.left);
+    setCssVarIfChanged(targetEl, `--sim-${k}-shadow`, surf.shadowCss);
+    setCssVarIfChanged(targetEl, `--sim-${k}-specular`, surf.specular);
+    setCssVarIfChanged(targetEl, `--sim-${k}-sheen`, surf.sheen);
+    setCssVarIfChanged(targetEl, `--sim-${k}-radius`, surf.radiusCss);
+    setCssVarIfChanged(targetEl, `--sim-${k}-fg`, surf.fg);
+    setCssVarIfChanged(targetEl, `--sim-${k}-font-family`, surf.fontFamily || 'inherit');
+    setCssVarIfChanged(targetEl, `--sim-${k}-font-size`, surf.fontSize ? `${surf.fontSize}px` : '');
   }
 }
 
@@ -915,10 +1059,10 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
   if (!stage || !hub) return;
 
   const skinEnabledStr = store.skinEnabled ? 'true' : 'false';
-  stage.dataset.skinEnabled = skinEnabledStr;
+  setDatasetIfChanged(stage, 'skinEnabled', skinEnabledStr);
   const disabledOverlay = stage.querySelector('.mini-disabled-overlay');
   if (disabledOverlay) {
-    disabledOverlay.setAttribute('aria-hidden', store.skinEnabled ? 'true' : 'false');
+    setAttrIfChanged(disabledOverlay, 'aria-hidden', store.skinEnabled ? 'true' : 'false');
   }
 
   const fitCss = eff.fit === 'center' ? 'none' : eff.fit;
@@ -944,29 +1088,30 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
   else if (eff.filterPreset === 'brighten') extraFilter = ' brightness(118%)';
   else if (eff.filterPreset === 'contrast') extraFilter = ' contrast(125%)';
 
-  stage.style.setProperty('--sim-fit', fitCss);
-  stage.style.setProperty('--sim-pos', `${eff.layerPosX}% ${eff.layerPosY}%`);
-  stage.style.setProperty('--sim-media-opacity', String(eff.mediaOpacity));
-  stage.style.setProperty('--sim-media-blur', `${mediaBlurSimPx}px`);
-  stage.style.setProperty('--sim-media-blur-filter', mediaBlurSimPx > 0 ? `blur(${mediaBlurSimPx}px)` : 'none');
-  stage.style.setProperty('--sim-media-blur-display', mediaBlurSimPx > 0 ? 'block' : 'none');
-  stage.style.setProperty('--sim-media-brightness', `${eff.mediaBrightness}%`);
-  stage.style.setProperty('--sim-media-contrast', `${eff.mediaContrast}%`);
-  stage.style.setProperty('--sim-media-saturate', `${eff.mediaSaturate}%`);
-  stage.style.setProperty('--sim-scale-total', totalScale.toFixed(3));
-  stage.style.setProperty('--sim-flip', eff.flip ? '-1' : '1');
-  stage.style.setProperty('--sim-scrim-color', scrimCol);
-  stage.style.setProperty('--sim-scrim-opacity', scrimAlpha.toFixed(3));
-  stage.style.setProperty('--sim-vignette-bg', vigBg);
-  stage.style.setProperty('--sim-vignette-opacity', eff.vignette ? (isLight ? '0.36' : '0.44') : '0');
-  stage.style.setProperty('--sim-grain-alpha', String(eff.grainAlpha));
+  setCssVarIfChanged(stage, '--sim-fit', fitCss);
+  setCssVarIfChanged(stage, '--sim-pos', `${eff.layerPosX}% ${eff.layerPosY}%`);
+  setCssVarIfChanged(stage, '--sim-media-opacity', String(eff.mediaOpacity));
+  setCssVarIfChanged(stage, '--sim-media-blur', `${mediaBlurSimPx}px`);
+  setCssVarIfChanged(stage, '--sim-media-blur-filter', mediaBlurSimPx > 0 ? `blur(${mediaBlurSimPx}px)` : 'none');
+  setCssVarIfChanged(stage, '--sim-media-blur-display', mediaBlurSimPx > 0 ? 'block' : 'none');
+  setCssVarIfChanged(stage, '--sim-media-brightness', `${eff.mediaBrightness}%`);
+  setCssVarIfChanged(stage, '--sim-media-contrast', `${eff.mediaContrast}%`);
+  setCssVarIfChanged(stage, '--sim-media-saturate', `${eff.mediaSaturate}%`);
+  setCssVarIfChanged(stage, '--sim-scale-total', totalScale.toFixed(3));
+  setCssVarIfChanged(stage, '--sim-flip', eff.flip ? '-1' : '1');
+  setCssVarIfChanged(stage, '--sim-scrim-color', scrimCol);
+  setCssVarIfChanged(stage, '--sim-scrim-opacity', scrimAlpha.toFixed(3));
+  setCssVarIfChanged(stage, '--sim-vignette-bg', vigBg);
+  setCssVarIfChanged(stage, '--sim-vignette-opacity', eff.vignette ? (isLight ? '0.36' : '0.44') : '0');
+  setCssVarIfChanged(stage, '--sim-grain-alpha', String(eff.grainAlpha));
 
   const mediaEl = stage.querySelector('.mini-media-el');
   if (mediaEl) {
-    if (isZeroCopyOverlaySafe(eff)) {
-      mediaEl.style.filter = 'none';
-    } else {
-      mediaEl.style.filter = `brightness(var(--sim-media-brightness, 100%)) contrast(var(--sim-media-contrast, 100%)) saturate(var(--sim-media-saturate, 100%))${extraFilter}`;
+    const nextFilter = isZeroCopyOverlaySafe(eff)
+      ? 'none'
+      : `brightness(var(--sim-media-brightness, 100%)) contrast(var(--sim-media-contrast, 100%)) saturate(var(--sim-media-saturate, 100%))${extraFilter}`;
+    if (mediaEl.style.filter !== nextFilter) {
+      mediaEl.style.filter = nextFilter;
     }
     if (mediaEl.tagName === 'VIDEO') {
       if (Math.abs(mediaEl.playbackRate - (eff.playbackRate || 1)) > 0.02) {
@@ -982,11 +1127,11 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
   }
 
   const isIslands = eff.layoutMode === 'islands';
-  hub.dataset.layout = eff.layoutMode;
-  hub.dataset.topbarStyle = eff.topbarStyle || 'pills';
-  hub.dataset.sidebarStyle = eff.sidebarListStyle || 'capsule';
-  hub.dataset.wcoTransparent = eff.transparentWindowControls !== false ? 'true' : 'false';
-  hub.dataset.assistantBlur = compSurfaces.assistantBubble.backdrop !== 'none' ? 'true' : 'false';
+  setDatasetIfChanged(hub, 'layout', eff.layoutMode);
+  setDatasetIfChanged(hub, 'topbarStyle', eff.topbarStyle || 'pills');
+  setDatasetIfChanged(hub, 'sidebarStyle', eff.sidebarListStyle || 'capsule');
+  setDatasetIfChanged(hub, 'wcoTransparent', eff.transparentWindowControls !== false ? 'true' : 'false');
+  setDatasetIfChanged(hub, 'assistantBlur', compSurfaces.assistantBubble.backdrop !== 'none' ? 'true' : 'false');
 
   const baseR = eff.cornerStyle === 'sharp' ? 4 : eff.cornerStyle === 'soft' ? 12 : 8;
   const blurPx = compSurfaces.workspace.blurPx;
@@ -1006,64 +1151,71 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
       if (!rid || !compSurfaces[rid]) return;
       const bStyle = compSurfaces[rid].borderStyle;
       if (bStyle === 'bottom' || bStyle === 'none') {
-        el.setAttribute('data-border-style', bStyle);
+        setAttrIfChanged(el, 'data-border-style', bStyle);
       } else {
-        el.removeAttribute('data-border-style');
+        removeAttrIfPresent(el, 'data-border-style');
       }
-      el.setAttribute('data-glass-style', compSurfaces[rid].effStyle || 'none');
+      setAttrIfChanged(el, 'data-glass-style', compSurfaces[rid].effStyle || 'none');
     });
   }
 
-  hub.style.setProperty('--sim-pad', isIslands ? `${Math.max(2, Math.round(eff.workspacePad * 0.75))}px` : '0px');
-  hub.style.setProperty('--sim-gap', isIslands ? `${Math.max(0, Math.round(eff.islandGap * 0.75))}px` : '0px');
-  hub.style.setProperty('--sim-r-island', compSurfaces.workspace.radiusCss);
-  hub.style.setProperty('--sim-r-topbar', compSurfaces.topbar.radiusCss);
-  hub.style.setProperty('--sim-r-wco', compSurfaces.wco.radiusCss);
-  hub.style.setProperty('--sim-r-left', compSurfaces.sidebar.radiusCss);
-  hub.style.setProperty('--sim-r-right', compSurfaces.rightPane.radiusCss);
-  hub.style.setProperty('--sim-r-card', compSurfaces.card.radiusCss);
-  hub.style.setProperty('--sim-r-user-bubble', compSurfaces.userBubble.radiusCss);
-  hub.style.setProperty('--sim-r-assistant-bubble', compSurfaces.assistantBubble.radiusCss);
-  hub.style.setProperty('--sim-r-code-block', compSurfaces.codeBlock.radiusCss);
-  hub.style.setProperty('--sim-r-controls', compSurfaces.controls.radiusCss);
-  hub.style.setProperty('--sim-r-composer', compSurfaces.composer.radiusCss);
-  hub.style.setProperty('--sim-r-popover', compSurfaces.popover.radiusCss);
+  setCssVarIfChanged(hub, '--sim-pad', isIslands ? `${Math.max(2, Math.round(eff.workspacePad * 0.75))}px` : '0px');
+  setCssVarIfChanged(hub, '--sim-gap', isIslands ? `${Math.max(0, Math.round(eff.islandGap * 0.75))}px` : '0px');
+  setCssVarIfChanged(hub, '--sim-r-island', compSurfaces.workspace.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-topbar', compSurfaces.topbar.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-wco', compSurfaces.wco.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-left', compSurfaces.sidebar.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-right', compSurfaces.rightPane.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-card', compSurfaces.card.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-user-bubble', compSurfaces.userBubble.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-assistant-bubble', compSurfaces.assistantBubble.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-code-block', compSurfaces.codeBlock.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-controls', compSurfaces.controls.radiusCss);
+  const umSurf = compSurfaces.usageMonitor || resolveSimRegionSurface('usageMonitor', eff, tokens, isLight);
+  if (!compSurfaces.usageMonitor) {
+    applyRegionVarsToTarget(hub, 'usageMonitor', umSurf);
+  }
+  setCssVarIfChanged(hub, '--sim-r-composer', compSurfaces.composer.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-popover', compSurfaces.popover.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-usage-monitor', umSurf.radiusCss);
 
-  // Explicit surface & backdrop variables (all 12 regions + auxiliary simulation vars)
-  hub.style.setProperty('--sim-topbar-bg', compSurfaces.topbar.rgba);
-  hub.style.setProperty('--sim-wco-bg', compSurfaces.wco.rgba);
-  hub.style.setProperty('--sim-sidebar-bg', compSurfaces.sidebar.rgba);
-  hub.style.setProperty('--sim-chat-bg', compSurfaces.workspace.rgba);
-  hub.style.setProperty('--sim-right-pane-bg', compSurfaces.rightPane.rgba);
-  hub.style.setProperty('--sim-composer-bg', compSurfaces.composer.rgba);
-  hub.style.setProperty('--sim-card-bg', compSurfaces.card.rgba);
-  hub.style.setProperty('--sim-popover-bg', compSurfaces.popover.rgba);
-  hub.style.setProperty('--sim-turn-card-bg', auxVars.turnCardBg);
-  hub.style.setProperty('--sim-control-active-bg', auxVars.controlActiveBg);
-  hub.style.setProperty('--sim-control-hover-bg', auxVars.controlHoverBg);
-  hub.style.setProperty('--sim-selected-bg', auxVars.selectedBg);
-  hub.style.setProperty('--sim-scroll-thumb', auxVars.scrollThumb);
+  // Explicit surface & backdrop variables (all 13 regions + auxiliary simulation vars)
+  setCssVarIfChanged(hub, '--sim-topbar-bg', compSurfaces.topbar.rgba);
+  setCssVarIfChanged(hub, '--sim-wco-bg', compSurfaces.wco.rgba);
+  setCssVarIfChanged(hub, '--sim-sidebar-bg', compSurfaces.sidebar.rgba);
+  setCssVarIfChanged(hub, '--sim-chat-bg', compSurfaces.workspace.rgba);
+  setCssVarIfChanged(hub, '--sim-right-pane-bg', compSurfaces.rightPane.rgba);
+  setCssVarIfChanged(hub, '--sim-composer-bg', compSurfaces.composer.rgba);
+  setCssVarIfChanged(hub, '--sim-card-bg', compSurfaces.card.rgba);
+  setCssVarIfChanged(hub, '--sim-popover-bg', compSurfaces.popover.rgba);
+  setCssVarIfChanged(hub, '--sim-usage-monitor-bg', umSurf.rgba);
+  setCssVarIfChanged(hub, '--sim-turn-card-bg', auxVars.turnCardBg);
+  setCssVarIfChanged(hub, '--sim-control-active-bg', auxVars.controlActiveBg);
+  setCssVarIfChanged(hub, '--sim-control-hover-bg', auxVars.controlHoverBg);
+  setCssVarIfChanged(hub, '--sim-selected-bg', auxVars.selectedBg);
+  setCssVarIfChanged(hub, '--sim-scroll-thumb', auxVars.scrollThumb);
 
-  hub.style.setProperty('--sim-topbar-backdrop', compSurfaces.topbar.backdrop);
-  hub.style.setProperty('--sim-wco-backdrop', compSurfaces.wco.backdrop);
-  hub.style.setProperty('--sim-sidebar-backdrop', compSurfaces.sidebar.backdrop);
-  hub.style.setProperty('--sim-chat-backdrop', compSurfaces.workspace.backdrop);
-  hub.style.setProperty('--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
-  hub.style.setProperty('--sim-composer-backdrop', compSurfaces.composer.backdrop);
-  hub.style.setProperty('--sim-card-backdrop', compSurfaces.card.backdrop);
-  hub.style.setProperty('--sim-popover-backdrop', compSurfaces.popover.backdrop);
-  hub.style.setProperty('--sim-code-backdrop', codeBackdrop);
+  setCssVarIfChanged(hub, '--sim-topbar-backdrop', compSurfaces.topbar.backdrop);
+  setCssVarIfChanged(hub, '--sim-wco-backdrop', compSurfaces.wco.backdrop);
+  setCssVarIfChanged(hub, '--sim-sidebar-backdrop', compSurfaces.sidebar.backdrop);
+  setCssVarIfChanged(hub, '--sim-chat-backdrop', compSurfaces.workspace.backdrop);
+  setCssVarIfChanged(hub, '--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
+  setCssVarIfChanged(hub, '--sim-composer-backdrop', compSurfaces.composer.backdrop);
+  setCssVarIfChanged(hub, '--sim-card-backdrop', compSurfaces.card.backdrop);
+  setCssVarIfChanged(hub, '--sim-popover-backdrop', compSurfaces.popover.backdrop);
+  setCssVarIfChanged(hub, '--sim-usage-monitor-backdrop', umSurf.backdrop);
+  setCssVarIfChanged(hub, '--sim-code-backdrop', codeBackdrop);
 
-  hub.style.setProperty('--sim-wco-symbol', compSurfaces.wco.fg);
-  hub.style.setProperty('--sim-sidebar-blur', `${sbBlurPx}px`);
-  hub.style.setProperty('--sim-editor-bg', editorBg);
-  hub.style.setProperty('--sim-code-blur', codeBackdrop);
-  hub.style.setProperty('--sim-blur', `${blurPx}px`);
-  hub.style.setProperty('--sim-blur-lg', `${compBlurPx}px`);
-  hub.style.setProperty('--sim-border', compSurfaces.workspace.borderShorthand);
-  hub.style.setProperty('--sim-shadow', compSurfaces.workspace.shadowCss);
-  hub.style.setProperty('--sim-caret', eff.caretColor || tokens.accent);
-  hub.style.setProperty('--sim-r-base', `${baseR}px`);
+  setCssVarIfChanged(hub, '--sim-wco-symbol', compSurfaces.wco.fg);
+  setCssVarIfChanged(hub, '--sim-sidebar-blur', `${sbBlurPx}px`);
+  setCssVarIfChanged(hub, '--sim-editor-bg', editorBg);
+  setCssVarIfChanged(hub, '--sim-code-blur', codeBackdrop);
+  setCssVarIfChanged(hub, '--sim-blur', `${blurPx}px`);
+  setCssVarIfChanged(hub, '--sim-blur-lg', `${compBlurPx}px`);
+  setCssVarIfChanged(hub, '--sim-border', compSurfaces.workspace.borderShorthand);
+  setCssVarIfChanged(hub, '--sim-shadow', compSurfaces.workspace.shadowCss);
+  setCssVarIfChanged(hub, '--sim-caret', eff.caretColor || tokens.accent);
+  setCssVarIfChanged(hub, '--sim-r-base', `${baseR}px`);
 }
 
 export function syncOpticalCssVars() {
@@ -1074,44 +1226,53 @@ export function syncOpticalCssVars() {
   const tokens = resolveSchemeTokens(eff, polarity);
   const root = document.documentElement;
 
-  if (!store.runtime.isDormant) {
+  if (!isStudioDormantOrHidden()) {
     ensureStaticGrainTile();
   }
 
-  root.dataset.prismTheme = polarity;
-  root.dataset.prismScheme = eff.colorScheme;
-  root.dataset.prismCorners = eff.cornerStyle;
-  root.dataset.skinEnabled = store.skinEnabled ? 'true' : 'false';
-  root.lang = curLocale() === 'en' ? 'en' : 'zh-CN';
+  setDatasetIfChanged(root, 'prismTheme', polarity);
+  setDatasetIfChanged(root, 'prismScheme', eff.colorScheme);
+  setDatasetIfChanged(root, 'prismCorners', eff.cornerStyle);
+  setDatasetIfChanged(root, 'skinEnabled', store.skinEnabled ? 'true' : 'false');
+  const nextLang = curLocale() === 'en' ? 'en' : 'zh-CN';
+  if (root.lang !== nextLang) root.lang = nextLang;
 
-  root.style.setProperty('--prism-accent', tokens.accent);
-  root.style.setProperty('--prism-accent-rgb', tokens.accentRgb);
-  root.style.setProperty('--prism-accent-fg', tokens.accentFg);
-  root.style.setProperty('--prism-wall-tint-rgb', tokens.wallTintRgb);
-  root.style.setProperty('--prism-wall-tint-mix', `${Math.round((eff.wallTintMix || 0) * 1000) / 10}%`);
+  setCssVarIfChanged(root, '--prism-accent', tokens.accent);
+  setCssVarIfChanged(root, '--prism-accent-rgb', tokens.accentRgb);
+  setCssVarIfChanged(root, '--prism-accent-fg', tokens.accentFg);
+  setCssVarIfChanged(root, '--prism-wall-tint-rgb', tokens.wallTintRgb);
+  setCssVarIfChanged(root, '--prism-wall-tint-mix', `${Math.round((eff.wallTintMix || 0) * 1000) / 10}%`);
 
-  // Resolve all 12 region surfaces once so swatches, 21:9 preview & visual editor stay 1:1 live
+  // Resolve all 13 region surfaces once so swatches, 21:9 preview & visual editor stay 1:1 live
   const compSurfaces = {};
   for (const comp of REGION_IDS) {
     compSurfaces[comp] = resolveSimRegionSurface(comp, eff, tokens, isLight);
     applyRegionVarsToTarget(root, comp, compSurfaces[comp]);
   }
+  const umRootSurf = compSurfaces.usageMonitor || resolveSimRegionSurface('usageMonitor', eff, tokens, isLight);
+  if (!compSurfaces.usageMonitor) {
+    compSurfaces.usageMonitor = umRootSurf;
+    applyRegionVarsToTarget(root, 'usageMonitor', umRootSurf);
+  }
   const auxVars = computeAuxSimVars(eff, tokens, isLight, compSurfaces);
-  root.style.setProperty('--sim-chat-bg', compSurfaces.workspace.rgba);
-  root.style.setProperty('--sim-chat-backdrop', compSurfaces.workspace.backdrop);
-  root.style.setProperty('--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
-  root.style.setProperty('--sim-wco-symbol', compSurfaces.wco.fg);
-  root.style.setProperty('--sim-editor-bg', compSurfaces.codeBlock.rgba);
-  root.style.setProperty('--sim-code-backdrop', compSurfaces.codeBlock.backdrop);
-  root.style.setProperty('--sim-turn-card-bg', auxVars.turnCardBg);
-  root.style.setProperty('--sim-control-active-bg', auxVars.controlActiveBg);
-  root.style.setProperty('--sim-control-hover-bg', auxVars.controlHoverBg);
-  root.style.setProperty('--sim-selected-bg', auxVars.selectedBg);
-  root.style.setProperty('--sim-scroll-thumb', auxVars.scrollThumb);
+  setCssVarIfChanged(root, '--sim-chat-bg', compSurfaces.workspace.rgba);
+  setCssVarIfChanged(root, '--sim-chat-backdrop', compSurfaces.workspace.backdrop);
+  setCssVarIfChanged(root, '--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
+  setCssVarIfChanged(root, '--sim-r-usage-monitor', umRootSurf.radiusCss);
+  setCssVarIfChanged(root, '--sim-usage-monitor-bg', umRootSurf.rgba);
+  setCssVarIfChanged(root, '--sim-usage-monitor-backdrop', umRootSurf.backdrop);
+  setCssVarIfChanged(root, '--sim-wco-symbol', compSurfaces.wco.fg);
+  setCssVarIfChanged(root, '--sim-editor-bg', compSurfaces.codeBlock.rgba);
+  setCssVarIfChanged(root, '--sim-code-backdrop', compSurfaces.codeBlock.backdrop);
+  setCssVarIfChanged(root, '--sim-turn-card-bg', auxVars.turnCardBg);
+  setCssVarIfChanged(root, '--sim-control-active-bg', auxVars.controlActiveBg);
+  setCssVarIfChanged(root, '--sim-control-hover-bg', auxVars.controlHoverBg);
+  setCssVarIfChanged(root, '--sim-selected-bg', auxVars.selectedBg);
+  setCssVarIfChanged(root, '--sim-scroll-thumb', auxVars.scrollThumb);
 
   const skinEnabledStr = store.skinEnabled ? 'true' : 'false';
   document.querySelectorAll('.prism-preview-card').forEach((card) => {
-    card.dataset.skinEnabled = skinEnabledStr;
+    setDatasetIfChanged(card, 'skinEnabled', skinEnabledStr);
   });
 
   // Sync primary 21:9 mini preview
@@ -1138,7 +1299,7 @@ export function syncOpticalCssVars() {
       for (const comp of REGION_IDS) {
         cSurfaces[comp] = resolveSimRegionSurface(comp, eff, cTokens, cIsLight);
       }
-      canvasStage.dataset.prismTheme = canvasPolarity;
+      setDatasetIfChanged(canvasStage, 'prismTheme', canvasPolarity);
       applyStageAndHubOpticalVars(canvasStage, canvasHub, eff, cTokens, cIsLight, cSurfaces);
     }
   }
@@ -1148,18 +1309,21 @@ export function syncOpticalCssVars() {
   const hudAccent = document.getElementById('mini-hud-accent');
   const hudLiveBtn = document.getElementById('mini-hud-live-btn');
   if (hudLayout) {
-    hudLayout.textContent = !store.skinEnabled
-      ? tr('preview.disabledBadge')
-      : isIslands
-        ? `ISLANDS · ${eff.islandGap}px`
-        : 'FLUSH';
+    setTextIfChanged(
+      hudLayout,
+      !store.skinEnabled
+        ? tr('preview.disabledBadge')
+        : isIslands
+          ? `ISLANDS · ${eff.islandGap}px`
+          : 'FLUSH',
+    );
   }
   if (hudAccent) {
-    hudAccent.textContent = `${eff.colorScheme.toUpperCase()} · ${tokens.accent.toUpperCase()}`;
+    setTextIfChanged(hudAccent, `${eff.colorScheme.toUpperCase()} · ${tokens.accent.toUpperCase()}`);
   }
   if (hudLiveBtn) {
-    hudLiveBtn.dataset.live = eff.previewLiveMedia ? 'true' : 'false';
-    hudLiveBtn.textContent = eff.previewLiveMedia ? tr('preview.liveOn') : tr('preview.liveOff');
+    setDatasetIfChanged(hudLiveBtn, 'live', eff.previewLiveMedia ? 'true' : 'false');
+    setTextIfChanged(hudLiveBtn, eff.previewLiveMedia ? tr('preview.liveOn') : tr('preview.liveOff'));
   }
 }
 
@@ -1396,7 +1560,7 @@ export function syncMiniPreviewMedia() {
         if (urls.length > 1) {
           const sec = Math.max(4, eff.pictureSlideSeconds || intervalSec || 12);
           store.runtime.slideshowTimer = setInterval(() => {
-            if (!shouldPlayStudioPreviewVideo()) return;
+            if (isStudioDormantOrHidden() || !shouldPlayStudioPreviewVideo()) return;
             idx = (idx + 1) % urls.length;
             img.src = urls[idx];
           }, sec * 1000);
@@ -1531,7 +1695,7 @@ export function applyExtractedAccentResult(extracted, persistToServer = true) {
 }
 
 export function maybeExtractWallpaperAccent(item) {
-  if (!item || !item.id) return;
+  if (!item || !item.id || isStudioDormantOrHidden()) return;
   const rt = store.runtime;
   if (rt.accentExtractTimer) {
     clearTimeout(rt.accentExtractTimer);
@@ -1552,7 +1716,7 @@ export function maybeExtractWallpaperAccent(item) {
   // Debounce canvas extraction during rapid wallpaper switching so clicking 10 wallpapers fires at most 1 sample + save.
   rt.accentExtractTimer = setTimeout(() => {
     rt.accentExtractTimer = null;
-    if (getActiveId() !== targetId) return;
+    if (isStudioDormantOrHidden() || getActiveId() !== targetId) return;
     const rawUrl = item.thumbUrl || (item.kind === 'image' ? item.mediaUrl : '');
     const srcUrl = toStaticThumbUrl(rawUrl);
     if (!srcUrl) {

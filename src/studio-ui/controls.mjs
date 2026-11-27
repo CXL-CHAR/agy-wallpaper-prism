@@ -585,12 +585,16 @@ export function syncRegionStyleControlsInDom(rid, eff = getEffectiveConfig()) {
     .querySelectorAll(`[data-action="set-region-prop"][data-region="${rid}"][data-prop="style"]`)
     .forEach((btn) => {
       if (btn instanceof HTMLElement) {
-        btn.classList.toggle('is-active', (btn.dataset.val || 'auto') === curStyle);
+        const shouldBeActive = (btn.dataset.val || 'auto') === curStyle;
+        if (btn.classList.contains('is-active') !== shouldBeActive) {
+          btn.classList.toggle('is-active', shouldBeActive);
+        }
       }
     });
   document.querySelectorAll(`[data-optical-sat-wrap="${rid}"]`).forEach((wrap) => {
     if (wrap instanceof HTMLElement) {
-      wrap.dataset.blurActive = blurActive ? 'true' : 'false';
+      const next = blurActive ? 'true' : 'false';
+      if (wrap.dataset.blurActive !== next) wrap.dataset.blurActive = next;
     }
   });
 }
@@ -1083,8 +1087,13 @@ export function syncPairedSlidersInDom(sliderKey, rawVal, sourceInput = null) {
       if (!(el instanceof HTMLInputElement) || el === sourceInput) return;
       if (el.dataset.inlineVol === 'true') {
         const volUi = Math.round(rawVal * 100);
-        el.value = String(volUi);
-        el.style.setProperty('--prism-pct', `${volUi}%`);
+        const volStr = String(volUi);
+        const pctStr = `${volUi}%`;
+        if (el.value !== volStr) el.value = volStr;
+        if (el.dataset.prismPct !== pctStr) {
+          el.dataset.prismPct = pctStr;
+          el.style.setProperty('--prism-pct', pctStr);
+        }
         return;
       }
       const row = el.closest('.prism-slider-row');
@@ -1096,15 +1105,22 @@ export function syncPairedSlidersInDom(sliderKey, rawVal, sourceInput = null) {
       const max = Number(el.max);
       const uiVal = rawVal * scale;
       const pct = max > min ? Math.max(0, Math.min(100, ((uiVal - min) / (max - min)) * 100)) : 0;
-      el.value = String(uiVal);
-      el.style.setProperty('--prism-pct', `${pct.toFixed(1)}%`);
+      const uiValStr = String(uiVal);
+      const pctStr = `${pct.toFixed(1)}%`;
+      if (el.value !== uiValStr) el.value = uiValStr;
+      if (el.dataset.prismPct !== pctStr) {
+        el.dataset.prismPct = pctStr;
+        el.style.setProperty('--prism-pct', pctStr);
+      }
       if (row instanceof HTMLElement) {
         const valSpan = row.querySelector('.prism-slider-val');
-        if (valSpan) {
-          valSpan.textContent = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+        const nextValTxt = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+        if (valSpan && valSpan.textContent !== nextValTxt) {
+          valSpan.textContent = nextValTxt;
         }
-        row.dataset.dirty =
+        const nextDirty =
           row.dataset.nullable === 'true' ? 'true' : Math.abs(rawVal - defRaw) > 0.001 ? 'true' : 'false';
+        if (row.dataset.dirty !== nextDirty) row.dataset.dirty = nextDirty;
       }
     });
   }
@@ -1132,46 +1148,61 @@ export function syncNullableFollowersInDom(fallbackKey, fallbackRawVal) {
       const fMax = Number(fInput.max);
       const fUiVal = Math.max(fMin, Math.min(fMax, targetRaw * fScale));
       const { pct: fPct, display: rawDisp } = sliderMeta(fUiVal, fMin, fMax, fDecimals, fSuffix);
-      fInput.value = String(fUiVal);
-      fInput.style.setProperty('--prism-pct', `${fPct}%`);
+      const fUiStr = String(fUiVal);
+      const fPctStr = `${fPct}%`;
+      if (fInput.value !== fUiStr) fInput.value = fUiStr;
+      if (fInput.dataset.prismPct !== fPctStr) {
+        fInput.dataset.prismPct = fPctStr;
+        fInput.style.setProperty('--prism-pct', fPctStr);
+      }
       const fValSpan = fRow.querySelector('.prism-slider-val');
       if (fValSpan) {
-        fValSpan.textContent = tr('glass.followMainFmt', { val: rawDisp });
+        const nextFollow = tr('glass.followMainFmt', { val: rawDisp });
+        if (fValSpan.textContent !== nextFollow) fValSpan.textContent = nextFollow;
       }
     });
 }
 
-export function syncRegionBadgesInDom(eff = getEffectiveConfig()) {
+export function syncRegionBadgesInDom(eff = getEffectiveConfig(), targetRegions = null) {
   if (typeof document === 'undefined') return;
-  const allRegionKeys = [...new Set([...REGION_UI_ORDER, ...REGION_IDS])];
+  const allRegionKeys =
+    Array.isArray(targetRegions) && targetRegions.length > 0
+      ? targetRegions
+      : [...new Set([...REGION_UI_ORDER, ...REGION_IDS])];
   const cardCount = countRegionCustomProps('card', eff);
   for (const id of allRegionKeys) {
     const cnt = countRegionCustomProps(id, eff);
     document.querySelectorAll(`[data-region-badge="${id}"]`).forEach((badge) => {
       const isAccSummary = id === 'workspace' && Boolean(badge.closest('.prism-region-group > summary'));
       const badgeCount = isAccSummary ? cnt + cardCount : cnt;
-      badge.textContent = badgeCount > 0 ? tr('region.customCount', { n: badgeCount }) : tr('region.followGlobal');
-      badge.classList.toggle('is-custom', badgeCount > 0);
+      const nextText = badgeCount > 0 ? tr('region.customCount', { n: badgeCount }) : tr('region.followGlobal');
+      if (badge.textContent !== nextText) badge.textContent = nextText;
+      const isCustom = badgeCount > 0;
+      if (badge.classList.contains('is-custom') !== isCustom) badge.classList.toggle('is-custom', isCustom);
     });
     if (id !== 'global') {
       const styleInfo = formatRegionStyleBadge(id, eff);
       document.querySelectorAll(`[data-region-style-chip="${id}"]`).forEach((chip) => {
-        chip.textContent = styleInfo.text;
-        chip.dataset.styleKind = styleInfo.kind;
+        if (chip.textContent !== styleInfo.text) chip.textContent = styleInfo.text;
+        if (chip.dataset.styleKind !== styleInfo.kind) chip.dataset.styleKind = styleInfo.kind;
       });
       document.querySelectorAll(`[data-region-tree-style="${id}"]`).forEach((tag) => {
-        tag.textContent = styleInfo.text;
-        tag.dataset.styleKind = styleInfo.kind;
+        if (tag.textContent !== styleInfo.text) tag.textContent = styleInfo.text;
+        if (tag.dataset.styleKind !== styleInfo.kind) tag.dataset.styleKind = styleInfo.kind;
       });
     }
     document.querySelectorAll(`[data-region-tree-count="${id}"]`).forEach((node) => {
-      node.textContent = cnt > 0 ? String(cnt) : 'Auto';
-      node.classList.toggle('is-custom', cnt > 0);
+      const nextCnt = cnt > 0 ? String(cnt) : 'Auto';
+      if (node.textContent !== nextCnt) node.textContent = nextCnt;
+      const isCustom = cnt > 0;
+      if (node.classList.contains('is-custom') !== isCustom) node.classList.toggle('is-custom', isCustom);
     });
   }
   const totalCustom = countTotalCustomizedRegions(eff, REGION_UI_ORDER);
+  const totalText = totalCustom > 0 ? tr('region.customCount', { n: totalCustom }) : tr('glass.comp.allAuto');
+  const totalIsCustom = totalCustom > 0;
   document.querySelectorAll('[data-total-custom-badge="true"]').forEach((node) => {
-    node.textContent = totalCustom > 0 ? tr('region.customCount', { n: totalCustom }) : tr('glass.comp.allAuto');
-    node.classList.toggle('is-custom', totalCustom > 0);
+    if (node.textContent !== totalText) node.textContent = totalText;
+    if (node.classList.contains('is-custom') !== totalIsCustom) node.classList.toggle('is-custom', totalIsCustom);
   });
 }

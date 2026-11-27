@@ -30,6 +30,17 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import {
+  lstat as lstatAsync,
+  mkdir as mkdirAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  realpath as realpathAsync,
+  rename as renameAsync,
+  stat as statAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import {
@@ -123,6 +134,55 @@ function isDirSafe(p) {
 function isFileSafe(p) {
   const st = safeLstat(p);
   return Boolean(st && st.isFile() && !st.isSymbolicLink());
+}
+
+async function safeStatAsync(p) {
+  try {
+    return await statAsync(p);
+  } catch {
+    return null;
+  }
+}
+
+async function safeLstatAsync(p) {
+  try {
+    return await lstatAsync(p);
+  } catch {
+    return null;
+  }
+}
+
+async function safeRealpathAsync(p) {
+  try {
+    return typeof realpathAsync.native === 'function'
+      ? await realpathAsync.native(p)
+      : await realpathAsync(p);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFencedPathWithRealRootAsync(realRoot, relFile) {
+  if (!realRoot || typeof relFile !== 'string') return null;
+  const cleaned = relFile.trim().replace(/^[/\\]+/, '');
+  if (!cleaned || cleaned.includes('\0')) return null;
+
+  const candidate = resolve(realRoot, cleaned);
+  const rel = relative(realRoot, candidate);
+  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || resolve(realRoot, rel) !== candidate) {
+    return null;
+  }
+
+  const lst = await safeLstatAsync(candidate);
+  if (!lst || lst.isSymbolicLink()) return null;
+  const realCand = await safeRealpathAsync(candidate);
+  if (!realCand) return null;
+  const rCmp = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const cCmp = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+  if (cCmp !== rCmp && !cCmp.startsWith(rCmp + sep)) {
+    return null;
+  }
+  return { absPath: realCand, stat: lst };
 }
 
 /**
@@ -848,28 +908,54 @@ function normalizeTags(raw) {
   return [];
 }
 
+const FALLBACK_PREVIEW_NAMES = Object.freeze([
+  'preview.jpg', 'preview.gif', 'preview.png', 'preview.webp', 'preview.jpeg',
+  'thumb.jpg', 'thumb.png',
+]);
+
 function findFallbackPreview(projectDir) {
-  const commonNames = [
-    'preview.jpg', 'preview.gif', 'preview.png', 'preview.webp', 'preview.jpeg',
-    'thumb.jpg', 'thumb.png',
-  ];
-  for (const name of commonNames) {
+  for (const name of FALLBACK_PREVIEW_NAMES) {
     const abs = resolveFencedPath(projectDir, name);
     if (abs) return abs;
   }
   return null;
 }
 
+async function findFallbackPreviewFromEntriesAsync(realRoot, dirEntriesMap) {
+  if (!dirEntriesMap) return null;
+  for (const name of FALLBACK_PREVIEW_NAMES) {
+    const ent = dirEntriesMap.get(name);
+    if (ent && ent.isFile() && !ent.isSymbolicLink()) {
+      const resolved = await resolveFencedPathWithRealRootAsync(realRoot, ent.name);
+      if (resolved) return resolved.absPath;
+    }
+  }
+  return null;
+}
+
 function findFirstAudioInDir(projectDir) {
   try {
-    const entries = readdirSync(projectDir);
-    for (const name of entries) {
-      if (AUDIO_EXTS.has(extname(name).toLowerCase())) {
-        const abs = resolveFencedPath(projectDir, name);
+    const entries = readdirSync(projectDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.isSymbolicLink() || !ent.isFile()) continue;
+      if (AUDIO_EXTS.has(extname(ent.name).toLowerCase())) {
+        const abs = resolveFencedPath(projectDir, ent.name);
         if (abs) return abs;
       }
     }
   } catch { /* ignore */ }
+  return null;
+}
+
+async function findFirstAudioFromEntriesAsync(realRoot, dirEntriesMap) {
+  if (!dirEntriesMap) return null;
+  for (const ent of dirEntriesMap.values()) {
+    if (ent.isSymbolicLink() || !ent.isFile()) continue;
+    if (AUDIO_EXTS.has(extname(ent.name).toLowerCase())) {
+      const resolved = await resolveFencedPathWithRealRootAsync(realRoot, ent.name);
+      if (resolved) return resolved.absPath;
+    }
+  }
   return null;
 }
 
@@ -908,22 +994,20 @@ function collectPresetSlides(projectDir, projectObj) {
 
   const walkSlidesDir = (dirAbs, depth = 0) => {
     if (depth > 3 || slides.length >= MAX_SLIDESHOW_FRAMES) return;
-    let names = [];
-    try { names = readdirSync(dirAbs); } catch { return; }
-    names.sort((a, b) => naturalCollator.compare(a, b));
-    for (const name of names) {
+    let dirents = [];
+    try { dirents = readdirSync(dirAbs, { withFileTypes: true }); } catch { return; }
+    dirents.sort((a, b) => naturalCollator.compare(a.name, b.name));
+    for (const ent of dirents) {
       if (slides.length >= MAX_SLIDESHOW_FRAMES) break;
-      if (name.startsWith('.')) continue;
+      const name = ent.name;
+      if (name.startsWith('.') || ent.isSymbolicLink()) continue;
       const full = join(dirAbs, name);
-      let lst;
       try {
-        lst = lstatSync(full);
-        if (lst.isSymbolicLink()) continue;
-        const real = realpathSync(full);
+        const real = typeof realpathSync.native === 'function' ? realpathSync.native(full) : realpathSync(full);
         if (real !== realProjectRoot && !real.startsWith(realProjectRoot + sep)) continue;
-        if (lst.isDirectory()) {
+        if (ent.isDirectory()) {
           walkSlidesDir(real, depth + 1);
-        } else if (lst.isFile()) {
+        } else if (ent.isFile()) {
           pushAbsMedia(real, false);
         }
       } catch {
@@ -1059,42 +1143,92 @@ export function computeInventoryScopeKey({ steamRoot = undefined, uploadDir = ''
   return `${explicitOverride || '__auto__'}|${uploadDir ? resolve(uploadDir).toLowerCase() : ''}|${normFolders}`;
 }
 
-function loadInventoryCache(cachePath) {
-  if (!cachePath || !isFileSafe(cachePath)) return {};
+const MEM_INVENTORY_CACHE_MAX = 4;
+const memInventoryCache = new Map(); // cachePath -> { mtimeMs, size, items }
+let scannerTmpSeq = 0;
+
+function rememberInventoryCache(cachePath, mtimeMs, size, items) {
+  if (!cachePath) return;
+  memInventoryCache.delete(cachePath);
+  memInventoryCache.set(cachePath, { mtimeMs, size, items });
+  while (memInventoryCache.size > MEM_INVENTORY_CACHE_MAX) {
+    const oldest = memInventoryCache.keys().next().value;
+    memInventoryCache.delete(oldest);
+  }
+}
+
+async function loadInventoryCacheAsync(cachePath) {
+  if (!cachePath) return {};
+  const st = await safeLstatAsync(cachePath);
+  if (!st || !st.isFile() || st.isSymbolicLink()) return {};
+  const mem = memInventoryCache.get(cachePath);
+  if (mem && mem.mtimeMs === st.mtimeMs && mem.size === st.size) {
+    return mem.items;
+  }
   try {
-    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    const raw = await readFileAsync(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
     if (parsed?.version !== INVENTORY_CACHE_VERSION || typeof parsed.items !== 'object') {
       return {};
     }
-    return parsed.items || {};
+    const items = parsed.items || {};
+    rememberInventoryCache(cachePath, st.mtimeMs, st.size, items);
+    return items;
   } catch {
     return {};
   }
 }
 
-function saveInventoryCache(cachePath, itemsMap, extraPayload = {}) {
+async function saveInventoryCacheAsync(cachePath, itemsMap, extraPayload = {}) {
   if (!cachePath) return;
   try {
-    mkdirSync(dirname(cachePath), { recursive: true });
+    await mkdirAsync(dirname(cachePath), { recursive: true });
     const sigSource = Object.keys(itemsMap)
       .sort()
       .map((id) => `${id}:${itemsMap[id]?.fp || ''}`)
       .join('|');
     const sha1 = createHash('sha1').update(sigSource).digest('hex');
-    const tmp = `${cachePath}.tmp${process.pid}.${Date.now()}`;
-    writeFileSync(
-      tmp,
-      JSON.stringify({
-        version: INVENTORY_CACHE_VERSION,
-        sha1,
-        signature: sha1,
-        updatedAt: Date.now(),
-        ...extraPayload,
-        items: itemsMap,
-      }),
-      'utf8',
-    );
-    renameSync(tmp, cachePath);
+    scannerTmpSeq += 1;
+    const tmp = `${cachePath}.tmp${process.pid}.${Date.now()}.${scannerTmpSeq}`;
+    const serialized = JSON.stringify({
+      version: INVENTORY_CACHE_VERSION,
+      sha1,
+      signature: sha1,
+      updatedAt: Date.now(),
+      ...extraPayload,
+      items: itemsMap,
+    });
+    await writeFileAsync(tmp, serialized, 'utf8');
+    let renamed = false;
+    const retryDelays = [15, 45];
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        await renameAsync(tmp, cachePath);
+        renamed = true;
+        break;
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY')) {
+          if (attempt < retryDelays.length) {
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            continue;
+          }
+          try {
+            if (existsSync(cachePath)) await unlinkAsync(cachePath);
+            await renameAsync(tmp, cachePath);
+            renamed = true;
+          } catch { /* ignore */ }
+        }
+        break;
+      }
+    }
+    if (!renamed) {
+      try { await unlinkAsync(tmp); } catch { /* ignore */ }
+      return;
+    }
+    const st = await safeLstatAsync(cachePath);
+    if (st && st.isFile()) {
+      rememberInventoryCache(cachePath, st.mtimeMs, st.size, itemsMap);
+    }
   } catch { /* ignore cache write error */ }
 }
 
@@ -1152,8 +1286,17 @@ export function loadWarmInventorySnapshot({
   }
 }
 
+let lastEventLoopYieldAt = Date.now();
+async function yieldIfEventLoopBusy() {
+  const now = Date.now();
+  if (now - lastEventLoopYieldAt >= 4) {
+    await new Promise((r) => setImmediate(r));
+    lastEventLoopYieldAt = Date.now();
+  }
+}
+
 /** Parse a Wallpaper Engine project directory containing `project.json` into a raw library record. */
-function inspectWeProjectDir({
+async function inspectWeProjectDirAsync({
   id,
   source,
   workshopId = '',
@@ -1163,31 +1306,49 @@ function inspectWeProjectDir({
   nextCacheMap,
   forceRefresh,
 }) {
-  const projectJsonPath = resolveFencedPath(projectDir, 'project.json');
-  if (!projectJsonPath) return null;
+  const realRoot = await safeRealpathAsync(projectDir);
+  if (!realRoot) return null;
 
-  let projectObj;
-  let projStat;
-  try {
-    projStat = statSync(projectJsonPath);
-  } catch {
-    return null;
-  }
+  const [dirStat, projResolved] = await Promise.all([
+    safeStatAsync(realRoot),
+    resolveFencedPathWithRealRootAsync(realRoot, 'project.json'),
+  ]);
+  if (!projResolved || !projResolved.stat.isFile()) return null;
 
-  const projStamp = `${projectDir}|${Math.trunc(projStat.mtimeMs)}|${projStat.size}|${config?.language || 'zh'}`;
-  const cachedEntry = !forceRefresh ? cacheMap[id] : null;
+  const projectJsonPath = projResolved.absPath;
+  const projStat = projResolved.stat;
+  const dirMtime = Math.trunc(dirStat?.mtimeMs || 0);
+  const failedLive = Array.isArray(config?.sceneLiveFailures) && config.sceneLiveFailures.includes(id);
+  const userOverrides = config?.userProps?.[id];
+  const userPropsSig = userOverrides && typeof userOverrides === 'object' && Object.keys(userOverrides).length > 0
+    ? JSON.stringify(userOverrides)
+    : '';
+  const projStamp = `${projectDir}|${Math.trunc(projStat.mtimeMs)}|${projStat.size}|${dirMtime}|${config?.language || 'zh'}|${config?.sceneLive !== false ? '1' : '0'}|${failedLive ? '1' : '0'}|${userPropsSig}`;
+
+  const cachedEntry = cacheMap[id] || null;
   if (cachedEntry && cachedEntry.projStamp === projStamp && cachedEntry.rawItem) {
     const cachedRaw = cachedEntry.rawItem;
-    const primaryOk = !cachedRaw._fs?.primaryAbs || existsSync(cachedRaw._fs.primaryAbs);
-    const sceneOk = !cachedRaw._fs?.sceneContainerAbs || existsSync(cachedRaw._fs.sceneContainerAbs);
+    const pAbs = cachedRaw._fs?.primaryAbs;
+    const sAbs = cachedRaw._fs?.sceneContainerAbs;
+    const [pStat, sStat] = await Promise.all([
+      pAbs ? safeStatAsync(pAbs) : Promise.resolve(null),
+      sAbs ? safeStatAsync(sAbs) : Promise.resolve(null),
+    ]);
+    const primaryOk = !pAbs || Boolean(
+      pStat && (!cachedEntry.primaryStamp || cachedEntry.primaryStamp === `${Math.trunc(pStat.mtimeMs)}|${pStat.size}`),
+    );
+    const sceneOk = !sAbs || Boolean(
+      sStat && (!cachedEntry.sceneStamp || cachedEntry.sceneStamp === `${Math.trunc(sStat.mtimeMs)}|${sStat.size}`),
+    );
     if (primaryOk && sceneOk) {
-      nextCacheMap[id] = cachedEntry;
-      return cachedRaw;
+      return { item: cachedRaw, cacheEntry: cachedEntry };
     }
   }
 
+  let projectObj;
   try {
-    projectObj = parseLenientJson(readFileSync(projectJsonPath, 'utf8'));
+    const rawText = await readFileAsync(projectJsonPath, 'utf8');
+    projectObj = parseLenientJson(rawText);
   } catch {
     return null;
   }
@@ -1199,17 +1360,39 @@ function inspectWeProjectDir({
   }
 
   const rawFile = typeof projectObj.file === 'string' ? projectObj.file.trim() : '';
-  const fencedFile = rawFile ? resolveFencedPath(projectDir, rawFile) : null;
+  const fencedResolved = rawFile ? await resolveFencedPathWithRealRootAsync(realRoot, rawFile) : null;
+  const fencedFile = fencedResolved ? fencedResolved.absPath : null;
   // Security: if `project.file` was specified and attempted path traversal (`../`), fail closed!
   if (rawFile && !fencedFile && (rawFile.includes('..') || /^[a-zA-Z]:/.test(rawFile) || rawFile.startsWith('/'))) {
     return null;
   }
 
-  const previewAbs = (typeof projectObj.preview === 'string' && projectObj.preview.trim()
-    ? resolveFencedPath(projectDir, projectObj.preview.trim())
-    : null) || findFallbackPreview(projectDir);
+  let dirEntriesMap = null;
+  const getDirEntriesMap = async () => {
+    if (dirEntriesMap !== null) return dirEntriesMap;
+    const map = new Map();
+    try {
+      const ents = await readdirAsync(realRoot, { withFileTypes: true });
+      for (const ent of ents) {
+        map.set(ent.name.toLowerCase(), ent);
+      }
+    } catch { /* ignore */ }
+    dirEntriesMap = map;
+    return dirEntriesMap;
+  };
 
-  const { slides, presetVideos, slideIntervalMs } = collectPresetSlides(projectDir, projectObj);
+  let previewAbs = null;
+  if (typeof projectObj.preview === 'string' && projectObj.preview.trim()) {
+    const prevRes = await resolveFencedPathWithRealRootAsync(realRoot, projectObj.preview.trim());
+    previewAbs = prevRes ? prevRes.absPath : null;
+  }
+  if (!previewAbs) {
+    previewAbs = await findFallbackPreviewFromEntriesAsync(realRoot, await getDirEntriesMap());
+  }
+
+  const { slides, presetVideos, slideIntervalMs } = projectObj?.preset
+    ? collectPresetSlides(projectDir, projectObj)
+    : { slides: [], presetVideos: [], slideIntervalMs: 30_000 };
   const ext = fencedFile ? extname(fencedFile).toLowerCase() : '';
 
   let kind = 'scene';
@@ -1230,34 +1413,56 @@ function inspectWeProjectDir({
   }
 
   let primaryAbs = fencedFile;
+  let primaryStat = fencedResolved ? fencedResolved.stat : null;
   if (kind === 'video' && !primaryAbs && presetVideos.length > 0) {
     primaryAbs = presetVideos[0];
+    primaryStat = null;
   }
   if (kind === 'image' && !primaryAbs && slides.length === 1) {
     primaryAbs = slides[0];
+    primaryStat = null;
   }
   if (kind === 'image' && !primaryAbs && previewAbs) {
     primaryAbs = previewAbs;
+    primaryStat = null;
   }
   if (kind === 'video' && !primaryAbs) return null;
   if (kind === 'web' && !primaryAbs) {
-    const fallbackHtml = resolveFencedPath(projectDir, 'index.html');
+    const fallbackHtml = await resolveFencedPathWithRealRootAsync(realRoot, 'index.html');
     if (!fallbackHtml) return null;
-    primaryAbs = fallbackHtml;
+    primaryAbs = fallbackHtml.absPath;
+    primaryStat = fallbackHtml.stat;
   }
 
   let sceneContainerAbs = null;
+  let sceneStat = null;
   if (kind === 'scene') {
     // Never expose scene.pkg / scene.json as primaryAbs (prevents feeding non-video files to ffmpeg)
     primaryAbs = null;
-    const pkgCand = resolveFencedPath(projectDir, 'scene.pkg')
-      || (fencedFile && fencedFile.toLowerCase().endsWith('.pkg') ? fencedFile : null);
+    primaryStat = null;
+    const entriesMap = await getDirEntriesMap();
+    let pkgCand = null;
+    if (entriesMap.has('scene.pkg')) {
+      const pkgRes = await resolveFencedPathWithRealRootAsync(realRoot, entriesMap.get('scene.pkg').name);
+      if (pkgRes) {
+        pkgCand = pkgRes.absPath;
+        sceneStat = pkgRes.stat;
+      }
+    }
+    if (!pkgCand && fencedFile && fencedFile.toLowerCase().endsWith('.pkg')) {
+      pkgCand = fencedFile;
+      sceneStat = fencedResolved ? fencedResolved.stat : null;
+    }
     sceneContainerAbs = pkgCand || projectDir;
+    if (!sceneStat) {
+      sceneStat = sceneContainerAbs === projectDir ? dirStat : await safeStatAsync(sceneContainerAbs);
+    }
   }
 
-  const primaryStat = primaryAbs ? safeStat(primaryAbs) : null;
-  const fencedStat = fencedFile ? safeStat(fencedFile) : null;
-  const sceneStat = sceneContainerAbs ? safeStat(sceneContainerAbs) : null;
+  if (primaryAbs && !primaryStat) {
+    primaryStat = await safeStatAsync(primaryAbs);
+  }
+  const fencedStat = fencedResolved ? fencedResolved.stat : null;
 
   const fingerprint = sha1Short(
     [
@@ -1274,8 +1479,9 @@ function inspectWeProjectDir({
     20,
   );
 
-  let probe = !forceRefresh && cacheMap[id]?.fp === fingerprint ? cacheMap[id].probe : null;
+  let probe = cacheMap[id]?.fp === fingerprint ? cacheMap[id].probe : null;
   if (!probe) {
+    await yieldIfEventLoopBusy();
     let width = null;
     let height = null;
     let durationSec = null;
@@ -1306,7 +1512,8 @@ function inspectWeProjectDir({
         width = dim.width;
         height = dim.height;
       }
-      fileSize = slides.reduce((acc, s) => acc + (safeStat(s)?.size || 0), 0);
+      const slideStats = await Promise.all(slides.map((s) => safeStatAsync(s)));
+      fileSize = slideStats.reduce((acc, s) => acc + (s?.size || 0), 0);
     } else if (kind === 'scene' && sceneContainerAbs) {
       const sceneInfo = inspectSceneContainer(sceneContainerAbs, { sceneFileName: rawFile });
       hasSceneVideo = Boolean(sceneInfo.hasVideo);
@@ -1341,19 +1548,16 @@ function inspectWeProjectDir({
 
     probe = { width, height, durationSec, fps, hasSceneVideo, hasSceneImage, hasSceneAudio, fileSize };
   }
-  nextCacheMap[id] = { fp: fingerprint, probe };
 
   const rawScheme = projectObj?.general?.properties?.schemecolor?.value ?? projectObj?.schemecolor ?? '';
   const schemeColor = rawScheme
     ? (/^#[0-9a-f]{3,8}$/i.test(String(rawScheme).trim()) ? String(rawScheme).trim() : weColorToHex(String(rawScheme)))
     : '#669DF6';
 
-  const userOverrides = config?.userProps?.[id] || {};
-  const parsedProps = parseWeProjectProperties(projectObj, userOverrides, config?.language || 'zh');
+  const parsedProps = parseWeProjectProperties(projectObj, userOverrides || {}, config?.language || 'zh');
 
   let sceneMode = null;
   if (kind === 'scene') {
-    const failedLive = Array.isArray(config?.sceneLiveFailures) && config.sceneLiveFailures.includes(id);
     if (config?.sceneLive !== false && !failedLive) {
       sceneMode = 'live';
     } else if (probe.hasSceneVideo) {
@@ -1363,7 +1567,9 @@ function inspectWeProjectDir({
     }
   }
 
-  const looseAudioAbs = kind !== 'video' ? findFirstAudioInDir(projectDir) : null;
+  const looseAudioAbs = kind !== 'video'
+    ? await findFirstAudioFromEntriesAsync(realRoot, await getDirEntriesMap())
+    : null;
   const resolution = probe.width && probe.height ? `${probe.width}x${probe.height}` : '';
 
   const rawItem = {
@@ -1404,12 +1610,19 @@ function inspectWeProjectDir({
         : '',
     },
   };
-  nextCacheMap[id] = { fp: fingerprint, projStamp, probe, rawItem };
-  return rawItem;
+  const cacheEntry = {
+    fp: fingerprint,
+    projStamp,
+    primaryStamp: primaryStat ? `${Math.trunc(primaryStat.mtimeMs)}|${primaryStat.size}` : '',
+    sceneStamp: sceneStat ? `${Math.trunc(sceneStat.mtimeMs)}|${sceneStat.size}` : '',
+    probe,
+    rawItem,
+  };
+  return { item: rawItem, cacheEntry };
 }
 
 /** Inspect a standalone image or video file (from `uploadDir` or `customFolders`). */
-function inspectStandaloneMediaFile({
+async function inspectStandaloneMediaFileAsync({
   id,
   title,
   source,
@@ -1420,19 +1633,19 @@ function inspectStandaloneMediaFile({
   nextCacheMap,
   forceRefresh,
 }) {
-  if (!isFileSafe(absPath)) return null;
   const ext = extname(absPath).toLowerCase();
   const isImg = IMAGE_EXTS.has(ext);
   const isVid = VIDEO_EXTS.has(ext);
   if (!isImg && !isVid) return null;
 
-  const st = safeStat(absPath);
-  if (!st) return null;
+  const st = await safeLstatAsync(absPath);
+  if (!st || !st.isFile() || st.isSymbolicLink()) return null;
   const kind = isVid ? 'video' : 'image';
   const fp = sha1Short(`${absPath}|${st.mtimeMs}|${st.size}`, 20);
 
-  let probe = !forceRefresh && cacheMap[id]?.fp === fp ? cacheMap[id].probe : null;
+  let probe = cacheMap[id]?.fp === fp ? cacheMap[id].probe : null;
   if (!probe) {
+    await yieldIfEventLoopBusy();
     let width = null;
     let height = null;
     let durationSec = null;
@@ -1454,7 +1667,7 @@ function inspectStandaloneMediaFile({
     }
     probe = { width, height, durationSec, fps, fileSize: st.size };
   }
-  nextCacheMap[id] = { fp, probe };
+  const cacheEntry = { fp, probe };
 
   const cleanTitle = String(title || basename(absPath, ext) || id).trim().slice(0, 200);
   const resolution = probe.width && probe.height ? `${probe.width}x${probe.height}` : '';
@@ -1467,38 +1680,41 @@ function inspectStandaloneMediaFile({
   }
 
   return {
-    id,
-    title: cleanTitle,
-    description: '',
-    kind,
-    source,
-    workshopId: '',
-    contentRating: 'everyone',
-    tags: mergedTags,
-    schemeColor: '#669DF6',
-    sceneMode: null,
-    properties: [],
-    wireProps: {},
-    fileSize: probe.fileSize || st.size,
-    width: probe.width || null,
-    height: probe.height || null,
-    resolution,
-    durationSec: probe.durationSec || null,
-    fps: probe.fps || null,
-    slideCount: 0,
-    slideIntervalMs: 0,
-    updatedAt: Math.round(addedAt || st.mtimeMs || Date.now()),
-    _fs: {
-      projectDir: dirname(resolve(absPath)),
-      primaryAbs: resolve(absPath),
-      previewAbs: kind === 'image' ? resolve(absPath) : null,
-      slidesAbs: [],
-      sceneContainerAbs: null,
-      hasSceneVideo: false,
-      hasSceneAudio: false,
-      looseAudioAbs: null,
-      webEntryRel: '',
+    item: {
+      id,
+      title: cleanTitle,
+      description: '',
+      kind,
+      source,
+      workshopId: '',
+      contentRating: 'everyone',
+      tags: mergedTags,
+      schemeColor: '#669DF6',
+      sceneMode: null,
+      properties: [],
+      wireProps: {},
+      fileSize: probe.fileSize || st.size,
+      width: probe.width || null,
+      height: probe.height || null,
+      resolution,
+      durationSec: probe.durationSec || null,
+      fps: probe.fps || null,
+      slideCount: 0,
+      slideIntervalMs: 0,
+      updatedAt: Math.round(addedAt || st.mtimeMs || Date.now()),
+      _fs: {
+        projectDir: dirname(resolve(absPath)),
+        primaryAbs: resolve(absPath),
+        previewAbs: kind === 'image' ? resolve(absPath) : null,
+        slidesAbs: [],
+        sceneContainerAbs: null,
+        hasSceneVideo: false,
+        hasSceneAudio: false,
+        looseAudioAbs: null,
+        webEntryRel: '',
+      },
     },
+    cacheEntry,
   };
 }
 
@@ -1541,21 +1757,24 @@ export function createBuiltinAuroraItem() {
   };
 }
 
-async function processTasksInChunks(tasks, chunkSize = SCAN_CHUNK_SIZE) {
-  const results = [];
-  for (let i = 0; i < tasks.length; i += chunkSize) {
-    const slice = tasks.slice(i, i + chunkSize);
-    for (const taskFn of slice) {
+async function processTasksInChunks(tasks, concurrency = SCAN_CHUNK_SIZE) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return [];
+  const orderedResults = new Array(tasks.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), tasks.length);
+  const runWorker = async () => {
+    while (nextIdx < tasks.length) {
+      const idx = nextIdx++;
+      const taskFn = tasks[idx];
       try {
-        const item = taskFn();
-        if (item) results.push(item);
-      } catch { /* skip broken item */ }
+        orderedResults[idx] = await taskFn();
+      } catch {
+        orderedResults[idx] = null;
+      }
     }
-    if (i + chunkSize < tasks.length) {
-      await new Promise((r) => setImmediate(r));
-    }
-  }
-  return results;
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return orderedResults;
 }
 
 /**
@@ -1572,9 +1791,11 @@ export async function scanWallpaperLibrary({
   refresh = false,
 } = {}) {
   const startedAt = Date.now();
-  const discovery = await discoverSteamWeEnvironment({ steamRoot, cacheDir, refresh });
   const cachePath = cacheDir ? join(cacheDir, 'inventory-index.json') : '';
-  const cacheMap = refresh ? {} : loadInventoryCache(cachePath);
+  const [discovery, cacheMap] = await Promise.all([
+    discoverSteamWeEnvironment({ steamRoot, cacheDir, refresh }),
+    loadInventoryCacheAsync(cachePath),
+  ]);
   const nextCacheMap = {};
 
   const tasks = [];
@@ -1588,7 +1809,7 @@ export async function scanWallpaperLibrary({
       if (seenIds.has(meta.id)) continue;
       seenIds.add(meta.id);
       trackedUploadPaths.add(resolve(meta.absPath).toLowerCase());
-      tasks.push(() => inspectStandaloneMediaFile({
+      tasks.push(() => inspectStandaloneMediaFileAsync({
         id: meta.id,
         title: meta.title || meta.originalName || basename(meta.absPath),
         source: 'upload',
@@ -1601,33 +1822,36 @@ export async function scanWallpaperLibrary({
     }
   }
 
-  if (uploadDir && isDirSafe(uploadDir)) {
+  if (uploadDir) {
     try {
-      for (const name of readdirSync(uploadDir)) {
-        if (name.startsWith('.') || name.includes('.tmp')) continue;
+      const upEnts = await readdirAsync(uploadDir, { withFileTypes: true });
+      for (const ent of upEnts) {
+        const name = ent.name;
+        if (name.startsWith('.') || name.includes('.tmp') || ent.isSymbolicLink()) continue;
         const full = join(uploadDir, name);
-        const lst = safeLstat(full);
-        if (!lst || lst.isSymbolicLink()) continue;
-        if (lst.isDirectory() && isFileSafe(join(full, 'project.json'))) {
-          const id = `up-dir-${sha1Short(name, 10)}`;
-          if (seenIds.has(id)) continue;
-          seenIds.add(id);
-          tasks.push(() => inspectWeProjectDir({
-            id,
-            source: 'upload',
-            projectDir: full,
-            config,
-            cacheMap,
-            nextCacheMap,
-            forceRefresh: refresh,
-          }));
-        } else if (lst.isFile() && !trackedUploadPaths.has(resolve(full).toLowerCase())) {
+        if (ent.isDirectory()) {
+          const pjLst = await safeLstatAsync(join(full, 'project.json'));
+          if (pjLst && pjLst.isFile() && !pjLst.isSymbolicLink()) {
+            const id = `up-dir-${sha1Short(name, 10)}`;
+            if (seenIds.has(id)) continue;
+            seenIds.add(id);
+            tasks.push(() => inspectWeProjectDirAsync({
+              id,
+              source: 'upload',
+              projectDir: full,
+              config,
+              cacheMap,
+              nextCacheMap,
+              forceRefresh: refresh,
+            }));
+          }
+        } else if (ent.isFile() && !trackedUploadPaths.has(resolve(full).toLowerCase())) {
           const ext = extname(name).toLowerCase();
           if (IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext)) {
             const id = `up-${sha1Short(name, 12)}`;
             if (seenIds.has(id)) continue;
             seenIds.add(id);
-            tasks.push(() => inspectStandaloneMediaFile({
+            tasks.push(() => inspectStandaloneMediaFileAsync({
               id,
               title: basename(name, ext),
               source: 'upload',
@@ -1643,19 +1867,28 @@ export async function scanWallpaperLibrary({
   }
 
   // 2. Steam Workshop `431960`
+  // Note: Do NOT pre-claim `seenIds` before verifying `project.json` inside the async worker pool,
+  // because an empty remnant folder in one Steam library (e.g. `D:\Steam\...\<id>`) must never
+  // shadow a valid project folder in another Steam library (e.g. `E:\SteamLibrary\...\<id>`).
+  const seenProjectDirs = new Set();
+  const trackProjectDir = (dir) => {
+    const key = process.platform === 'win32' ? resolve(dir).toLowerCase() : resolve(dir);
+    if (seenProjectDirs.has(key)) return false;
+    seenProjectDirs.add(key);
+    return true;
+  };
+
   for (const wsRoot of discovery.workshopDirs) {
-    let subdirs = [];
-    try { subdirs = readdirSync(wsRoot); } catch { continue; }
-    for (const sub of subdirs) {
+    let subEnts = [];
+    try { subEnts = await readdirAsync(wsRoot, { withFileTypes: true }); } catch { continue; }
+    for (const ent of subEnts) {
+      const sub = ent.name;
       if (discovery.hiddenWorkshopIds.has(sub)) continue;
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
       const projDir = join(wsRoot, sub);
-      const lst = safeLstat(projDir);
-      if (!lst || !lst.isDirectory() || lst.isSymbolicLink()) continue;
-      if (!isFileSafe(join(projDir, 'project.json'))) continue;
+      if (!trackProjectDir(projDir)) continue;
       const id = `ws-${sub}`;
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
-      tasks.push(() => inspectWeProjectDir({
+      tasks.push(() => inspectWeProjectDirAsync({
         id,
         source: 'workshop',
         workshopId: sub,
@@ -1670,17 +1903,15 @@ export async function scanWallpaperLibrary({
 
   // 3. Wallpaper Engine `myprojects` & `defaultprojects`
   for (const myRoot of discovery.myProjectsDirs) {
-    let subdirs = [];
-    try { subdirs = readdirSync(myRoot); } catch { continue; }
-    for (const sub of subdirs) {
+    let subEnts = [];
+    try { subEnts = await readdirAsync(myRoot, { withFileTypes: true }); } catch { continue; }
+    for (const ent of subEnts) {
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+      const sub = ent.name;
       const projDir = join(myRoot, sub);
-      const lst = safeLstat(projDir);
-      if (!lst || !lst.isDirectory() || lst.isSymbolicLink()) continue;
-      if (!isFileSafe(join(projDir, 'project.json'))) continue;
+      if (!trackProjectDir(projDir)) continue;
       const id = `my-${sub.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}-${sha1Short(projDir, 6)}`;
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
-      tasks.push(() => inspectWeProjectDir({
+      tasks.push(() => inspectWeProjectDirAsync({
         id,
         source: 'default',
         projectDir: projDir,
@@ -1693,17 +1924,15 @@ export async function scanWallpaperLibrary({
   }
 
   for (const defRoot of discovery.defaultProjectsDirs) {
-    let subdirs = [];
-    try { subdirs = readdirSync(defRoot); } catch { continue; }
-    for (const sub of subdirs) {
+    let subEnts = [];
+    try { subEnts = await readdirAsync(defRoot, { withFileTypes: true }); } catch { continue; }
+    for (const ent of subEnts) {
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+      const sub = ent.name;
       const projDir = join(defRoot, sub);
-      const lst = safeLstat(projDir);
-      if (!lst || !lst.isDirectory() || lst.isSymbolicLink()) continue;
-      if (!isFileSafe(join(projDir, 'project.json'))) continue;
+      if (!trackProjectDir(projDir)) continue;
       const id = `def-${sub.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}`;
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
-      tasks.push(() => inspectWeProjectDir({
+      tasks.push(() => inspectWeProjectDirAsync({
         id,
         source: 'default',
         projectDir: projDir,
@@ -1718,8 +1947,10 @@ export async function scanWallpaperLibrary({
   // 4. Local Custom Folders (+ optional `%USERPROFILE%/Pictures/agy-wallpapers`)
   const localFolders = [];
   const seenFolders = new Set();
-  const addLocalFolder = (dir) => {
-    if (!dir || !isDirSafe(dir)) return;
+  const addLocalFolder = async (dir) => {
+    if (!dir) return;
+    const st = await safeStatAsync(dir);
+    if (!st || !st.isDirectory()) return;
     const abs = resolve(dir);
     const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
     if (seenFolders.has(key)) return;
@@ -1728,61 +1959,67 @@ export async function scanWallpaperLibrary({
   };
 
   if (includeDefaultPictures && !steamRoot && !process.env.AGY_PRISM_STEAM_ROOT) {
-    addLocalFolder(join(homedir(), 'Pictures', 'agy-wallpapers'));
+    await addLocalFolder(join(homedir(), 'Pictures', 'agy-wallpapers'));
   }
   if (Array.isArray(config.customFolders)) {
-    for (const f of config.customFolders) addLocalFolder(f);
+    for (const f of config.customFolders) await addLocalFolder(f);
   }
 
   const visitedLocalDirs = new Set();
-  const canonicalLocalDirKey = (p) => {
-    try {
-      return realpathSync(p).toLowerCase();
-    } catch {
-      return resolve(p).toLowerCase();
-    }
+  const canonicalLocalDirKeyAsync = async (p) => {
+    const rp = await safeRealpathAsync(p);
+    return (rp || resolve(p)).toLowerCase();
   };
-  const seedExcludedLocalDir = (rawDir) => {
+  const seedExcludedLocalDirAsync = async (rawDir) => {
     if (!rawDir) return;
     const resolved = resolve(rawDir);
     visitedLocalDirs.add(resolved.toLowerCase());
-    try {
-      visitedLocalDirs.add(realpathSync(resolved).toLowerCase());
-    } catch {
-      try {
-        const parentReal = realpathSync(dirname(resolved));
+    const rp = await safeRealpathAsync(resolved);
+    if (rp) {
+      visitedLocalDirs.add(rp.toLowerCase());
+    } else {
+      const parentReal = await safeRealpathAsync(dirname(resolved));
+      if (parentReal) {
         visitedLocalDirs.add(join(parentReal, basename(resolved)).toLowerCase());
-      } catch { /* ignore */ }
+      }
     }
   };
   if (cacheDir) {
-    seedExcludedLocalDir(cacheDir);
-    seedExcludedLocalDir(join(cacheDir, 'thumbs'));
+    await seedExcludedLocalDirAsync(cacheDir);
+    await seedExcludedLocalDirAsync(join(cacheDir, 'thumbs'));
   }
   if (uploadDir) {
-    seedExcludedLocalDir(uploadDir);
+    await seedExcludedLocalDirAsync(uploadDir);
   }
 
   let localItemsCount = 0;
   let localStatOps = 0;
   const seenLocalTitles = new Set();
 
-  const scanLocalDir = (dirPath, depth, rootDir) => {
+  const scanLocalDirAsync = async (dirPath, depth, rootDir) => {
     if (depth > MAX_LOCAL_SCAN_DEPTH) return;
     if (localItemsCount >= MAX_LOCAL_ITEMS || localStatOps >= MAX_LOCAL_STAT_OPS) return;
 
-    const dirKey = canonicalLocalDirKey(dirPath);
+    const dirKey = await canonicalLocalDirKeyAsync(dirPath);
     if (visitedLocalDirs.has(dirKey)) return;
     visitedLocalDirs.add(dirKey);
 
+    let dirents = [];
+    try {
+      dirents = await readdirAsync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
     // Preserve Wallpaper Engine project directories (`project.json`) as atomic items
     localStatOps++;
-    if (isFileSafe(join(dirPath, 'project.json'))) {
+    const hasProjJson = dirents.some((e) => !e.isSymbolicLink() && e.isFile() && e.name.toLowerCase() === 'project.json');
+    if (hasProjJson) {
       const id = `loc-${sha1Short(dirPath, 12)}`;
       if (!seenIds.has(id)) {
         seenIds.add(id);
         localItemsCount++;
-        tasks.push(() => inspectWeProjectDir({
+        tasks.push(() => inspectWeProjectDirAsync({
           id,
           source: 'local',
           projectDir: dirPath,
@@ -1795,12 +2032,7 @@ export async function scanWallpaperLibrary({
       return;
     }
 
-    let names = [];
-    try {
-      names = readdirSync(dirPath).slice().sort(naturalCollator.compare);
-    } catch {
-      return;
-    }
+    dirents.sort((a, b) => naturalCollator.compare(a.name, b.name));
 
     const relFromRoot = depth > 0 ? relative(rootDir, dirPath) : '';
     const subFolderTags = relFromRoot && !relFromRoot.startsWith('..')
@@ -1809,20 +2041,19 @@ export async function scanWallpaperLibrary({
     const parentFolderName = depth > 0 ? basename(dirPath) : '';
     const childDirs = [];
 
-    for (const name of names) {
+    for (const ent of dirents) {
       if (localItemsCount >= MAX_LOCAL_ITEMS || localStatOps >= MAX_LOCAL_STAT_OPS) break;
-      if (!name || name.startsWith('.')) continue;
+      const name = ent.name;
+      if (!name || name.startsWith('.') || ent.isSymbolicLink()) continue;
 
       const full = join(dirPath, name);
       localStatOps++;
-      const lst = safeLstat(full);
-      if (!lst || lst.isSymbolicLink()) continue;
 
-      if (lst.isDirectory()) {
+      if (ent.isDirectory()) {
         if (depth < MAX_LOCAL_SCAN_DEPTH && !SKIP_LOCAL_DIRS.has(name.toLowerCase())) {
           childDirs.push(full);
         }
-      } else if (lst.isFile()) {
+      } else if (ent.isFile()) {
         const ext = extname(name).toLowerCase();
         if (IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext)) {
           const id = `loc-${sha1Short(full, 12)}`;
@@ -1843,7 +2074,7 @@ export async function scanWallpaperLibrary({
           seenLocalTitles.add(itemTitle.trim().toLowerCase());
           seenLocalTitles.add(stemKey);
 
-          tasks.push(() => inspectStandaloneMediaFile({
+          tasks.push(() => inspectStandaloneMediaFileAsync({
             id,
             title: itemTitle,
             source: 'local',
@@ -1859,15 +2090,25 @@ export async function scanWallpaperLibrary({
 
     for (const childDir of childDirs) {
       if (localItemsCount >= MAX_LOCAL_ITEMS || localStatOps >= MAX_LOCAL_STAT_OPS) break;
-      scanLocalDir(childDir, depth + 1, rootDir);
+      await scanLocalDirAsync(childDir, depth + 1, rootDir);
     }
   };
 
   for (const folder of localFolders) {
-    scanLocalDir(folder, 0, folder);
+    await scanLocalDirAsync(folder, 0, folder);
   }
 
-  const scannedItems = await processTasksInChunks(tasks);
+  const rawTaskResults = await processTasksInChunks(tasks);
+  const scannedItems = [];
+  const resolvedIds = new Set();
+  for (let i = 0; i < rawTaskResults.length; i += 1) {
+    const res = rawTaskResults[i];
+    if (!res || !res.item || !res.item.id) continue;
+    if (resolvedIds.has(res.item.id)) continue;
+    resolvedIds.add(res.item.id);
+    scannedItems.push(res.item);
+    if (res.cacheEntry) nextCacheMap[res.item.id] = res.cacheEntry;
+  }
 
   // Sort: Uploads newest first -> Workshop newest first -> Local -> Default -> Builtin Aurora
   const sourceRank = { upload: 0, workshop: 1, local: 2, default: 3 };
@@ -1879,7 +2120,7 @@ export async function scanWallpaperLibrary({
     return naturalCollator.compare(a.title, b.title);
   });
 
-  if (!seenIds.has('builtin-prism-aurora')) {
+  if (!resolvedIds.has('builtin-prism-aurora')) {
     scannedItems.push(createBuiltinAuroraItem());
   }
 
@@ -1912,7 +2153,7 @@ export async function scanWallpaperLibrary({
   };
 
   if (cachePath) {
-    saveInventoryCache(cachePath, nextCacheMap, {
+    await saveInventoryCacheAsync(cachePath, nextCacheMap, {
       scopeKey: computeInventoryScopeKey({
         steamRoot,
         uploadDir,

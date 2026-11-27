@@ -52,6 +52,157 @@ export const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 export const MAX_PKG_ENTRY_BYTES = 512 * 1024 * 1024;
 export const PKG_ENTRY_FLAG_LZ4 = 1;
 
+const PKG_TOC_CACHE_MAX_ENTRIES = 64;
+const PKG_TOC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const SCENE_CONTAINER_CACHE_MAX_ENTRIES = 48;
+const SCENE_CONTAINER_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const SCENE_VISUAL_PLAN_CACHE_MAX_ENTRIES = 32;
+const SCENE_VISUAL_PLAN_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const DECODED_TEX_CACHE_MAX_ENTRIES = 24;
+const DECODED_TEX_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+const DECODED_TEX_MAX_SINGLE_BYTES = 16 * 1024 * 1024;
+
+function createBoundedLru({ maxEntries, maxBytes }) {
+  const map = new Map(); // key -> { value, bytes }
+  let totalBytes = 0;
+
+  return {
+    get(key) {
+      const hit = map.get(key);
+      if (!hit) return undefined;
+      map.delete(key);
+      map.set(key, hit);
+      return hit.value;
+    },
+    set(key, value, bytes = 1024) {
+      const size = Math.max(64, Number(bytes) || 64);
+      if (size > maxBytes) return;
+      const prev = map.get(key);
+      if (prev) {
+        totalBytes = Math.max(0, totalBytes - prev.bytes);
+        map.delete(key);
+      }
+      while (map.size > 0 && (map.size >= maxEntries || totalBytes + size > maxBytes)) {
+        const [oldestKey, oldestVal] = map.entries().next().value;
+        map.delete(oldestKey);
+        totalBytes = Math.max(0, totalBytes - (oldestVal?.bytes || 0));
+      }
+      map.set(key, { value, bytes: size });
+      totalBytes += size;
+    },
+    clear() {
+      map.clear();
+      totalBytes = 0;
+    },
+    stats() {
+      return { entries: map.size, bytes: totalBytes, maxEntries, maxBytes };
+    },
+  };
+}
+
+const pkgTocCache = createBoundedLru({
+  maxEntries: PKG_TOC_CACHE_MAX_ENTRIES,
+  maxBytes: PKG_TOC_CACHE_MAX_BYTES,
+});
+const sceneContainerCache = createBoundedLru({
+  maxEntries: SCENE_CONTAINER_CACHE_MAX_ENTRIES,
+  maxBytes: SCENE_CONTAINER_CACHE_MAX_BYTES,
+});
+const sceneVisualPlanCache = createBoundedLru({
+  maxEntries: SCENE_VISUAL_PLAN_CACHE_MAX_ENTRIES,
+  maxBytes: SCENE_VISUAL_PLAN_CACHE_MAX_BYTES,
+});
+const decodedTexCache = createBoundedLru({
+  maxEntries: DECODED_TEX_CACHE_MAX_ENTRIES,
+  maxBytes: DECODED_TEX_CACHE_MAX_BYTES,
+});
+const inflightPkgTasks = new Map(); // key -> { promise, ac, activeWaiters }
+
+export function clearPkgSceneCaches() {
+  pkgTocCache.clear();
+  sceneContainerCache.clear();
+  sceneVisualPlanCache.clear();
+  decodedTexCache.clear();
+}
+
+function coalesceInflightAsync(key, runnerFn, signal = null) {
+  if (signal?.aborted) return Promise.resolve(null);
+  let entry = inflightPkgTasks.get(key);
+  if (!entry) {
+    const ac = new AbortController();
+    const promise = Promise.resolve()
+      .then(() => runnerFn(ac.signal))
+      .finally(() => {
+        if (inflightPkgTasks.get(key)?.promise === promise) {
+          inflightPkgTasks.delete(key);
+        }
+      });
+    entry = { promise, ac, activeWaiters: 0 };
+    inflightPkgTasks.set(key, entry);
+  }
+  entry.activeWaiters += 1;
+
+  if (!signal) {
+    return entry.promise.finally(() => {
+      entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+    });
+  }
+
+  return new Promise((resolveWaiter, rejectWaiter) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+      if (entry.activeWaiters === 0 && !entry.ac.signal.aborted) {
+        try { entry.ac.abort(); } catch { /* ignore */ }
+      }
+      resolveWaiter(null);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+        resolveWaiter(signal.aborted ? null : val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+        rejectWaiter(err);
+      },
+    );
+  });
+}
+
+function estimatePkgEntriesBytes(entries) {
+  let bytes = 256;
+  for (let i = 0; i < entries.length; i += 1) {
+    bytes += 96 + ((entries[i]?.path?.length || 0) * 2);
+  }
+  return bytes;
+}
+
+function computeCacheStampForPath(absPath, st) {
+  if (st.isDirectory()) {
+    let extra = '';
+    try {
+      extra = readdirSync(absPath).slice(0, 48).join(',');
+    } catch { /* ignore */ }
+    let sceneJsonStamp = '';
+    try {
+      const sjSt = statSync(join(absPath, 'scene.json'));
+      sceneJsonStamp = `${Math.trunc(sjSt.mtimeMs)}:${sjSt.size}`;
+    } catch { /* ignore */ }
+    return `${absPath}|d|${Math.trunc(st.mtimeMs)}|${sceneJsonStamp}|${extra}`;
+  }
+  return `${absPath}|f|${st.size}|${Math.trunc(st.mtimeMs)}`;
+}
+
 const utf8Decoder = new TextDecoder('utf-8');
 
 class BinaryReader {
@@ -401,11 +552,17 @@ export function parsePkg(pkgInput) {
 
 /**
  * Parse only the header directory of a `.pkg` file on disk using progressive head reads (64KB -> 1MB -> 8MB -> full).
+ * Results are cached in a strictly bounded, mtime+size-validated LRU (`pkgTocCache`).
  */
 export function parsePkgFile(absPkgPath) {
-  const st = statSync(absPkgPath);
+  const abs = resolve(absPkgPath);
+  const st = statSync(abs);
   if (!st.isFile() || st.size < 12) throw new Error('pkg: invalid file');
-  const fd = openSync(absPkgPath, 'r');
+  const tocKey = `${abs}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+  const cached = pkgTocCache.get(tocKey);
+  if (cached) return cached.slice();
+
+  const fd = openSync(abs, 'r');
   try {
     const steps = [64 * 1024, 1024 * 1024, 8 * 1024 * 1024, Math.min(st.size, 64 * 1024 * 1024)];
     for (const cap of steps) {
@@ -427,11 +584,13 @@ export function parsePkgFile(absPkgPath) {
           raw.push({ path, relOffset, length });
         }
         const dataBase = r.pos;
-        return raw.map((e) => {
+        const parsed = raw.map((e) => {
           const offset = dataBase + e.relOffset;
           if (offset + e.length > st.size) throw new Error('entry past EOF');
           return { path: e.path, offset, length: e.length };
         });
+        pkgTocCache.set(tocKey, parsed, estimatePkgEntriesBytes(parsed));
+        return parsed.slice();
       } catch (err) {
         if (readLen >= st.size || !String(err.message).includes('unexpected end')) {
           if (readLen >= st.size) throw err;
@@ -458,9 +617,10 @@ export function readPkgEntry(pkgInput, entry) {
 }
 
 /** Read and automatically decompress a PKG entry from an open file path. */
-export function readPkgFileEntry(absPkgPath, entry) {
+export function readPkgFileEntry(absPkgPath, entry, sharedFd = -1) {
   if (entry.length > MAX_PKG_ENTRY_BYTES) throw new Error('pkg: entry too large');
-  const fd = openSync(absPkgPath, 'r');
+  const ownFd = sharedFd < 0;
+  const fd = ownFd ? openSync(absPkgPath, 'r') : sharedFd;
   try {
     const buf = Buffer.allocUnsafe(entry.length);
     const n = readSync(fd, buf, 0, entry.length, entry.offset);
@@ -469,7 +629,9 @@ export function readPkgFileEntry(absPkgPath, entry) {
     if (probeLz4Chain(u8)) return Buffer.from(decompressLz4Chain(u8));
     return buf;
   } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
+    if (ownFd) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -745,10 +907,11 @@ function probeTexHeader(headInput) {
   }
 }
 
-function probePkgMp4EntryMetadata(absPkgPath, entry) {
-  let fd;
+function probePkgMp4EntryMetadata(absPkgPath, entry, sharedFd = -1) {
+  const ownFd = sharedFd < 0;
+  let fd = sharedFd;
   try {
-    fd = openSync(absPkgPath, 'r');
+    if (ownFd) fd = openSync(absPkgPath, 'r');
     const headLen = Math.min(entry.length, 32);
     if (headLen < 16) return null;
     const headBuf = Buffer.allocUnsafe(headLen);
@@ -760,13 +923,13 @@ function probePkgMp4EntryMetadata(absPkgPath, entry) {
   } catch {
     return null;
   } finally {
-    if (fd !== undefined) {
+    if (ownFd && fd >= 0) {
       try { closeSync(fd); } catch { /* ignore */ }
     }
   }
   if (entry.length <= 64 * 1024 * 1024) {
     try {
-      const raw = readPkgFileEntry(absPkgPath, entry);
+      const raw = readPkgFileEntry(absPkgPath, entry, sharedFd);
       return probeMp4MetadataFromBuffer(raw);
     } catch {
       return null;
@@ -782,8 +945,9 @@ function probeTexHeaderFast(headInput) {
   return { ...res, status: 'not-video' };
 }
 
-function readPkgEntryHeaderPrefix(absPkgPath, entry, maxBytes = 256) {
-  const fd = openSync(absPkgPath, 'r');
+function readPkgEntryHeaderPrefix(absPkgPath, entry, maxBytes = 256, sharedFd = -1) {
+  const ownFd = sharedFd < 0;
+  const fd = ownFd ? openSync(absPkgPath, 'r') : sharedFd;
   try {
     const probeLen = Math.min(entry.length, Math.max(maxBytes, 512));
     const buf = Buffer.allocUnsafe(probeLen);
@@ -806,7 +970,9 @@ function readPkgEntryHeaderPrefix(absPkgPath, entry, maxBytes = 256) {
   } catch {
     return null;
   } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
+    if (ownFd) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -861,9 +1027,10 @@ function scoreTexImageCandidate(width, height) {
  * - Locates packaged BGM audio (`.mp3/.ogg/.wav/...`)
  */
 export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
+  const abs = resolve(String(fileOrDirAbs || ''));
   let st;
   try {
-    st = lstatSync(fileOrDirAbs);
+    st = lstatSync(abs);
     if (st.isSymbolicLink()) return { hasVideo: false, hasImage: false, hasAudio: false, entriesCount: 0 };
   } catch {
     return { hasVideo: false, hasImage: false, hasAudio: false, entriesCount: 0 };
@@ -874,9 +1041,15 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
     ? opts.sceneFileName.trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
     : '';
 
-  if (st.isFile() && fileOrDirAbs.toLowerCase().endsWith('.pkg')) {
+  const cacheKey = `${computeCacheStampForPath(abs, st)}|${wantedSceneJson}`;
+  const cachedContainer = sceneContainerCache.get(cacheKey);
+  if (cachedContainer) return cachedContainer;
+
+  if (st.isFile() && abs.toLowerCase().endsWith('.pkg')) {
+    let pkgFd = -1;
     try {
-      const entries = parsePkgFile(fileOrDirAbs);
+      const entries = parsePkgFile(abs);
+      pkgFd = openSync(abs, 'r');
 
       let sceneWidth = 0;
       let sceneHeight = 0;
@@ -889,7 +1062,7 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
         || null;
       if (sceneJsonEntry && sceneJsonEntry.length > 0 && sceneJsonEntry.length <= MAX_SCENE_JSON_BYTES) {
         try {
-          const sjInfo = parseSceneJsonInfo(readPkgFileEntry(fileOrDirAbs, sceneJsonEntry));
+          const sjInfo = parseSceneJsonInfo(readPkgFileEntry(abs, sceneJsonEntry, pkgFd));
           if (sjInfo) {
             hasSceneJson = sjInfo.hasSceneJson;
             sceneWidth = sjInfo.width;
@@ -923,7 +1096,7 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
 
       let videoSource = null;
       if (directMp4) {
-        const meta = probePkgMp4EntryMetadata(fileOrDirAbs, directMp4);
+        const meta = probePkgMp4EntryMetadata(abs, directMp4, pkgFd);
         videoSource = {
           kind: 'pkg-mp4',
           entry: directMp4,
@@ -952,7 +1125,7 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
       for (const cand of toProbe) {
         try {
           const isHelper = isLikelyMaskOrHelper(cand.path);
-          const headPrefix = readPkgEntryHeaderPrefix(fileOrDirAbs, cand, 256);
+          const headPrefix = readPkgEntryHeaderPrefix(abs, cand, 256, pkgFd);
           if (headPrefix) {
             const probed = probeTexHeader(headPrefix);
             if (
@@ -986,7 +1159,7 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
             if (probed.status === 'unsupported') continue;
           }
           if (!videoSource) {
-            const raw = readPkgFileEntry(fileOrDirAbs, cand);
+            const raw = readPkgFileEntry(abs, cand, pkgFd);
             const hit = extractMp4FromTexBytes(raw);
             if (hit && hit.bytes.length >= 64) {
               videoSource = {
@@ -1002,7 +1175,7 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
         } catch { /* skip unreadable tex */ }
       }
 
-      return {
+      const pkgResult = {
         containerKind: 'pkg',
         entriesCount: entries.length,
         hasVideo: Boolean(videoSource),
@@ -1018,8 +1191,14 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
         fallbackTexWidth,
         fallbackTexHeight,
       };
+      sceneContainerCache.set(cacheKey, pkgResult, 2048);
+      return pkgResult;
     } catch {
       return { containerKind: 'pkg', entriesCount: 0, hasVideo: false, hasImage: false, hasAudio: false };
+    } finally {
+      if (pkgFd >= 0) {
+        try { closeSync(pkgFd); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -1179,7 +1358,7 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
     } catch { /* ignore */ }
   }
 
-  return {
+  const looseResult = {
     containerKind: 'loose',
     entriesCount: texFiles.length + mp4Files.length + audioFiles.length,
     hasVideo: Boolean(videoSource),
@@ -1195,6 +1374,8 @@ export function inspectSceneContainer(fileOrDirAbs, opts = {}) {
     fallbackTexWidth,
     fallbackTexHeight,
   };
+  sceneContainerCache.set(cacheKey, looseResult, 2048);
+  return looseResult;
 }
 
 const AUDIO_EXTS_ORDER = Object.freeze(['.mp3', '.flac', '.ogg', '.wav', '.m4a', '.aac', '.oga']);
@@ -1989,6 +2170,22 @@ export async function extractImageFromTexBytesAsync(texInput, { signal = null } 
   const bytes = texInput instanceof Uint8Array ? texInput : new Uint8Array(texInput);
   if (bytes.byteLength < 48) return null;
 
+  const texCacheKey = `tex:${bytes.byteLength}:${createHash('sha1').update(bytes).digest('hex')}`;
+  const cachedDecoded = decodedTexCache.get(texCacheKey);
+  if (cachedDecoded) return cachedDecoded;
+
+  return coalesceInflightAsync(texCacheKey, async (sharedSignal) => {
+    const out = await extractImageFromTexBytesCoreAsync(bytes, sharedSignal);
+    if (out && out.bytes && out.bytes.byteLength <= DECODED_TEX_MAX_SINGLE_BYTES) {
+      decodedTexCache.set(texCacheKey, out, out.bytes.byteLength + 256);
+    }
+    return out;
+  }, signal);
+}
+
+async function extractImageFromTexBytesCoreAsync(bytes, signal = null) {
+  if (signal?.aborted) return null;
+
   try {
     const r = new BinaryReader(bytes, 'tex-img');
     const texv = r.nstring(16);
@@ -2529,9 +2726,10 @@ export function encodePuppetMeshBinary(mesh) {
  * and selects the primary full-resolution scene artwork plus any clean foreground layers.
  */
 export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
+  const abs = resolve(String(fileOrDirAbs || ''));
   let st;
   try {
-    st = lstatSync(fileOrDirAbs);
+    st = lstatSync(abs);
     if (st.isSymbolicLink()) return null;
   } catch {
     return null;
@@ -2542,7 +2740,36 @@ export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
     ? opts.sceneFileName.trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
     : '';
 
-  const isPkg = st.isFile() && fileOrDirAbs.toLowerCase().endsWith('.pkg');
+  const isPkg = st.isFile() && abs.toLowerCase().endsWith('.pkg');
+  const projectRootForProps = st.isDirectory() ? abs : dirname(abs);
+  let pjStamp = '';
+  const pjPath = join(projectRootForProps, 'project.json');
+  try {
+    const pjSt = statSync(pjPath);
+    if (pjSt.isFile()) pjStamp = `${Math.trunc(pjSt.mtimeMs)}:${pjSt.size}`;
+  } catch { /* ignore */ }
+
+  const planCacheKey = `${computeCacheStampForPath(abs, st)}|${wantedSceneJson}|${pjStamp}`;
+  const cachedPlan = sceneVisualPlanCache.get(planCacheKey);
+  if (cachedPlan !== undefined) return cachedPlan;
+
+  let pkgFd = -1;
+  if (isPkg) {
+    try { pkgFd = openSync(abs, 'r'); } catch { pkgFd = -1; }
+  }
+  try {
+    const plan = buildSceneVisualPlanUncached(abs, st, wantedSceneJson, isPkg, pjPath, Boolean(pjStamp), pkgFd);
+    const estBytes = plan ? (4096 + (plan.layers?.length || 0) * 1024) : 128;
+    sceneVisualPlanCache.set(planCacheKey, plan, estBytes);
+    return plan;
+  } finally {
+    if (pkgFd >= 0) {
+      try { closeSync(pkgFd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function buildSceneVisualPlanUncached(fileOrDirAbs, st, wantedSceneJson, isPkg, pjPath, hasPj, pkgFd) {
   const containerHash = computeSceneContainerHash(fileOrDirAbs);
 
   let readSmallJson = () => null;
@@ -2551,11 +2778,9 @@ export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
   let listFallbackCandidates = () => [];
   let sceneObj = null;
 
-  const projectRootForProps = st.isDirectory() ? resolve(fileOrDirAbs) : dirname(resolve(fileOrDirAbs));
   let defaultPropValues = null;
-  try {
-    const pjPath = join(projectRootForProps, 'project.json');
-    if (existsSync(pjPath)) {
+  if (hasPj) {
+    try {
       const pj = parseLenientSceneJson(readFileSync(pjPath, 'utf8'));
       const rawProps = pj?.general?.properties;
       if (rawProps && typeof rawProps === 'object') {
@@ -2566,8 +2791,8 @@ export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
           }
         }
       }
-    }
-  } catch { /* ignore */ }
+    } catch { /* ignore */ }
+  }
 
   if (isPkg) {
     let entries;
@@ -2589,7 +2814,7 @@ export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
         return null;
       }
       try {
-        const parsed = parseLenientSceneJson(readPkgFileEntry(fileOrDirAbs, ent));
+        const parsed = parseLenientSceneJson(readPkgFileEntry(fileOrDirAbs, ent, pkgFd));
         smallJsonCache.set(key, parsed);
         return parsed;
       } catch {
@@ -2601,7 +2826,7 @@ export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
     const texHeaderCache = new Map();
     const probePkgTex = (ent) => {
       if (texHeaderCache.has(ent.path)) return texHeaderCache.get(ent.path);
-      const prefix = readPkgEntryHeaderPrefix(fileOrDirAbs, ent, 256);
+      const prefix = readPkgEntryHeaderPrefix(fileOrDirAbs, ent, 256, pkgFd);
       const fast = prefix ? probeTexHeaderFast(prefix) : null;
       texHeaderCache.set(ent.path, fast);
       return fast;
@@ -3343,89 +3568,99 @@ export function inspectSceneVisualPlan(fileOrDirAbs, opts = {}) {
 export async function extractSceneBackgroundImageAsync(fileOrDirAbs, opts = {}) {
   const signal = opts?.signal || null;
   if (signal?.aborted) return null;
+  const abs = resolve(String(fileOrDirAbs || ''));
   const cacheDir = typeof opts?.cacheDir === 'string' ? opts.cacheDir.trim() : '';
   const layerIndex = Number.isInteger(Number(opts?.layerIndex)) && Number(opts.layerIndex) >= 0
     ? Number(opts.layerIndex)
     : 0;
-  const plan = opts?.plan || inspectSceneVisualPlan(fileOrDirAbs, { sceneFileName: opts?.sceneFileName });
-  if (!plan || !Array.isArray(plan.layers) || plan.layers.length === 0) return null;
+  const inflightKey = `scene-bg:${abs}|${layerIndex}|${cacheDir}|${opts?.sceneFileName || ''}`;
+  return coalesceInflightAsync(inflightKey, async (sharedSignal) => {
+    if (sharedSignal?.aborted) return null;
+    const plan = opts?.plan || inspectSceneVisualPlan(abs, { sceneFileName: opts?.sceneFileName });
+    if (!plan || !Array.isArray(plan.layers) || plan.layers.length === 0) return null;
 
-  const layer = plan.layers[layerIndex] || plan.layers[0];
-  if (!layer) return null;
+    const layer = plan.layers[layerIndex] || plan.layers[0];
+    if (!layer) return null;
 
-  if (layer.sourceKind === 'loose-image' && layer.absPath && existsSync(layer.absPath)) {
-    const ext = extname(layer.absPath).toLowerCase();
-    return {
-      kind: 'file',
-      absPath: layer.absPath,
-      mime: IMAGE_MIME_BY_EXT[ext] || 'image/png',
-      cached: true,
-    };
-  }
-
-  const containerHash = plan.containerHash || computeSceneContainerHash(fileOrDirAbs);
-  const layerKeyHash = createHash('sha1').update(`${layer.key}:${layer.index}`).digest('hex').slice(0, 10);
-  const cacheBase = cacheDir && containerHash
-    ? join(cacheDir, 'scene-media', `${containerHash}-bg-${layerKeyHash}`)
-    : '';
-
-  if (cacheBase) {
-    for (const ext of IMAGE_EXTS_CACHE_ORDER) {
-      const cand = `${cacheBase}${ext}`;
+    if (layer.sourceKind === 'loose-image' && layer.absPath) {
       try {
-        const st = await statAsync(cand);
-        if (signal?.aborted) return null;
-        if (st.isFile() && st.size >= 64) {
+        const st = await statAsync(layer.absPath);
+        if (st.isFile()) {
+          const ext = extname(layer.absPath).toLowerCase();
           return {
             kind: 'file',
-            absPath: cand,
+            absPath: layer.absPath,
             mime: IMAGE_MIME_BY_EXT[ext] || 'image/png',
             cached: true,
           };
         }
-      } catch { /* cache miss */ }
+      } catch { /* fall through */ }
     }
-  }
 
-  if (signal?.aborted) return null;
-  let texBytes = null;
-  try {
-    if (layer.sourceKind === 'pkg-tex' && layer.entry) {
-      texBytes = await readPkgFileEntryAsync(fileOrDirAbs, layer.entry, { signal });
-    } else if (layer.sourceKind === 'loose-tex' && layer.absPath) {
-      const st = await statAsync(layer.absPath);
-      if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
-        texBytes = await readFileRangeAsync(layer.absPath, 0, st.size, { signal });
+    const containerHash = plan.containerHash || computeSceneContainerHash(abs);
+    const layerKeyHash = createHash('sha1').update(`${layer.key}:${layer.index}`).digest('hex').slice(0, 10);
+    const cacheBase = cacheDir && containerHash
+      ? join(cacheDir, 'scene-media', `${containerHash}-bg-${layerKeyHash}`)
+      : '';
+
+    if (cacheBase) {
+      for (const ext of IMAGE_EXTS_CACHE_ORDER) {
+        const cand = `${cacheBase}${ext}`;
+        try {
+          const st = await statAsync(cand);
+          if (sharedSignal?.aborted) return null;
+          if (st.isFile() && st.size >= 64) {
+            return {
+              kind: 'file',
+              absPath: cand,
+              mime: IMAGE_MIME_BY_EXT[ext] || 'image/png',
+              cached: true,
+            };
+          }
+        } catch { /* cache miss */ }
       }
     }
-  } catch {
-    return null;
-  }
 
-  if (signal?.aborted || !texBytes || texBytes.byteLength < 48) return null;
-  const decoded = await extractImageFromTexBytesAsync(texBytes, { signal });
-  if (signal?.aborted || !decoded || !decoded.bytes || decoded.bytes.byteLength < 64) return null;
-
-  if (cacheBase) {
-    const outPath = `${cacheBase}${decoded.ext || '.png'}`;
-    if (await persistBufferAtomicallyAsync(outPath, decoded.bytes)) {
-      return {
-        kind: 'file',
-        absPath: outPath,
-        mime: decoded.mime || 'image/png',
-        width: decoded.width || 0,
-        height: decoded.height || 0,
-        cached: false,
-      };
+    if (sharedSignal?.aborted) return null;
+    let texBytes = null;
+    try {
+      if (layer.sourceKind === 'pkg-tex' && layer.entry) {
+        texBytes = await readPkgFileEntryAsync(abs, layer.entry, { signal: sharedSignal });
+      } else if (layer.sourceKind === 'loose-tex' && layer.absPath) {
+        const st = await statAsync(layer.absPath);
+        if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
+          texBytes = await readFileRangeAsync(layer.absPath, 0, st.size, { signal: sharedSignal });
+        }
+      }
+    } catch {
+      return null;
     }
-  }
-  return {
-    kind: 'buffer',
-    bytes: decoded.bytes,
-    mime: decoded.mime || 'image/png',
-    width: decoded.width || 0,
-    height: decoded.height || 0,
-  };
+
+    if (sharedSignal?.aborted || !texBytes || texBytes.byteLength < 48) return null;
+    const decoded = await extractImageFromTexBytesAsync(texBytes, { signal: sharedSignal });
+    if (sharedSignal?.aborted || !decoded || !decoded.bytes || decoded.bytes.byteLength < 64) return null;
+
+    if (cacheBase) {
+      const outPath = `${cacheBase}${decoded.ext || '.png'}`;
+      if (await persistBufferAtomicallyAsync(outPath, decoded.bytes)) {
+        return {
+          kind: 'file',
+          absPath: outPath,
+          mime: decoded.mime || 'image/png',
+          width: decoded.width || 0,
+          height: decoded.height || 0,
+          cached: false,
+        };
+      }
+    }
+    return {
+      kind: 'buffer',
+      bytes: decoded.bytes,
+      mime: decoded.mime || 'image/png',
+      width: decoded.width || 0,
+      height: decoded.height || 0,
+    };
+  }, signal);
 }
 
 /**
@@ -3434,37 +3669,50 @@ export async function extractSceneBackgroundImageAsync(fileOrDirAbs, opts = {}) 
 export async function extractScenePuppetMeshAsync(fileOrDirAbs, opts = {}) {
   const signal = opts?.signal || null;
   if (signal?.aborted) return null;
+  const abs = resolve(String(fileOrDirAbs || ''));
   const layerIndex = Number.isInteger(Number(opts?.layerIndex)) && Number(opts.layerIndex) >= 0
     ? Number(opts.layerIndex)
     : 0;
-  const plan = opts?.plan || inspectSceneVisualPlan(fileOrDirAbs, { sceneFileName: opts?.sceneFileName });
-  const layer = plan?.layers?.[layerIndex];
-  if (!layer || !layer.hasMesh) return null;
+  const inflightKey = `scene-mesh:${abs}|${layerIndex}|${opts?.sceneFileName || ''}`;
+  return coalesceInflightAsync(inflightKey, async (sharedSignal) => {
+    if (sharedSignal?.aborted) return null;
+    const plan = opts?.plan || inspectSceneVisualPlan(abs, { sceneFileName: opts?.sceneFileName });
+    const layer = plan?.layers?.[layerIndex];
+    if (!layer || !layer.hasMesh) return null;
 
-  let mdlBytes = null;
-  try {
-    if (layer.puppetEntry) {
-      mdlBytes = await readPkgFileEntryAsync(fileOrDirAbs, layer.puppetEntry, { signal });
-    } else if (layer.puppetAbsPath) {
-      const st = await statAsync(layer.puppetAbsPath);
-      if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
-        mdlBytes = await readFileRangeAsync(layer.puppetAbsPath, 0, st.size, { signal });
+    const meshCacheKey = `mesh-bin:${plan.containerHash || abs}:${layerIndex}:${layer.puppetPath || ''}`;
+    const cachedMesh = decodedTexCache.get(meshCacheKey);
+    if (cachedMesh) return cachedMesh;
+
+    let mdlBytes = null;
+    try {
+      if (layer.puppetEntry) {
+        mdlBytes = await readPkgFileEntryAsync(abs, layer.puppetEntry, { signal: sharedSignal });
+      } else if (layer.puppetAbsPath) {
+        const st = await statAsync(layer.puppetAbsPath);
+        if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
+          mdlBytes = await readFileRangeAsync(layer.puppetAbsPath, 0, st.size, { signal: sharedSignal });
+        }
       }
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
-  }
-  if (signal?.aborted || !mdlBytes) return null;
-  const parsed = parsePuppetMdlMesh(mdlBytes);
-  const packed = parsed ? encodePuppetMeshBinary(parsed) : null;
-  if (!packed || signal?.aborted) return null;
-  return {
-    kind: 'buffer',
-    bytes: packed,
-    mime: 'application/octet-stream',
-    vCount: parsed.vCount,
-    iCount: parsed.iCount,
-  };
+    if (sharedSignal?.aborted || !mdlBytes) return null;
+    const parsed = parsePuppetMdlMesh(mdlBytes);
+    const packed = parsed ? encodePuppetMeshBinary(parsed) : null;
+    if (!packed || sharedSignal?.aborted) return null;
+    const out = {
+      kind: 'buffer',
+      bytes: packed,
+      mime: 'application/octet-stream',
+      vCount: parsed.vCount,
+      iCount: parsed.iCount,
+    };
+    if (packed.byteLength <= DECODED_TEX_MAX_SINGLE_BYTES) {
+      decodedTexCache.set(meshCacheKey, out, packed.byteLength + 256);
+    }
+    return out;
+  }, signal);
 }
 
 /**
@@ -3473,71 +3721,76 @@ export async function extractScenePuppetMeshAsync(fileOrDirAbs, opts = {}) {
 export async function extractSceneLayerMaskAsync(fileOrDirAbs, opts = {}) {
   const signal = opts?.signal || null;
   if (signal?.aborted) return null;
+  const abs = resolve(String(fileOrDirAbs || ''));
   const cacheDir = typeof opts?.cacheDir === 'string' ? opts.cacheDir.trim() : '';
   const layerIndex = Number.isInteger(Number(opts?.layerIndex)) && Number(opts.layerIndex) >= 0
     ? Number(opts.layerIndex)
     : 0;
-  const plan = opts?.plan || inspectSceneVisualPlan(fileOrDirAbs, { sceneFileName: opts?.sceneFileName });
-  const layer = plan?.layers?.[layerIndex];
-  if (!layer || !layer.hasMask) return null;
+  const inflightKey = `scene-mask:${abs}|${layerIndex}|${cacheDir}|${opts?.sceneFileName || ''}`;
+  return coalesceInflightAsync(inflightKey, async (sharedSignal) => {
+    if (sharedSignal?.aborted) return null;
+    const plan = opts?.plan || inspectSceneVisualPlan(abs, { sceneFileName: opts?.sceneFileName });
+    const layer = plan?.layers?.[layerIndex];
+    if (!layer || !layer.hasMask) return null;
 
-  const containerHash = plan.containerHash || computeSceneContainerHash(fileOrDirAbs);
-  const maskHash = createHash('sha1').update(`${layer.maskKey || layer.maskPath}:${layer.index}`).digest('hex').slice(0, 10);
-  const cacheBase = cacheDir && containerHash
-    ? join(cacheDir, 'scene-media', `${containerHash}-mask-${maskHash}`)
-    : '';
+    const containerHash = plan.containerHash || computeSceneContainerHash(abs);
+    const maskHash = createHash('sha1').update(`${layer.maskKey || layer.maskPath}:${layer.index}`).digest('hex').slice(0, 10);
+    const cacheBase = cacheDir && containerHash
+      ? join(cacheDir, 'scene-media', `${containerHash}-mask-${maskHash}`)
+      : '';
 
-  if (cacheBase) {
-    for (const ext of IMAGE_EXTS_CACHE_ORDER) {
-      const cand = `${cacheBase}${ext}`;
-      try {
-        const st = await statAsync(cand);
-        if (signal?.aborted) return null;
-        if (st.isFile() && st.size >= 32) {
-          return { kind: 'file', absPath: cand, mime: IMAGE_MIME_BY_EXT[ext] || 'image/png', cached: true };
-        }
-      } catch { /* cache miss */ }
-    }
-  }
-
-  if (signal?.aborted) return null;
-  let texBytes = null;
-  try {
-    if (layer.maskEntry) {
-      texBytes = await readPkgFileEntryAsync(fileOrDirAbs, layer.maskEntry, { signal });
-    } else if (layer.maskAbsPath) {
-      const st = await statAsync(layer.maskAbsPath);
-      if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
-        texBytes = await readFileRangeAsync(layer.maskAbsPath, 0, st.size, { signal });
+    if (cacheBase) {
+      for (const ext of IMAGE_EXTS_CACHE_ORDER) {
+        const cand = `${cacheBase}${ext}`;
+        try {
+          const st = await statAsync(cand);
+          if (sharedSignal?.aborted) return null;
+          if (st.isFile() && st.size >= 32) {
+            return { kind: 'file', absPath: cand, mime: IMAGE_MIME_BY_EXT[ext] || 'image/png', cached: true };
+          }
+        } catch { /* cache miss */ }
       }
     }
-  } catch {
-    return null;
-  }
-  if (signal?.aborted || !texBytes || texBytes.byteLength < 48) return null;
-  const decoded = await extractImageFromTexBytesAsync(texBytes, { signal });
-  if (signal?.aborted || !decoded || !decoded.bytes || decoded.bytes.byteLength < 32) return null;
 
-  if (cacheBase) {
-    const outPath = `${cacheBase}${decoded.ext || '.png'}`;
-    if (await persistBufferAtomicallyAsync(outPath, decoded.bytes)) {
-      return {
-        kind: 'file',
-        absPath: outPath,
-        mime: decoded.mime || 'image/png',
-        width: decoded.width || 0,
-        height: decoded.height || 0,
-        cached: false,
-      };
+    if (sharedSignal?.aborted) return null;
+    let texBytes = null;
+    try {
+      if (layer.maskEntry) {
+        texBytes = await readPkgFileEntryAsync(abs, layer.maskEntry, { signal: sharedSignal });
+      } else if (layer.maskAbsPath) {
+        const st = await statAsync(layer.maskAbsPath);
+        if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
+          texBytes = await readFileRangeAsync(layer.maskAbsPath, 0, st.size, { signal: sharedSignal });
+        }
+      }
+    } catch {
+      return null;
     }
-  }
-  return {
-    kind: 'buffer',
-    bytes: decoded.bytes,
-    mime: decoded.mime || 'image/png',
-    width: decoded.width || 0,
-    height: decoded.height || 0,
-  };
+    if (sharedSignal?.aborted || !texBytes || texBytes.byteLength < 48) return null;
+    const decoded = await extractImageFromTexBytesAsync(texBytes, { signal: sharedSignal });
+    if (sharedSignal?.aborted || !decoded || !decoded.bytes || decoded.bytes.byteLength < 32) return null;
+
+    if (cacheBase) {
+      const outPath = `${cacheBase}${decoded.ext || '.png'}`;
+      if (await persistBufferAtomicallyAsync(outPath, decoded.bytes)) {
+        return {
+          kind: 'file',
+          absPath: outPath,
+          mime: decoded.mime || 'image/png',
+          width: decoded.width || 0,
+          height: decoded.height || 0,
+          cached: false,
+        };
+      }
+    }
+    return {
+      kind: 'buffer',
+      bytes: decoded.bytes,
+      mime: decoded.mime || 'image/png',
+      width: decoded.width || 0,
+      height: decoded.height || 0,
+    };
+  }, signal);
 }
 
 /**
@@ -3663,40 +3916,61 @@ export function inspectSceneAudioSlice(fileOrDirAbs) {
  * PKG/TEXB0004 MP4 entries in 4 MiB chunks directly to disk without stalling the Node event loop.
  */
 export async function extractSceneVideoPayloadAsync(fileOrDirAbs, opts = {}) {
+  const abs = resolve(String(fileOrDirAbs || ''));
   const cacheDir = typeof opts?.cacheDir === 'string' ? opts.cacheDir.trim() : '';
-  const containerHash = cacheDir ? computeSceneContainerHash(fileOrDirAbs) : '';
-  const cachedMp4Path = cacheDir && containerHash
-    ? join(cacheDir, 'scene-media', `${containerHash}.mp4`)
-    : '';
+  const inflightKey = `scene-vid:${abs}|${cacheDir}`;
+  return coalesceInflightAsync(inflightKey, async () => {
+    const containerHash = cacheDir ? computeSceneContainerHash(abs) : '';
+    const cachedMp4Path = cacheDir && containerHash
+      ? join(cacheDir, 'scene-media', `${containerHash}.mp4`)
+      : '';
 
-  if (cachedMp4Path) {
-    try {
-      const st = await statAsync(cachedMp4Path);
-      if (st.isFile() && st.size >= 64) {
-        return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: true };
-      }
-    } catch { /* cache miss */ }
-  }
-
-  const info = inspectSceneContainer(fileOrDirAbs);
-  if (!info.hasVideo || !info.videoSource) return null;
-  const vs = info.videoSource;
-  if (vs.kind === 'loose-mp4') {
-    return { kind: 'file', absPath: vs.absPath, mime: 'video/mp4' };
-  }
-
-  // Fast streaming path when writing to disk cache for uncompressed PKG/TEX MP4 payloads
-  if (cachedMp4Path) {
-    try {
-      if (vs.kind === 'pkg-mp4' && vs.entry) {
-        const head = await readFileRangeAsync(fileOrDirAbs, vs.entry.offset, Math.min(32, vs.entry.length));
-        if (!probeLz4Chain(head)) {
-          const ok = await streamSliceToFileAtomicallyAsync(fileOrDirAbs, vs.entry.offset, vs.entry.length, cachedMp4Path);
-          if (ok) return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
+    if (cachedMp4Path) {
+      try {
+        const st = await statAsync(cachedMp4Path);
+        if (st.isFile() && st.size >= 64) {
+          return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: true };
         }
-      } else if (vs.kind === 'pkg-tex-mp4' && vs.entry) {
-        const head = await readFileRangeAsync(fileOrDirAbs, vs.entry.offset, Math.min(256, vs.entry.length));
-        if (!probeLz4Chain(head)) {
+      } catch { /* cache miss */ }
+    }
+
+    const info = inspectSceneContainer(abs);
+    if (!info.hasVideo || !info.videoSource) return null;
+    const vs = info.videoSource;
+    if (vs.kind === 'loose-mp4') {
+      return { kind: 'file', absPath: vs.absPath, mime: 'video/mp4' };
+    }
+
+    // Fast streaming path when writing to disk cache for uncompressed PKG/TEX MP4 payloads
+    if (cachedMp4Path) {
+      try {
+        if (vs.kind === 'pkg-mp4' && vs.entry) {
+          const head = await readFileRangeAsync(abs, vs.entry.offset, Math.min(32, vs.entry.length));
+          if (!probeLz4Chain(head)) {
+            const ok = await streamSliceToFileAtomicallyAsync(abs, vs.entry.offset, vs.entry.length, cachedMp4Path);
+            if (ok) return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
+          }
+        } else if (vs.kind === 'pkg-tex-mp4' && vs.entry) {
+          const head = await readFileRangeAsync(abs, vs.entry.offset, Math.min(256, vs.entry.length));
+          if (!probeLz4Chain(head)) {
+            const fast = probeTexHeaderFast(head);
+            if (
+              fast
+              && fast.lz4Flag === 0
+              && fast.payloadOffset > 0
+              && fast.byteCount >= 64
+              && fast.mp4MagicRel >= 0
+              && fast.payloadOffset + fast.byteCount <= vs.entry.length
+            ) {
+              const mp4AbsOffset = vs.entry.offset + fast.payloadOffset + fast.mp4MagicRel;
+              const mp4Len = fast.byteCount - fast.mp4MagicRel;
+              const ok = await streamSliceToFileAtomicallyAsync(abs, mp4AbsOffset, mp4Len, cachedMp4Path);
+              if (ok) return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
+            }
+          }
+        } else if (vs.kind === 'loose-tex-mp4' && vs.absPath) {
+          const st = await statAsync(vs.absPath);
+          const head = await readFileRangeAsync(vs.absPath, 0, Math.min(256, st.size));
           const fast = probeTexHeaderFast(head);
           if (
             fast
@@ -3704,55 +3978,38 @@ export async function extractSceneVideoPayloadAsync(fileOrDirAbs, opts = {}) {
             && fast.payloadOffset > 0
             && fast.byteCount >= 64
             && fast.mp4MagicRel >= 0
-            && fast.payloadOffset + fast.byteCount <= vs.entry.length
+            && fast.payloadOffset + fast.byteCount <= st.size
           ) {
-            const mp4AbsOffset = vs.entry.offset + fast.payloadOffset + fast.mp4MagicRel;
+            const mp4AbsOffset = fast.payloadOffset + fast.mp4MagicRel;
             const mp4Len = fast.byteCount - fast.mp4MagicRel;
-            const ok = await streamSliceToFileAtomicallyAsync(fileOrDirAbs, mp4AbsOffset, mp4Len, cachedMp4Path);
+            const ok = await streamSliceToFileAtomicallyAsync(vs.absPath, mp4AbsOffset, mp4Len, cachedMp4Path);
             if (ok) return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
           }
         }
-      } else if (vs.kind === 'loose-tex-mp4' && vs.absPath) {
-        const st = await statAsync(vs.absPath);
-        const head = await readFileRangeAsync(vs.absPath, 0, Math.min(256, st.size));
-        const fast = probeTexHeaderFast(head);
-        if (
-          fast
-          && fast.lz4Flag === 0
-          && fast.payloadOffset > 0
-          && fast.byteCount >= 64
-          && fast.mp4MagicRel >= 0
-          && fast.payloadOffset + fast.byteCount <= st.size
-        ) {
-          const mp4AbsOffset = fast.payloadOffset + fast.mp4MagicRel;
-          const mp4Len = fast.byteCount - fast.mp4MagicRel;
-          const ok = await streamSliceToFileAtomicallyAsync(vs.absPath, mp4AbsOffset, mp4Len, cachedMp4Path);
-          if (ok) return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
-        }
-      }
-    } catch { /* fall through to buffered async extraction */ }
-  }
+      } catch { /* fall through to buffered async extraction */ }
+    }
 
-  let extractedBytes = null;
-  if (vs.kind === 'loose-tex-mp4') {
-    const st = await statAsync(vs.absPath);
-    const raw = await readFileRangeAsync(vs.absPath, 0, st.size);
-    const hit = extractMp4FromTexBytes(raw);
-    extractedBytes = hit ? hit.bytes : null;
-  } else if (vs.kind === 'pkg-mp4') {
-    extractedBytes = await readPkgFileEntryAsync(fileOrDirAbs, vs.entry);
-  } else if (vs.kind === 'pkg-tex-mp4') {
-    const raw = await readPkgFileEntryAsync(fileOrDirAbs, vs.entry);
-    const hit = extractMp4FromTexBytes(raw);
-    extractedBytes = hit ? hit.bytes : null;
-  }
+    let extractedBytes = null;
+    if (vs.kind === 'loose-tex-mp4') {
+      const st = await statAsync(vs.absPath);
+      const raw = await readFileRangeAsync(vs.absPath, 0, st.size);
+      const hit = extractMp4FromTexBytes(raw);
+      extractedBytes = hit ? hit.bytes : null;
+    } else if (vs.kind === 'pkg-mp4') {
+      extractedBytes = await readPkgFileEntryAsync(abs, vs.entry);
+    } else if (vs.kind === 'pkg-tex-mp4') {
+      const raw = await readPkgFileEntryAsync(abs, vs.entry);
+      const hit = extractMp4FromTexBytes(raw);
+      extractedBytes = hit ? hit.bytes : null;
+    }
 
-  if (!extractedBytes || extractedBytes.byteLength < 16) return null;
+    if (!extractedBytes || extractedBytes.byteLength < 16) return null;
 
-  if (cachedMp4Path && await persistBufferAtomicallyAsync(cachedMp4Path, extractedBytes)) {
-    return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
-  }
-  return { kind: 'buffer', bytes: extractedBytes, mime: 'video/mp4' };
+    if (cachedMp4Path && await persistBufferAtomicallyAsync(cachedMp4Path, extractedBytes)) {
+      return { kind: 'file', absPath: cachedMp4Path, mime: 'video/mp4', cached: false };
+    }
+    return { kind: 'buffer', bytes: extractedBytes, mime: 'video/mp4' };
+  }, opts?.signal || null);
 }
 
 /**
@@ -3760,57 +4017,66 @@ export async function extractSceneVideoPayloadAsync(fileOrDirAbs, opts = {}) {
  * (before `inspectSceneContainer`!), then streams uncompressed PKG audio in 4 MiB chunks.
  */
 export async function extractSceneAudioPayloadAsync(fileOrDirAbs, opts = {}) {
+  const abs = resolve(String(fileOrDirAbs || ''));
   const cacheDir = typeof opts?.cacheDir === 'string' ? opts.cacheDir.trim() : '';
-  const containerHash = cacheDir ? computeSceneContainerHash(fileOrDirAbs) : '';
-  if (cacheDir && containerHash) {
-    const baseDir = join(cacheDir, 'scene-media');
-    for (const ext of AUDIO_EXTS_ORDER) {
-      const cand = join(baseDir, `${containerHash}-audio${ext}`);
-      try {
-        const st = await statAsync(cand);
-        if (st.isFile() && st.size > 0) {
-          return { kind: 'file', absPath: cand, mime: AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg', cached: true };
-        }
-      } catch { /* miss */ }
+  const inflightKey = `scene-aud:${abs}|${cacheDir}`;
+  return coalesceInflightAsync(inflightKey, async () => {
+    const containerHash = cacheDir ? computeSceneContainerHash(abs) : '';
+    if (cacheDir && containerHash) {
+      const baseDir = join(cacheDir, 'scene-media');
+      for (const ext of AUDIO_EXTS_ORDER) {
+        const cand = join(baseDir, `${containerHash}-audio${ext}`);
+        try {
+          const st = await statAsync(cand);
+          if (st.isFile() && st.size > 0) {
+            return { kind: 'file', absPath: cand, mime: AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg', cached: true };
+          }
+        } catch { /* miss */ }
+      }
     }
-  }
 
-  const info = inspectSceneContainer(fileOrDirAbs);
-  if (!info.hasAudio) return null;
+    const info = inspectSceneContainer(abs);
+    if (!info.hasAudio) return null;
 
-  if (info.audioAbsPath && existsSync(info.audioAbsPath)) {
-    const ext = extname(info.audioAbsPath).toLowerCase();
-    return { kind: 'file', absPath: info.audioAbsPath, mime: AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg' };
-  }
-  if (info.audioEntry) {
-    const ext = extname(info.audioEntry.path).toLowerCase() || '.mp3';
-    const mime = AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg';
-    const cachedAudioPath = cacheDir && containerHash
-      ? join(cacheDir, 'scene-media', `${containerHash}-audio${ext}`)
-      : '';
-
-    if (cachedAudioPath) {
+    if (info.audioAbsPath) {
       try {
-        const head = await readFileRangeAsync(fileOrDirAbs, info.audioEntry.offset, Math.min(32, info.audioEntry.length));
-        if (!probeLz4Chain(head)) {
-          const ok = await streamSliceToFileAtomicallyAsync(
-            fileOrDirAbs,
-            info.audioEntry.offset,
-            info.audioEntry.length,
-            cachedAudioPath,
-          );
-          if (ok) return { kind: 'file', absPath: cachedAudioPath, mime, cached: false };
+        const st = await statAsync(info.audioAbsPath);
+        if (st.isFile()) {
+          const ext = extname(info.audioAbsPath).toLowerCase();
+          return { kind: 'file', absPath: info.audioAbsPath, mime: AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg' };
         }
       } catch { /* fall through */ }
     }
+    if (info.audioEntry) {
+      const ext = extname(info.audioEntry.path).toLowerCase() || '.mp3';
+      const mime = AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg';
+      const cachedAudioPath = cacheDir && containerHash
+        ? join(cacheDir, 'scene-media', `${containerHash}-audio${ext}`)
+        : '';
 
-    const bytes = await readPkgFileEntryAsync(fileOrDirAbs, info.audioEntry);
-    if (cachedAudioPath && await persistBufferAtomicallyAsync(cachedAudioPath, bytes)) {
-      return { kind: 'file', absPath: cachedAudioPath, mime, cached: false };
+      if (cachedAudioPath) {
+        try {
+          const head = await readFileRangeAsync(abs, info.audioEntry.offset, Math.min(32, info.audioEntry.length));
+          if (!probeLz4Chain(head)) {
+            const ok = await streamSliceToFileAtomicallyAsync(
+              abs,
+              info.audioEntry.offset,
+              info.audioEntry.length,
+              cachedAudioPath,
+            );
+            if (ok) return { kind: 'file', absPath: cachedAudioPath, mime, cached: false };
+          }
+        } catch { /* fall through */ }
+      }
+
+      const bytes = await readPkgFileEntryAsync(abs, info.audioEntry);
+      if (cachedAudioPath && await persistBufferAtomicallyAsync(cachedAudioPath, bytes)) {
+        return { kind: 'file', absPath: cachedAudioPath, mime, cached: false };
+      }
+      return { kind: 'buffer', bytes, mime };
     }
-    return { kind: 'buffer', bytes, mime };
-  }
-  return null;
+    return null;
+  }, opts?.signal || null);
 }
 
 /**

@@ -9,7 +9,6 @@ import {
   DEFAULT_SIDEBAR_REGION_ENTRY,
   SIDEBAR_LIST_STYLES,
   SIDEBAR_TYPOGRAPHY_MODES,
-  resolveSchemeTokens,
 } from '../../shared/schema.mjs';
 
 import {
@@ -24,6 +23,7 @@ import {
 } from '../state.mjs';
 
 import {
+  resolveSchemeTokens,
   resolveSimRegionSurface,
   evaluateRegionFgContrast,
 } from '../optics.mjs';
@@ -53,12 +53,14 @@ export const INSPECTABLE_REGIONS = Object.freeze([
   Object.freeze({ id: 'composer', labelKey: 'region.composer', glyph: '⌨', cat: 'controls' }),
   Object.freeze({ id: 'rightPane', labelKey: 'region.rightPane', glyph: '◨', cat: 'controls' }),
   Object.freeze({ id: 'popover', labelKey: 'region.popover', glyph: '❏', cat: 'controls' }),
+  Object.freeze({ id: 'usageMonitor', labelKey: 'region.usageMonitor', glyph: '⚡', cat: 'plugins' }),
 ]);
 
 const TREE_CATEGORIES = Object.freeze([
   Object.freeze({ id: 'chrome', labelKey: 'region.cat.chrome' }),
   Object.freeze({ id: 'chat', labelKey: 'region.cat.chat' }),
   Object.freeze({ id: 'controls', labelKey: 'region.cat.controls' }),
+  Object.freeze({ id: 'plugins', labelKey: 'region.cat.plugins' }),
 ]);
 
 function getRegionMeta(regionId) {
@@ -157,13 +159,20 @@ export function renderRegionInspectorHtml(regionId = store.selectedRegion) {
   const isZh = curLocale() === 'zh';
 
   const radiusFallback =
-    eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
+    rid === 'usageMonitor'
+      ? eff.cornerStyle === 'sharp' ? 8 : eff.cornerStyle === 'soft' ? 16 : 12
+      : eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
   const fsKey = rid === 'sidebar' ? 'sidebarFontSize' : `regions.${rid}.fontSize`;
   const fsVal = rid === 'sidebar' ? (eff.sidebarFontSize ?? entry.fontSize ?? null) : (entry.fontSize ?? null);
   const fsFallback = eff.globalFontSize ?? (rid === 'sidebar' ? 13 : 14);
   const surfaceFill = surf?.bgCss || surf?.rgba || 'rgba(20, 20, 24, 0.76)';
 
   const contextRows = [];
+  if (rid === 'usageMonitor') {
+    contextRows.push(
+      `<div class="prism-region-notice">ℹ ${esc(tr('region.usageMonitor.hint'))}</div>`,
+    );
+  }
   if (rid === 'topbar') {
     contextRows.push(
       renderSegRow({

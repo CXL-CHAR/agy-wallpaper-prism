@@ -1472,6 +1472,9 @@ button, input, select, textarea {
   aspect-ratio: auto;
   height: 92px;
 }
+.prism-wall-grid[data-density="compact"] .prism-wall-card {
+  contain-intrinsic-size: auto 125px;
+}
 
 .prism-wall-card {
   position: relative;
@@ -1483,7 +1486,8 @@ button, input, select, textarea {
   flex-direction: column;
   cursor: pointer;
   content-visibility: auto;
-  contain-intrinsic-size: 180px 140px;
+  contain-intrinsic-size: auto 156px;
+  contain: layout style;
   box-shadow: inset 0 1px 0 var(--prism-specular-top);
   transition: transform var(--prism-dur-fast) var(--prism-ease-out), border-color var(--prism-dur-fast) ease, box-shadow var(--prism-dur-fast) ease;
 }
@@ -1789,6 +1793,8 @@ button, input, select, textarea {
   overflow: hidden;
   cursor: pointer;
   background: var(--prism-ctl-bg);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 .prism-mini-pick-item.is-picked {
   border-color: var(--prism-accent);

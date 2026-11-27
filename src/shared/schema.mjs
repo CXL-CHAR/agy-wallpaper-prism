@@ -410,7 +410,7 @@ export const ACCENT_PRESETS = Object.freeze({
   mono: Object.freeze({ dark: '#D4D7E0', darkFg: '#0E0F14', light: '#334155', lightFg: '#FFFFFF' }),
 });
 
-/** 12 Independent Glass & Appearance Region IDs (v2.4.0 expanded unified regions schema). */
+/** 13 Independent Glass & Appearance Region IDs (v2.4.0 expanded unified regions schema). */
 export const REGION_IDS = Object.freeze([
   'topbar',
   'wco',
@@ -424,6 +424,7 @@ export const REGION_IDS = Object.freeze([
   'composer',
   'rightPane',
   'popover',
+  'usageMonitor',
 ]);
 
 export const SURFACE_TINT_COMPONENTS = REGION_IDS;
@@ -465,6 +466,7 @@ export const SURFACE_TINT_BOUNDS = Object.freeze({
   composer: Object.freeze({ minOpacity: 0, maxOpacity: 0.98 }),
   rightPane: Object.freeze({ minOpacity: 0, maxOpacity: 0.98 }),
   popover: Object.freeze({ minOpacity: 0.5, maxOpacity: 0.99 }),
+  usageMonitor: Object.freeze({ minOpacity: 0, maxOpacity: 0.99 }),
 });
 
 export const REGION_FONT_SIZE_BOUNDS = Object.freeze({
@@ -480,6 +482,7 @@ export const REGION_FONT_SIZE_BOUNDS = Object.freeze({
   composer: Object.freeze({ min: 10, max: 24 }),
   rightPane: Object.freeze({ min: 10, max: 24 }),
   popover: Object.freeze({ min: 10, max: 24 }),
+  usageMonitor: Object.freeze({ min: 10, max: 24 }),
 });
 
 export const REGION_FIELD_BOUNDS = Object.freeze({
@@ -561,6 +564,7 @@ export const DEFAULT_REGIONS = Object.freeze({
   composer: DEFAULT_REGION_ENTRY,
   rightPane: DEFAULT_REGION_ENTRY,
   popover: DEFAULT_REGION_ENTRY,
+  usageMonitor: DEFAULT_REGION_ENTRY,
 });
 
 export const DEFAULT_SURFACE_TINT_ENTRY = Object.freeze({
@@ -588,6 +592,7 @@ export const DEFAULT_SURFACE_TINTS = Object.freeze({
   composer: DEFAULT_SURFACE_TINT_ENTRY,
   rightPane: DEFAULT_SURFACE_TINT_ENTRY,
   popover: DEFAULT_SURFACE_TINT_ENTRY,
+  usageMonitor: DEFAULT_SURFACE_TINT_ENTRY,
 });
 
 export function createDefaultRegionEntry(id = '') {
@@ -1985,6 +1990,11 @@ export function resolveComponentDefaultAlpha(comp, cfg = DEFAULT_CONFIG, isLight
     const minCtlFloor = contrastFloor ? (light ? 0.44 : 0.32) : 0.18;
     alpha = Math.max(rawCtlA, minCtlFloor * glassFid);
     contrastMin = light ? 0.26 : 0.18;
+  } else if (comp === 'usageMonitor') {
+    const rawUmA = light ? clamp(g * 0.94, 0.62, 0.97) : clamp(g * 0.92, 0.54, 0.96);
+    const minUmFloor = contrastFloor ? (light ? 0.68 : 0.56) : 0.20;
+    alpha = Math.max(rawUmA, minUmFloor * glassFid);
+    contrastMin = light ? 0.42 : 0.34;
   } else {
     alpha = g;
   }
@@ -1992,6 +2002,9 @@ export function resolveComponentDefaultAlpha(comp, cfg = DEFAULT_CONFIG, isLight
   alpha = applyStyleAlphaModifier(alpha, effStyle, light, contrastMin, bounds, comp === 'codeBlock', contrastFloor);
   return Math.round(clamp(alpha, 0, 1) * 1000) / 1000;
 }
+
+const REGION_STANDARD_KEYS = Object.freeze([...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS]);
+const REGION_SIDEBAR_KEYS = Object.freeze([...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS, ...SIDEBAR_REGION_EXTRA_KEYS]);
 
 /** Sanitize and merge a full or partial config object against `base`. */
 export function sanitizeConfig(input = {}, base = DEFAULT_CONFIG) {
@@ -2016,84 +2029,67 @@ export function sanitizeConfig(input = {}, base = DEFAULT_CONFIG) {
     muted = !audioEnabled;
   }
 
-  // Step 1: Hydrate 12-region baseline from `b.regions` (lossless fallback to `b.surfaceTints` for v2.1.0 configs)
+  // Single-pass region hydration + (regionId, propKey)-granular merge + sanitization
   const hasBaseRegions = isPlainObj(b.regions);
-  const baseRegions = {};
-  for (const id of REGION_IDS) {
-    const def = createDefaultRegionEntry(id);
-    if (hasBaseRegions && isPlainObj(b.regions[id])) {
-      baseRegions[id] = sanitizeRegionEntry(id, { ...def, ...b.regions[id] });
-    } else if (isPlainObj(b.surfaceTints) && isPlainObj(b.surfaceTints[id])) {
-      const legacyOpt = {};
-      for (const ok of REGION_OPTICAL_KEYS) {
-        if (hasOwn(b.surfaceTints[id], ok)) legacyOpt[ok] = b.surfaceTints[id][ok];
-      }
-      baseRegions[id] = sanitizeRegionEntry(id, { ...def, ...legacyOpt });
-    } else {
-      baseRegions[id] = def;
-    }
-  }
-
-  // Step 2: (regionId, propKey)-granular merge of `src.surfaceTints` and `src.regions`
+  const hasBaseTints = !hasBaseRegions && isPlainObj(b.surfaceTints);
   const hasSrcRegions = hasOwn(src, 'regions');
   const srcResetFullRegions = hasSrcRegions && src.regions === null;
+  const srcRegionsObj = !srcResetFullRegions && hasSrcRegions && isPlainObj(src.regions) ? src.regions : null;
   const hasSrcTints = hasOwn(src, 'surfaceTints');
   const srcResetAllTints = hasSrcTints && src.surfaceTints === null;
-
-  const workingRegions = {};
-  for (const id of REGION_IDS) {
-    workingRegions[id] = { ...baseRegions[id] };
-  }
-
-  if (srcResetFullRegions) {
-    for (const id of REGION_IDS) {
-      workingRegions[id] = createDefaultRegionEntry(id);
-    }
-  } else if (srcResetAllTints) {
-    // SCENE_PRESETS (`surfaceTints: null`) reset ONLY the 9 optical keys; structural/font/radius/listStyle stay intact!
-    for (const id of REGION_IDS) {
-      workingRegions[id] = stripOpticalFromRegionEntry(workingRegions[id]);
-    }
-  }
-
-  if (!srcResetFullRegions && hasSrcTints && isPlainObj(src.surfaceTints)) {
-    for (const id of REGION_IDS) {
-      if (!hasOwn(src.surfaceTints, id)) continue;
-      const sRaw = src.surfaceTints[id];
-      if (sRaw === null) {
-        workingRegions[id] = stripOpticalFromRegionEntry(workingRegions[id]);
-      } else if (isPlainObj(sRaw)) {
-        for (const ok of REGION_OPTICAL_KEYS) {
-          if (hasOwn(sRaw, ok)) {
-            workingRegions[id][ok] = sRaw[ok];
-          }
-        }
-      }
-    }
-  }
-
-  if (!srcResetFullRegions && hasSrcRegions && isPlainObj(src.regions)) {
-    for (const id of REGION_IDS) {
-      if (!hasOwn(src.regions, id)) continue;
-      const rRaw = src.regions[id];
-      if (rRaw === null) {
-        workingRegions[id] = createDefaultRegionEntry(id);
-      } else if (isPlainObj(rRaw)) {
-        const allowedKeys = id === 'sidebar'
-          ? [...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS, ...SIDEBAR_REGION_EXTRA_KEYS]
-          : [...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS];
-        for (const pk of allowedKeys) {
-          if (hasOwn(rRaw, pk)) {
-            workingRegions[id][pk] = rRaw[pk];
-          }
-        }
-      }
-    }
-  }
+  const srcTintsObj = !srcResetFullRegions && hasSrcTints && isPlainObj(src.surfaceTints) ? src.surfaceTints : null;
 
   const regions = {};
-  for (const id of REGION_IDS) {
-    regions[id] = sanitizeRegionEntry(id, workingRegions[id]);
+  for (let i = 0; i < REGION_IDS.length; i += 1) {
+    const id = REGION_IDS[i];
+    if (srcResetFullRegions) {
+      regions[id] = createDefaultRegionEntry(id);
+      continue;
+    }
+
+    const rRaw = srcRegionsObj && hasOwn(srcRegionsObj, id) ? srcRegionsObj[id] : undefined;
+    if (rRaw === null) {
+      regions[id] = createDefaultRegionEntry(id);
+      continue;
+    }
+
+    let working = createDefaultRegionEntry(id);
+    if (hasBaseRegions && isPlainObj(b.regions[id])) {
+      Object.assign(working, b.regions[id]);
+    } else if (hasBaseTints && isPlainObj(b.surfaceTints[id])) {
+      const bTint = b.surfaceTints[id];
+      for (let oi = 0; oi < REGION_OPTICAL_KEYS.length; oi += 1) {
+        const ok = REGION_OPTICAL_KEYS[oi];
+        if (hasOwn(bTint, ok)) working[ok] = bTint[ok];
+      }
+    }
+
+    if (srcResetAllTints) {
+      // SCENE_PRESETS (`surfaceTints: null`) reset ONLY the 9 optical keys; structural/font/radius/listStyle stay intact!
+      working = stripOpticalFromRegionEntry(working);
+    }
+
+    if (srcTintsObj && hasOwn(srcTintsObj, id)) {
+      const sRaw = srcTintsObj[id];
+      if (sRaw === null) {
+        working = stripOpticalFromRegionEntry(working);
+      } else if (isPlainObj(sRaw)) {
+        for (let oi = 0; oi < REGION_OPTICAL_KEYS.length; oi += 1) {
+          const ok = REGION_OPTICAL_KEYS[oi];
+          if (hasOwn(sRaw, ok)) working[ok] = sRaw[ok];
+        }
+      }
+    }
+
+    if (isPlainObj(rRaw)) {
+      const allowedKeys = id === 'sidebar' ? REGION_SIDEBAR_KEYS : REGION_STANDARD_KEYS;
+      for (let ki = 0; ki < allowedKeys.length; ki += 1) {
+        const pk = allowedKeys[ki];
+        if (hasOwn(rRaw, pk)) working[pk] = rRaw[pk];
+      }
+    }
+
+    regions[id] = sanitizeRegionEntry(id, working);
   }
 
   // Step 3: Bidirectional 4-branch syncs for sidebar legacy aliases & radius pairs
@@ -2220,6 +2216,19 @@ export function sanitizeConfig(input = {}, base = DEFAULT_CONFIG) {
       sidebarListStyle = regions.sidebar.listStyle;
     }
   }
+
+  const baseRegions = {
+    sidebar: {
+      radius: hasBaseRegions && isPlainObj(b.regions.sidebar)
+        ? nullableNum(b.regions.sidebar.radius, REGION_FIELD_BOUNDS.radius.min, REGION_FIELD_BOUNDS.radius.max, REGION_FIELD_BOUNDS.radius.decimals)
+        : null,
+    },
+    rightPane: {
+      radius: hasBaseRegions && isPlainObj(b.regions.rightPane)
+        ? nullableNum(b.regions.rightPane.radius, REGION_FIELD_BOUNDS.radius.min, REGION_FIELD_BOUNDS.radius.max, REGION_FIELD_BOUNDS.radius.decimals)
+        : null,
+    },
+  };
 
   // (v) `leftSidebarRadius` <-> `regions.sidebar.radius` and `rightSidebarRadius` <-> `regions.rightPane.radius`
   const leftSidebarRadius = syncSidebarRadiusPair({

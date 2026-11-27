@@ -21,6 +21,13 @@ import {
   statSync,
   unlinkSync,
 } from 'node:fs';
+import {
+  lstat as lstatAsync,
+  open as openAsync,
+  readFile as readFileAsync,
+  realpath as realpathAsync,
+  stat as statAsync,
+} from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -135,12 +142,49 @@ const MIME_BY_EXT = Object.freeze({
 const SAFE_TOKEN_RE = /^[a-zA-Z0-9_-]{1,120}$/;
 const SCENE_BUFFER_CACHE_MAX_BYTES = 192 * 1024 * 1024;
 const SCENE_BUFFER_CACHE_MAX_ENTRIES = 6;
+const SMALL_FILE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const SMALL_FILE_CACHE_MAX_ENTRIES = 128;
+const SMALL_FILE_CACHE_MAX_SINGLE_BYTES = 512 * 1024;
+const MIME_SNIFF_CACHE_MAX_ENTRIES = 512;
+const REALROOT_CACHE_MAX_ENTRIES = 128;
+const REALROOT_CACHE_TTL_MS = 5_000;
+const REALCAND_CACHE_MAX_ENTRIES = 512;
+const CONTAINER_STAT_CACHE_MAX_ENTRIES = 128;
+const CONTAINER_STAT_CACHE_TTL_MS = 1_000;
+const MANIFEST_CACHE_MAX_ENTRIES = 128;
+const MANIFEST_CACHE_TTL_MS = 3_000;
 const MSE_HEAD_PROBE_BYTES = 65536;
 const MSE_TAIL_PROBE_BYTES = 262144;
 const MSE_MAX_CONCURRENCY = 2;
 const ANIMATABLE_PREVIEW_EXTS = new Set(['.gif', '.webp']);
 const DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES = 1024 * 1024; // 1 MiB bounded 206 chunks
 const MAX_HEADER_RANGE_CAP_BYTES = 4 * 1024 * 1024;
+
+let cachedBuiltinAuroraSvgBuf = null;
+function getBuiltinAuroraSvgBuffer() {
+  if (!cachedBuiltinAuroraSvgBuf) {
+    cachedBuiltinAuroraSvgBuf = Buffer.from(buildBuiltinAuroraSvg(), 'utf8');
+  }
+  return cachedBuiltinAuroraSvgBuf;
+}
+
+function etagMatchesHeader(inmHeader, etag) {
+  if (typeof inmHeader !== 'string' || !inmHeader || !etag) return false;
+  const trimmed = inmHeader.trim();
+  if (trimmed === '*' || trimmed === etag) return true;
+  const normTarget = etag.replace(/^W\//i, '');
+  if (!trimmed.includes(',')) {
+    return trimmed.replace(/^W\//i, '') === normTarget;
+  }
+  const parts = trimmed.split(',');
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i].trim();
+    if (part === '*' || part === etag || part.replace(/^W\//i, '') === normTarget) {
+      return true;
+    }
+  }
+  return false;
+}
 
 let cachedFfmpegResolution = null;
 
@@ -283,26 +327,153 @@ export function mimeForPath(filePath, fallback = 'application/octet-stream') {
   return MIME_BY_EXT[ext] || fallback;
 }
 
-function sniffImageMime(absPath, fallbackMime) {
-  let fd = -1;
+function detectSniffedImageMime(hdr, n, fallbackMime) {
+  if (n >= 12 && hdr[0] === 0x52 && hdr[1] === 0x49 && hdr[2] === 0x46 && hdr[3] === 0x46
+    && hdr[8] === 0x57 && hdr[9] === 0x45 && hdr[10] === 0x42 && hdr[11] === 0x50) {
+    return 'image/webp';
+  }
+  if (n >= 4 && hdr[0] === 0x89 && hdr[1] === 0x50 && hdr[2] === 0x4e && hdr[3] === 0x47) return 'image/png';
+  if (n >= 3 && hdr[0] === 0xff && hdr[1] === 0xd8 && hdr[2] === 0xff) return 'image/jpeg';
+  if (n >= 4 && hdr[0] === 0x47 && hdr[1] === 0x49 && hdr[2] === 0x46 && hdr[3] === 0x38) return 'image/gif';
+  if (n >= 2 && hdr[0] === 0x42 && hdr[1] === 0x4d) return 'image/bmp';
+  return fallbackMime;
+}
+
+const mimeSniffCache = new Map(); // `${absPath}|${size}|${mtimeMs}` -> mime
+
+async function sniffImageMimeAsync(absPath, fallbackMime, st = null) {
+  const cacheKey = st ? `${absPath}|${st.size}|${Math.trunc(st.mtimeMs)}` : '';
+  if (cacheKey && mimeSniffCache.has(cacheKey)) {
+    const hit = mimeSniffCache.get(cacheKey);
+    mimeSniffCache.delete(cacheKey);
+    mimeSniffCache.set(cacheKey, hit);
+    return hit;
+  }
+  let fh = null;
+  let detected = fallbackMime;
   try {
-    fd = openSync(absPath, 'r');
+    fh = await openAsync(absPath, 'r');
     const hdr = Buffer.allocUnsafe(12);
-    const n = readSync(fd, hdr, 0, 12, 0);
-    if (n >= 12 && hdr[0] === 0x52 && hdr[1] === 0x49 && hdr[2] === 0x46 && hdr[3] === 0x46
-      && hdr[8] === 0x57 && hdr[9] === 0x45 && hdr[10] === 0x42 && hdr[11] === 0x50) {
-      return 'image/webp';
-    }
-    if (n >= 4 && hdr[0] === 0x89 && hdr[1] === 0x50 && hdr[2] === 0x4e && hdr[3] === 0x47) return 'image/png';
-    if (n >= 3 && hdr[0] === 0xff && hdr[1] === 0xd8 && hdr[2] === 0xff) return 'image/jpeg';
-    if (n >= 4 && hdr[0] === 0x47 && hdr[1] === 0x49 && hdr[2] === 0x46 && hdr[3] === 0x38) return 'image/gif';
-    if (n >= 2 && hdr[0] === 0x42 && hdr[1] === 0x4d) return 'image/bmp';
+    const { bytesRead } = await fh.read(hdr, 0, 12, 0);
+    detected = detectSniffedImageMime(hdr, bytesRead, fallbackMime);
   } catch { /* ignore */ } finally {
-    if (fd >= 0) {
-      try { closeSync(fd); } catch { /* ignore */ }
+    if (fh) {
+      try { await fh.close(); } catch { /* ignore */ }
     }
   }
-  return fallbackMime;
+  if (cacheKey) {
+    mimeSniffCache.set(cacheKey, detected);
+    while (mimeSniffCache.size > MIME_SNIFF_CACHE_MAX_ENTRIES) {
+      const oldest = mimeSniffCache.keys().next().value;
+      mimeSniffCache.delete(oldest);
+    }
+  }
+  return detected;
+}
+
+const realRootCache = new Map(); // absRoot -> { realRoot, expiresAt }
+const realCandCache = new Map(); // `${candidate}|${dev}:${ino}:${mtimeMs}` -> realCand
+
+async function getCachedRealRootAsync(absRoot) {
+  const key = process.platform === 'win32' ? absRoot.toLowerCase() : absRoot;
+  const now = Date.now();
+  const cached = realRootCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    realRootCache.delete(key);
+    realRootCache.set(key, cached);
+    return cached.realRoot;
+  }
+  const realRoot = typeof realpathAsync.native === 'function'
+    ? await realpathAsync.native(absRoot)
+    : await realpathAsync(absRoot);
+  realRootCache.set(key, { realRoot, expiresAt: now + REALROOT_CACHE_TTL_MS });
+  while (realRootCache.size > REALROOT_CACHE_MAX_ENTRIES) {
+    const oldest = realRootCache.keys().next().value;
+    realRootCache.delete(oldest);
+  }
+  return realRoot;
+}
+
+/**
+ * Strictly resolve a relative request path inside `rootDir` asynchronously, failing closed
+ * on any traversal, null byte, or symlink escaping outside `realpath(rootDir)`.
+ */
+async function resolveWebAssetPathAsync(rootDir, subSegments) {
+  if (!rootDir || !Array.isArray(subSegments) || subSegments.length === 0) {
+    return { status: 404, absPath: null };
+  }
+  const decodedSegs = [];
+  for (const rawSeg of subSegments) {
+    let seg = '';
+    try {
+      seg = decodeURIComponent(rawSeg);
+    } catch {
+      return { status: 403, absPath: null };
+    }
+    if (!seg || seg === '.') continue;
+    if (seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0')) {
+      return { status: 403, absPath: null };
+    }
+    decodedSegs.push(seg);
+  }
+  if (decodedSegs.length === 0) return { status: 404, absPath: null };
+
+  const absRoot = resolve(rootDir);
+  let realRoot;
+  try {
+    realRoot = await getCachedRealRootAsync(absRoot);
+  } catch {
+    return { status: 404, absPath: null };
+  }
+
+  const candidate = resolve(realRoot, ...decodedSegs);
+  const relCheck = relative(
+    process.platform === 'win32' ? realRoot.toLowerCase() : realRoot,
+    process.platform === 'win32' ? candidate.toLowerCase() : candidate,
+  );
+  if (!relCheck || relCheck.startsWith('..') || relCheck.includes(`..${sep}`)) {
+    return { status: 403, absPath: null };
+  }
+
+  let lst;
+  try {
+    lst = await lstatAsync(candidate);
+  } catch {
+    return { status: 404, absPath: null };
+  }
+
+  if (lst.isSymbolicLink()) {
+    return { status: 403, absPath: null };
+  }
+  if (!lst.isFile()) {
+    return { status: 404, absPath: null };
+  }
+
+  try {
+    const rpKey = `${candidate}|${lst.dev}:${lst.ino}:${Math.trunc(lst.mtimeMs)}`;
+    let realCand = realCandCache.get(rpKey);
+    if (realCand) {
+      realCandCache.delete(rpKey);
+      realCandCache.set(rpKey, realCand);
+    } else {
+      realCand = typeof realpathAsync.native === 'function'
+        ? await realpathAsync.native(candidate)
+        : await realpathAsync(candidate);
+      realCandCache.set(rpKey, realCand);
+      while (realCandCache.size > REALCAND_CACHE_MAX_ENTRIES) {
+        const oldest = realCandCache.keys().next().value;
+        realCandCache.delete(oldest);
+      }
+    }
+    const rLow = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+    const cLow = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+    if (cLow !== rLow && !cLow.startsWith(rLow + sep)) {
+      return { status: 403, absPath: null };
+    }
+    return { status: 200, absPath: realCand, stat: lst, relPosix: decodedSegs.join('/') };
+  } catch {
+    return { status: 403, absPath: null };
+  }
 }
 
 function resolveProxyOriginBase(req) {
@@ -1053,8 +1224,97 @@ export async function createMediaServer(opts = {}) {
   const sceneExtractInflight = new Map();
   const sceneVisualPlanCache = new Map();
   const sceneSliceCache = new Map();
+  const smallFileCache = new Map(); // `${absPath}|${size}|${mtimeMs}` -> Buffer
+  const smallFileInflight = new Map(); // key -> Promise<Buffer | null>
+  let smallFileCacheBytes = 0;
+  const containerStatCache = new Map(); // absPath -> { mtimeTag, expiresAt }
+  const manifestCheckCache = new Map(); // projectDir -> { ok, expiresAt }
   const SCENE_FILE_CACHE_MAX_ENTRIES = 96;
-  const SCENE_PLAN_CACHE_MAX_ENTRIES = 96;
+  const SCENE_PLAN_CACHE_MAX_ENTRIES = 64;
+
+  async function getMtimeTagAsync(absPath) {
+    if (!absPath) return '0';
+    const now = Date.now();
+    const cached = containerStatCache.get(absPath);
+    if (cached && cached.expiresAt > now) {
+      return cached.mtimeTag;
+    }
+    let mtimeTag = '0';
+    try {
+      const st = await statAsync(absPath);
+      mtimeTag = String(Math.trunc(st.mtimeMs));
+    } catch { /* ignore */ }
+    containerStatCache.delete(absPath);
+    containerStatCache.set(absPath, { mtimeTag, expiresAt: now + CONTAINER_STAT_CACHE_TTL_MS });
+    while (containerStatCache.size > CONTAINER_STAT_CACHE_MAX_ENTRIES) {
+      const oldest = containerStatCache.keys().next().value;
+      containerStatCache.delete(oldest);
+    }
+    return mtimeTag;
+  }
+
+  async function hasWebWallGLManifestAsync(projectDir) {
+    if (!projectDir) return false;
+    const now = Date.now();
+    const cached = manifestCheckCache.get(projectDir);
+    if (cached && cached.expiresAt > now) {
+      return cached.ok;
+    }
+    let ok = false;
+    for (const name of ['project.json', 'scene.pkg', 'scene.json']) {
+      try {
+        await statAsync(join(projectDir, name));
+        ok = true;
+        break;
+      } catch { /* try next */ }
+    }
+    manifestCheckCache.delete(projectDir);
+    manifestCheckCache.set(projectDir, { ok, expiresAt: now + MANIFEST_CACHE_TTL_MS });
+    while (manifestCheckCache.size > MANIFEST_CACHE_MAX_ENTRIES) {
+      const oldest = manifestCheckCache.keys().next().value;
+      manifestCheckCache.delete(oldest);
+    }
+    return ok;
+  }
+
+  async function readSmallFileCachedAsync(absPath, st) {
+    const cacheKey = `${absPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+    const cached = smallFileCache.get(cacheKey);
+    if (cached) {
+      smallFileCache.delete(cacheKey);
+      smallFileCache.set(cacheKey, cached);
+      return cached;
+    }
+    const flying = smallFileInflight.get(cacheKey);
+    if (flying) return flying;
+
+    const job = readFileAsync(absPath)
+      .then((buf) => {
+        if (!buf || serverClosed) return buf || null;
+        if (buf.byteLength <= SMALL_FILE_CACHE_MAX_SINGLE_BYTES) {
+          while (
+            smallFileCache.size > 0
+            && (
+              smallFileCache.size >= SMALL_FILE_CACHE_MAX_ENTRIES
+              || smallFileCacheBytes + buf.byteLength > SMALL_FILE_CACHE_MAX_BYTES
+            )
+          ) {
+            const [oldestKey, oldestBuf] = smallFileCache.entries().next().value;
+            smallFileCache.delete(oldestKey);
+            smallFileCacheBytes = Math.max(0, smallFileCacheBytes - (oldestBuf?.byteLength || 0));
+          }
+          smallFileCache.set(cacheKey, buf);
+          smallFileCacheBytes += buf.byteLength;
+        }
+        return buf;
+      })
+      .catch(() => null)
+      .finally(() => {
+        smallFileInflight.delete(cacheKey);
+      });
+    smallFileInflight.set(cacheKey, job);
+    return job;
+  }
 
   function getCachedSceneVisualPlan(containerAbs, mtimeTag) {
     const key = `${containerAbs}|${mtimeTag}`;
@@ -1179,21 +1439,26 @@ export async function createMediaServer(opts = {}) {
     });
   }
 
-  function getOrExtractScenePayloadAsync(cacheKey, asyncLoaderFn, { token = '' } = {}) {
+  async function getOrExtractScenePayloadAsync(cacheKey, asyncLoaderFn, { token = '' } = {}) {
     const fileHit = sceneFilePathCache.get(cacheKey);
-    if (fileHit && fileHit.absPath && existsSync(fileHit.absPath)) {
-      sceneFilePathCache.delete(cacheKey);
-      sceneFilePathCache.set(cacheKey, fileHit);
-      return Promise.resolve(fileHit);
+    if (fileHit && fileHit.absPath) {
+      try {
+        await statAsync(fileHit.absPath);
+        sceneFilePathCache.delete(cacheKey);
+        sceneFilePathCache.set(cacheKey, fileHit);
+        return fileHit;
+      } catch {
+        sceneFilePathCache.delete(cacheKey);
+      }
     }
     const hit = scenePayloadCache.get(cacheKey);
     if (hit) {
       scenePayloadCache.delete(cacheKey);
       scenePayloadCache.set(cacheKey, hit);
-      return Promise.resolve(hit);
+      return hit;
     }
     if (token && activeWallpaperToken && token !== activeWallpaperToken) {
-      return Promise.resolve(null);
+      return null;
     }
     if (sceneExtractInflight.has(cacheKey)) {
       return sceneExtractInflight.get(cacheKey);
@@ -1308,7 +1573,7 @@ export async function createMediaServer(opts = {}) {
     };
     if (etag) {
       headers.ETag = etag;
-      if (!req.headers.range && req.headers['if-none-match'] === etag) {
+      if (!req.headers.range && etagMatchesHeader(req.headers['if-none-match'], etag)) {
         res.writeHead(304, headers);
         res.end();
         return;
@@ -1348,7 +1613,7 @@ export async function createMediaServer(opts = {}) {
     else res.end(buf);
   }
 
-  function serveFileWithRange(
+  async function serveFileWithRange(
     req,
     res,
     absPath,
@@ -1363,20 +1628,28 @@ export async function createMediaServer(opts = {}) {
       mimeOverride = '',
       token = '',
       isPreview = false,
+      knownStat = null,
     } = {},
   ) {
-    let st;
-    try {
-      const lst = lstatSync(absPath);
-      if (lst.isSymbolicLink() || !lst.isFile()) {
-        sendJson(req, res, 403, { error: 'Symbolic links and non-files are forbidden' });
+    let st = knownStat;
+    if (!st) {
+      try {
+        const lst = await lstatAsync(absPath);
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            sendJson(req, res, 403, { error: 'Symbolic links and non-files are forbidden' });
+          }
+          return;
+        }
+        st = lst;
+      } catch {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          sendJson(req, res, 404, { error: 'Media file not found' });
+        }
         return;
       }
-      st = statSync(absPath);
-    } catch {
-      sendJson(req, res, 404, { error: 'Media file not found' });
-      return;
     }
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
 
     const isSlice = Number.isInteger(sliceLength) && sliceLength > 0;
     if (isSlice && (!Number.isInteger(sliceOffset) || sliceOffset < 0 || sliceOffset + sliceLength > st.size)) {
@@ -1386,8 +1659,10 @@ export async function createMediaServer(opts = {}) {
 
     const baseMime = mimeOverride || mimeForPath(absPath);
     const mime = !isSlice && baseMime.startsWith('image/')
-      ? sniffImageMime(absPath, baseMime)
+      ? await sniffImageMimeAsync(absPath, baseMime, st)
       : baseMime;
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+
     const ext = extname(absPath).toLowerCase();
     const isMp4Media = mime === 'video/mp4' || ext === '.mp4' || ext === '.m4v' || ext === '.mov';
     const vfsVariant = useMp4Vfs && isMp4Media
@@ -1415,7 +1690,7 @@ export async function createMediaServer(opts = {}) {
     const inm = req.headers['if-none-match'];
     const ims = req.headers['if-modified-since'];
     const imsMs = typeof ims === 'string' && ims.trim() ? Date.parse(ims) : NaN;
-    const notModifiedByEtag = typeof inm === 'string' && inm === etag;
+    const notModifiedByEtag = etagMatchesHeader(inm, etag);
     const notModifiedByDate = Number.isFinite(imsMs) && Math.floor(st.mtimeMs / 1000) <= Math.floor(imsMs / 1000);
     if (!req.headers.range && (notModifiedByEtag || (!inm && notModifiedByDate))) {
       res.writeHead(304, baseHeaders);
@@ -1446,12 +1721,23 @@ export async function createMediaServer(opts = {}) {
       ...(range ? { 'Content-Range': `bytes ${start}-${end}/${totalSize}` } : {}),
     };
 
-    res.writeHead(status, headers);
     if (req.method === 'HEAD' || totalSize === 0) {
+      res.writeHead(status, headers);
       res.end();
       return;
     }
 
+    if (layout.kind === 'plain' && !isSlice && totalSize <= SMALL_FILE_CACHE_MAX_SINGLE_BYTES) {
+      const buf = await readSmallFileCachedAsync(absPath, st);
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      if (buf && buf.byteLength === totalSize) {
+        res.writeHead(status, headers);
+        res.end(range ? buf.subarray(start, end + 1) : buf);
+        return;
+      }
+    }
+
+    res.writeHead(status, headers);
     const baseOff = isSlice ? sliceOffset : 0;
     const stream = layout.kind === 'virtual'
       ? createVirtualSegmentStream(absPath, layout, start, end)
@@ -1466,8 +1752,7 @@ export async function createMediaServer(opts = {}) {
       if (!fsMeta.sceneContainerAbs) {
         return { status: 404, error: 'No scene container for MSE fMP4 stream' };
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const cacheDir = cacheDirGetter() || join(tmpdir(), 'agy-wallpaper-prism-cache');
       const payload = await getOrExtractScenePayloadAsync(
         `vid:${token}:${mtimeTag}:disk`,
@@ -1478,7 +1763,7 @@ export async function createMediaServer(opts = {}) {
         return { status: 404, error: 'Scene embedded video could not be materialized to disk for MSE fMP4' };
       }
       try {
-        const lst = lstatSync(payload.absPath);
+        const lst = await lstatAsync(payload.absPath);
         if (lst.isSymbolicLink() || !lst.isFile()) {
           return { status: 403, error: 'Symbolic links and non-files are forbidden' };
         }
@@ -1492,7 +1777,7 @@ export async function createMediaServer(opts = {}) {
       return { status: 404, error: 'No primary video file for MSE fMP4 stream' };
     }
     try {
-      const lst = lstatSync(fsMeta.primaryAbs);
+      const lst = await lstatAsync(fsMeta.primaryAbs);
       if (lst.isSymbolicLink() || !lst.isFile()) {
         return { status: 403, error: 'Symbolic links and non-files are forbidden' };
       }
@@ -1504,7 +1789,7 @@ export async function createMediaServer(opts = {}) {
 
   let origin = '';
 
-  const server = createServer((req, res) => {
+  const handleRequest = async (req, res) => {
     setCorsHeaders(res);
 
     if (req.method === 'OPTIONS') {
@@ -1544,7 +1829,7 @@ export async function createMediaServer(opts = {}) {
     }
 
     if (parts[0] === 'api' && parts[1] === 'local-assets') {
-      void handleLocalAssetsRequest(req, res, {
+      await handleLocalAssetsRequest(req, res, {
         getAssetsDir: weAssetsDirGetter,
         sendJson,
         serveFileWithRange,
@@ -1563,7 +1848,7 @@ export async function createMediaServer(opts = {}) {
         return;
       }
       const subParts = parts.slice(2);
-      const resolved = resolveWebAssetPath(pkgDir, subParts);
+      const resolved = await resolveWebAssetPathAsync(pkgDir, subParts);
       if (resolved.status === 403) {
         sendJson(req, res, 403, { error: 'Forbidden: path outside webwallgl package' });
         return;
@@ -1576,9 +1861,10 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 403, { error: 'Forbidden: disallowed webwallgl engine file type' });
         return;
       }
-      serveFileWithRange(req, res, resolved.absPath, {
+      await serveFileWithRange(req, res, resolved.absPath, {
         useMp4Vfs: false,
         cacheControl: 'private, max-age=0, must-revalidate',
+        knownStat: resolved.stat,
       });
       return;
     }
@@ -1609,7 +1895,7 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No primary media file for item' });
         return;
       }
-      serveFileWithRange(req, res, fsMeta.primaryAbs, {
+      await serveFileWithRange(req, res, fsMeta.primaryAbs, {
         useMp4Vfs: true,
         sessionKey: `${token}:${parsedUrl.searchParams.get('s') || 'main'}`,
         cacheControl: 'no-store',
@@ -1799,8 +2085,7 @@ export async function createMediaServer(opts = {}) {
 
     if (route === 'preview') {
       if (fsMeta.isBuiltinAurora) {
-        const svg = Buffer.from(buildBuiltinAuroraSvg(), 'utf8');
-        serveBufferWithRange(req, res, svg, 'image/svg+xml', '"builtin-prism-aurora-v1"');
+        serveBufferWithRange(req, res, getBuiltinAuroraSvgBuffer(), 'image/svg+xml', '"builtin-prism-aurora-v1"');
         return;
       }
       if (fsMeta.previewAbs) {
@@ -1809,19 +2094,25 @@ export async function createMediaServer(opts = {}) {
         const previewExt = extname(fsMeta.previewAbs).toLowerCase();
         if (wantStatic && ANIMATABLE_PREVIEW_EXTS.has(previewExt)) {
           const cachedLoc = computeStaticPreviewPath(fsMeta.previewAbs);
-          let cachedStaticReady = false;
+          let cachedStaticStat = null;
           if (cachedLoc) {
             try {
-              cachedStaticReady = existsSync(cachedLoc.outPath) && statSync(cachedLoc.outPath).size > 0;
+              const st = await statAsync(cachedLoc.outPath);
+              if (st.isFile() && st.size > 0) cachedStaticStat = st;
             } catch { /* ignore */ }
           }
-          if (cachedStaticReady && cachedLoc) {
-            serveFileWithRange(req, res, cachedLoc.outPath, { cacheControl: 'public, max-age=86400', token, isPreview: true });
+          if (cachedStaticStat && cachedLoc) {
+            await serveFileWithRange(req, res, cachedLoc.outPath, {
+              cacheControl: 'public, max-age=86400',
+              token,
+              isPreview: true,
+              knownStat: cachedStaticStat,
+            });
             return;
           }
           const cap = resolveFfmpegCapability();
           if (!cap.available || !cap.bin) {
-            serveFileWithRange(req, res, fsMeta.previewAbs, {
+            await serveFileWithRange(req, res, fsMeta.previewAbs, {
               cacheControl: 'public, max-age=3600',
               extraHeaders: { 'X-Prism-Animated-Preview': '1' },
               token,
@@ -1829,50 +2120,37 @@ export async function createMediaServer(opts = {}) {
             });
             return;
           }
-          ensureStaticPreviewThumb(fsMeta.previewAbs)
-            .then((staticAbs) => {
-              if (res.writableEnded || res.destroyed) return;
-              if (staticAbs) {
-                serveFileWithRange(req, res, staticAbs, { cacheControl: 'public, max-age=86400', token, isPreview: true });
-              } else {
-                serveFileWithRange(req, res, fsMeta.previewAbs, {
-                  cacheControl: 'public, max-age=3600',
-                  extraHeaders: { 'X-Prism-Animated-Preview': '1' },
-                  token,
-                  isPreview: true,
-                });
-              }
-            })
-            .catch(() => {
-              if (!res.writableEnded && !res.destroyed) {
-                serveFileWithRange(req, res, fsMeta.previewAbs, {
-                  cacheControl: 'public, max-age=3600',
-                  extraHeaders: { 'X-Prism-Animated-Preview': '1' },
-                  token,
-                  isPreview: true,
-                });
-              }
+          const staticAbs = await ensureStaticPreviewThumb(fsMeta.previewAbs).catch(() => null);
+          if (res.writableEnded || res.destroyed) return;
+          if (staticAbs) {
+            await serveFileWithRange(req, res, staticAbs, { cacheControl: 'public, max-age=86400', token, isPreview: true });
+          } else {
+            await serveFileWithRange(req, res, fsMeta.previewAbs, {
+              cacheControl: 'public, max-age=3600',
+              extraHeaders: { 'X-Prism-Animated-Preview': '1' },
+              token,
+              isPreview: true,
             });
+          }
           return;
         }
-        serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+        await serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
         return;
       }
       if (entry.kind === 'video' && fsMeta.primaryAbs) {
-        ensureVideoThumb(fsMeta.primaryAbs, entry.durationSec)
-          .then((thumbAbs) => {
-            if (res.writableEnded || res.destroyed) return;
-            if (!thumbAbs) {
-              sendJson(req, res, 404, { error: 'No preview image available' });
-              return;
-            }
-            serveFileWithRange(req, res, thumbAbs, { cacheControl: 'public, max-age=86400', token, isPreview: true });
-          })
-          .catch(() => {
-            if (!res.writableEnded && !res.destroyed) {
-              sendJson(req, res, 500, { error: 'Video thumbnail generation failed' });
-            }
-          });
+        try {
+          const thumbAbs = await ensureVideoThumb(fsMeta.primaryAbs, entry.durationSec);
+          if (res.writableEnded || res.destroyed) return;
+          if (!thumbAbs) {
+            sendJson(req, res, 404, { error: 'No preview image available' });
+            return;
+          }
+          await serveFileWithRange(req, res, thumbAbs, { cacheControl: 'public, max-age=86400', token, isPreview: true });
+        } catch {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(req, res, 500, { error: 'Video thumbnail generation failed' });
+          }
+        }
         return;
       }
       sendJson(req, res, 404, { error: 'No preview image available' });
@@ -1899,7 +2177,7 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'Slide index out of bounds' });
         return;
       }
-      serveFileWithRange(req, res, slides[idx], { cacheControl: 'public, max-age=600', token });
+      await serveFileWithRange(req, res, slides[idx], { cacheControl: 'public, max-age=600', token });
       return;
     }
 
@@ -1908,7 +2186,7 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No loose audio file' });
         return;
       }
-      serveFileWithRange(req, res, fsMeta.looseAudioAbs, {
+      await serveFileWithRange(req, res, fsMeta.looseAudioAbs, {
         cacheControl: 'no-store',
         token,
       });
@@ -1924,11 +2202,10 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const fastSlice = getCachedSceneSlice(fsMeta.sceneContainerAbs, mtimeTag, 'vid');
       if (fastSlice && (fastSlice.kind === 'file' || fastSlice.kind === 'slice')) {
-        serveFileWithRange(req, res, fastSlice.absPath, {
+        await serveFileWithRange(req, res, fastSlice.absPath, {
           useMp4Vfs: true,
           sessionKey: `scene-vid:${token}`,
           cacheControl: 'no-store',
@@ -1941,43 +2218,42 @@ export async function createMediaServer(opts = {}) {
         return;
       }
       const cacheDir = cacheDirGetter();
-      getOrExtractScenePayloadAsync(
-        `vid:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
-        () => extractSceneVideoPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }),
-        { token },
-      )
-        .then((payload) => {
-          if (res.writableEnded || res.destroyed) return;
-          if (activeWallpaperToken && token !== activeWallpaperToken) {
-            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene video request' });
-            return;
-          }
-          if (!payload) {
-            sendJson(req, res, 404, { error: 'No embedded video inside scene container' });
-            return;
-          }
-          if (payload.kind === 'file' && payload.absPath) {
-            serveFileWithRange(req, res, payload.absPath, {
-              useMp4Vfs: true,
-              sessionKey: `scene-vid:${token}`,
-              cacheControl: 'no-store',
-              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
-              token,
-            });
-          } else if (payload.kind === 'buffer' && payload.bytes) {
-            serveBufferWithRange(req, res, payload.bytes, payload.mime || 'video/mp4', `"sv-${token}-${mtimeTag}"`, {
-              cacheControl: 'no-store',
-              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
-            });
-          } else {
-            sendJson(req, res, 404, { error: 'Empty scene video payload' });
-          }
-        })
-        .catch(() => {
-          if (!res.writableEnded && !res.destroyed) {
-            sendJson(req, res, 500, { error: 'Scene video extraction failed' });
-          }
-        });
+      try {
+        const payload = await getOrExtractScenePayloadAsync(
+          `vid:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
+          () => extractSceneVideoPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }),
+          { token },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene video request' });
+          return;
+        }
+        if (!payload) {
+          sendJson(req, res, 404, { error: 'No embedded video inside scene container' });
+          return;
+        }
+        if (payload.kind === 'file' && payload.absPath) {
+          await serveFileWithRange(req, res, payload.absPath, {
+            useMp4Vfs: true,
+            sessionKey: `scene-vid:${token}`,
+            cacheControl: 'no-store',
+            maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+            token,
+          });
+        } else if (payload.kind === 'buffer' && payload.bytes) {
+          serveBufferWithRange(req, res, payload.bytes, payload.mime || 'video/mp4', `"sv-${token}-${mtimeTag}"`, {
+            cacheControl: 'no-store',
+            maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+          });
+        } else {
+          sendJson(req, res, 404, { error: 'Empty scene video payload' });
+        }
+      } catch {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(req, res, 500, { error: 'Scene video extraction failed' });
+        }
+      }
       return;
     }
 
@@ -1986,19 +2262,19 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const cacheDir = cacheDirGetter();
-      const payload = getCachedSceneBuffer(
+      const payload = await getOrExtractScenePayloadAsync(
         `img:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
-        () => extractSceneImagePayload(fsMeta.sceneContainerAbs, { cacheDir }),
+        () => Promise.resolve(extractSceneImagePayload(fsMeta.sceneContainerAbs, { cacheDir })),
       );
+      if (res.writableEnded || res.destroyed) return;
       if (!payload) {
         sendJson(req, res, 404, { error: 'No static image texture inside scene container' });
         return;
       }
       if (payload.kind === 'file' && payload.absPath) {
-        serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400' });
+        await serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400' });
       } else if (payload.kind === 'buffer' && payload.bytes) {
         serveBufferWithRange(req, res, payload.bytes, payload.mime || 'image/png', `"si-${token}-${mtimeTag}"`);
       } else {
@@ -2016,11 +2292,10 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const fastSlice = getCachedSceneSlice(fsMeta.sceneContainerAbs, mtimeTag, 'aud');
       if (fastSlice && (fastSlice.kind === 'file' || fastSlice.kind === 'slice')) {
-        serveFileWithRange(req, res, fastSlice.absPath, {
+        await serveFileWithRange(req, res, fastSlice.absPath, {
           cacheControl: 'no-store',
           maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
           sliceOffset: fastSlice.kind === 'slice' ? fastSlice.offset : 0,
@@ -2031,41 +2306,40 @@ export async function createMediaServer(opts = {}) {
         return;
       }
       const cacheDir = cacheDirGetter();
-      getOrExtractScenePayloadAsync(
-        `aud:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
-        () => extractSceneAudioPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }),
-        { token },
-      )
-        .then((payload) => {
-          if (res.writableEnded || res.destroyed) return;
-          if (activeWallpaperToken && token !== activeWallpaperToken) {
-            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene audio request' });
-            return;
-          }
-          if (!payload) {
-            sendJson(req, res, 404, { error: 'No embedded audio inside scene container' });
-            return;
-          }
-          if (payload.kind === 'file' && payload.absPath) {
-            serveFileWithRange(req, res, payload.absPath, {
-              cacheControl: 'no-store',
-              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
-              token,
-            });
-          } else if (payload.kind === 'buffer' && payload.bytes) {
-            serveBufferWithRange(req, res, payload.bytes, payload.mime || 'audio/mpeg', `"sa-${token}-${mtimeTag}"`, {
-              cacheControl: 'no-store',
-              maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
-            });
-          } else {
-            sendJson(req, res, 404, { error: 'Empty scene audio payload' });
-          }
-        })
-        .catch(() => {
-          if (!res.writableEnded && !res.destroyed) {
-            sendJson(req, res, 500, { error: 'Scene audio extraction failed' });
-          }
-        });
+      try {
+        const payload = await getOrExtractScenePayloadAsync(
+          `aud:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
+          () => extractSceneAudioPayloadAsync(fsMeta.sceneContainerAbs, { cacheDir }),
+          { token },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene audio request' });
+          return;
+        }
+        if (!payload) {
+          sendJson(req, res, 404, { error: 'No embedded audio inside scene container' });
+          return;
+        }
+        if (payload.kind === 'file' && payload.absPath) {
+          await serveFileWithRange(req, res, payload.absPath, {
+            cacheControl: 'no-store',
+            maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+            token,
+          });
+        } else if (payload.kind === 'buffer' && payload.bytes) {
+          serveBufferWithRange(req, res, payload.bytes, payload.mime || 'audio/mpeg', `"sa-${token}-${mtimeTag}"`, {
+            cacheControl: 'no-store',
+            maxOpenEndedRangeBytes: DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES,
+          });
+        } else {
+          sendJson(req, res, 404, { error: 'Empty scene audio payload' });
+        }
+      } catch {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(req, res, 500, { error: 'Scene audio extraction failed' });
+        }
+      }
       return;
     }
 
@@ -2081,62 +2355,60 @@ export async function createMediaServer(opts = {}) {
       }
       if (!fsMeta.sceneContainerAbs) {
         if (layerIdx === 0 && fsMeta.previewAbs) {
-          serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+          await serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
           return;
         }
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const cacheDir = cacheDirGetter();
       const plan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, mtimeTag);
-      getOrExtractScenePayloadAsync(
-        `bg:${token}:${mtimeTag}:${layerIdx}:${cacheDir ? 'disk' : 'mem'}`,
-        (signal) => extractSceneBackgroundImageAsync(fsMeta.sceneContainerAbs, {
-          cacheDir,
-          layerIndex: layerIdx,
-          plan,
-          signal,
-        }),
-        { token },
-      )
-        .then((payload) => {
-          if (res.writableEnded || res.destroyed) return;
-          if (activeWallpaperToken && token !== activeWallpaperToken) {
-            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
-            return;
-          }
-          if (payload && payload.kind === 'file' && payload.absPath) {
-            serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
-            return;
-          }
-          if (payload && payload.kind === 'buffer' && payload.bytes) {
-            serveBufferWithRange(
-              req,
-              res,
-              payload.bytes,
-              payload.mime || 'image/png',
-              `"sbg-${token}-${mtimeTag}-${layerIdx}"`,
-            );
-            return;
-          }
-          if (layerIdx === 0 && fsMeta.previewAbs) {
-            serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
-            return;
-          }
-          sendJson(req, res, 404, { error: 'No scene background artwork available' });
-        })
-        .catch(() => {
-          if (res.writableEnded || res.destroyed) return;
-          if (activeWallpaperToken && token !== activeWallpaperToken) {
-            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
-          } else if (layerIdx === 0 && fsMeta.previewAbs) {
-            serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
-          } else {
-            sendJson(req, res, 500, { error: 'Scene background extraction failed' });
-          }
-        });
+      try {
+        const payload = await getOrExtractScenePayloadAsync(
+          `bg:${token}:${mtimeTag}:${layerIdx}:${cacheDir ? 'disk' : 'mem'}`,
+          (signal) => extractSceneBackgroundImageAsync(fsMeta.sceneContainerAbs, {
+            cacheDir,
+            layerIndex: layerIdx,
+            plan,
+            signal,
+          }),
+          { token },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+          return;
+        }
+        if (payload && payload.kind === 'file' && payload.absPath) {
+          await serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
+          return;
+        }
+        if (payload && payload.kind === 'buffer' && payload.bytes) {
+          serveBufferWithRange(
+            req,
+            res,
+            payload.bytes,
+            payload.mime || 'image/png',
+            `"sbg-${token}-${mtimeTag}-${layerIdx}"`,
+          );
+          return;
+        }
+        if (layerIdx === 0 && fsMeta.previewAbs) {
+          await serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+          return;
+        }
+        sendJson(req, res, 404, { error: 'No scene background artwork available' });
+      } catch {
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+        } else if (layerIdx === 0 && fsMeta.previewAbs) {
+          await serveFileWithRange(req, res, fsMeta.previewAbs, { cacheControl: 'public, max-age=3600', token, isPreview: true });
+        } else {
+          sendJson(req, res, 500, { error: 'Scene background extraction failed' });
+        }
+      }
       return;
     }
 
@@ -2154,41 +2426,39 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const plan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, mtimeTag);
-      getOrExtractScenePayloadAsync(
-        `mesh:${token}:${mtimeTag}:${layerIdx}`,
-        (signal) => extractScenePuppetMeshAsync(fsMeta.sceneContainerAbs, { layerIndex: layerIdx, plan, signal }),
-        { token },
-      )
-        .then((payload) => {
-          if (res.writableEnded || res.destroyed) return;
+      try {
+        const payload = await getOrExtractScenePayloadAsync(
+          `mesh:${token}:${mtimeTag}:${layerIdx}`,
+          (signal) => extractScenePuppetMeshAsync(fsMeta.sceneContainerAbs, { layerIndex: layerIdx, plan, signal }),
+          { token },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+          return;
+        }
+        if (payload && payload.bytes) {
+          serveBufferWithRange(
+            req,
+            res,
+            payload.bytes,
+            'application/octet-stream',
+            `"smesh-${token}-${mtimeTag}-${layerIdx}"`,
+          );
+          return;
+        }
+        sendJson(req, res, 404, { error: 'No puppet mesh available for layer' });
+      } catch {
+        if (!res.writableEnded && !res.destroyed) {
           if (activeWallpaperToken && token !== activeWallpaperToken) {
             sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
-            return;
+          } else {
+            sendJson(req, res, 500, { error: 'Scene mesh extraction failed' });
           }
-          if (payload && payload.bytes) {
-            serveBufferWithRange(
-              req,
-              res,
-              payload.bytes,
-              'application/octet-stream',
-              `"smesh-${token}-${mtimeTag}-${layerIdx}"`,
-            );
-            return;
-          }
-          sendJson(req, res, 404, { error: 'No puppet mesh available for layer' });
-        })
-        .catch(() => {
-          if (!res.writableEnded && !res.destroyed) {
-            if (activeWallpaperToken && token !== activeWallpaperToken) {
-              sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
-            } else {
-              sendJson(req, res, 500, { error: 'Scene mesh extraction failed' });
-            }
-          }
-        });
+        }
+      }
       return;
     }
 
@@ -2206,46 +2476,44 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
-      let mtimeTag = '0';
-      try { mtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+      const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const cacheDir = cacheDirGetter();
       const plan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, mtimeTag);
-      getOrExtractScenePayloadAsync(
-        `mask:${token}:${mtimeTag}:${layerIdx}:${cacheDir ? 'disk' : 'mem'}`,
-        (signal) => extractSceneLayerMaskAsync(fsMeta.sceneContainerAbs, { cacheDir, layerIndex: layerIdx, plan, signal }),
-        { token },
-      )
-        .then((payload) => {
-          if (res.writableEnded || res.destroyed) return;
+      try {
+        const payload = await getOrExtractScenePayloadAsync(
+          `mask:${token}:${mtimeTag}:${layerIdx}:${cacheDir ? 'disk' : 'mem'}`,
+          (signal) => extractSceneLayerMaskAsync(fsMeta.sceneContainerAbs, { cacheDir, layerIndex: layerIdx, plan, signal }),
+          { token },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
+          return;
+        }
+        if (payload && payload.kind === 'file' && payload.absPath) {
+          await serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
+          return;
+        }
+        if (payload && payload.kind === 'buffer' && payload.bytes) {
+          serveBufferWithRange(
+            req,
+            res,
+            payload.bytes,
+            payload.mime || 'image/png',
+            `"smask-${token}-${mtimeTag}-${layerIdx}"`,
+          );
+          return;
+        }
+        sendJson(req, res, 404, { error: 'No opacity mask available for layer' });
+      } catch {
+        if (!res.writableEnded && !res.destroyed) {
           if (activeWallpaperToken && token !== activeWallpaperToken) {
             sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
-            return;
+          } else {
+            sendJson(req, res, 500, { error: 'Scene mask extraction failed' });
           }
-          if (payload && payload.kind === 'file' && payload.absPath) {
-            serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
-            return;
-          }
-          if (payload && payload.kind === 'buffer' && payload.bytes) {
-            serveBufferWithRange(
-              req,
-              res,
-              payload.bytes,
-              payload.mime || 'image/png',
-              `"smask-${token}-${mtimeTag}-${layerIdx}"`,
-            );
-            return;
-          }
-          sendJson(req, res, 404, { error: 'No opacity mask available for layer' });
-        })
-        .catch(() => {
-          if (!res.writableEnded && !res.destroyed) {
-            if (activeWallpaperToken && token !== activeWallpaperToken) {
-              sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene extraction' });
-            } else {
-              sendJson(req, res, 500, { error: 'Scene mask extraction failed' });
-            }
-          }
-        });
+        }
+      }
       return;
     }
 
@@ -2286,12 +2554,7 @@ export async function createMediaServer(opts = {}) {
       const encToken = encodeURIComponent(token);
       const pkgDir = resolveWebWallGLPkgDir();
       const hasWebWallGLManifest = Boolean(
-        fsMeta.projectDir
-        && (
-          existsSync(join(fsMeta.projectDir, 'project.json'))
-          || existsSync(join(fsMeta.projectDir, 'scene.pkg'))
-          || existsSync(join(fsMeta.projectDir, 'scene.json'))
-        ),
+        !fsMeta.isBuiltinAurora && pkgDir && await hasWebWallGLManifestAsync(fsMeta.projectDir),
       );
       const canUseWebWallGL = Boolean(!fsMeta.isBuiltinAurora && hasWebWallGLManifest && pkgDir);
       const relThumbUrl = entry.thumbUrl ? `../preview/${encToken}` : '';
@@ -2332,7 +2595,7 @@ export async function createMediaServer(opts = {}) {
       let visualPlan = null;
       let sceneMtimeTag = '0';
       if (fsMeta.sceneContainerAbs && !fsMeta.isBuiltinAurora && !fsMeta.hasSceneVideo) {
-        try { sceneMtimeTag = String(Math.trunc(statSync(fsMeta.sceneContainerAbs).mtimeMs)); } catch { /* ignore */ }
+        sceneMtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
         visualPlan = getCachedSceneVisualPlan(fsMeta.sceneContainerAbs, sceneMtimeTag);
       }
       const needsLayeredStage = Boolean(
@@ -2455,7 +2718,7 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'Missing scene asset path' });
         return;
       }
-      const resolved = resolveWebAssetPath(fsMeta.projectDir, subParts);
+      const resolved = await resolveWebAssetPathAsync(fsMeta.projectDir, subParts);
       if (resolved.status === 403) {
         sendJson(req, res, 403, { error: 'Forbidden: path outside wallpaper directory' });
         return;
@@ -2464,10 +2727,11 @@ export async function createMediaServer(opts = {}) {
         sendJson(req, res, 404, { error: 'Scene asset not found' });
         return;
       }
-      serveFileWithRange(req, res, resolved.absPath, {
+      await serveFileWithRange(req, res, resolved.absPath, {
         useMp4Vfs: false,
         cacheControl: 'private, max-age=0, must-revalidate',
         token,
+        knownStat: resolved.stat,
       });
       return;
     }
@@ -2482,7 +2746,7 @@ export async function createMediaServer(opts = {}) {
         ? subParts
         : (fsMeta.webEntryRel ? fsMeta.webEntryRel.split('/') : ['index.html']);
 
-      const resolved = resolveWebAssetPath(fsMeta.projectDir, effectiveSub);
+      const resolved = await resolveWebAssetPathAsync(fsMeta.projectDir, effectiveSub);
       if (resolved.status === 403) {
         sendJson(req, res, 403, { error: 'Forbidden: path outside wallpaper directory' });
         return;
@@ -2496,11 +2760,12 @@ export async function createMediaServer(opts = {}) {
       if (route === 'web' && (ext === '.html' || ext === '.htm')) {
         let rawHtml = '';
         try {
-          rawHtml = readFileSync(resolved.absPath, 'utf8');
+          rawHtml = await readFileAsync(resolved.absPath, 'utf8');
         } catch {
           sendJson(req, res, 500, { error: 'Failed to read HTML entry' });
           return;
         }
+        if (res.writableEnded || res.destroyed) return;
         const ctx = runtimeContextGetter(entry) || {};
         const cfg = ctx.config || {};
         const seedProps = ctx.wireProps || entry.wireProps || {};
@@ -2526,10 +2791,11 @@ export async function createMediaServer(opts = {}) {
         return;
       }
 
-      serveFileWithRange(req, res, resolved.absPath, {
+      await serveFileWithRange(req, res, resolved.absPath, {
         useMp4Vfs: true,
         sessionKey: `web:${token}:${resolved.relPosix}`,
         token,
+        knownStat: resolved.stat,
       });
       return;
     }
@@ -2549,6 +2815,14 @@ export async function createMediaServer(opts = {}) {
     }
 
     sendJson(req, res, 404, { error: 'Route not found' });
+  };
+
+  const server = createServer((req, res) => {
+    void handleRequest(req, res).catch(() => {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        sendJson(req, res, 500, { error: 'Internal media server error' });
+      }
+    });
   });
 
   server.on('connection', (sock) => {
@@ -2857,7 +3131,13 @@ export async function createMediaServer(opts = {}) {
     sceneFilePathCache.clear();
     sceneExtractInflight.clear();
     sceneVisualPlanCache.clear();
+    sceneSliceCache.clear();
+    smallFileCache.clear();
+    smallFileInflight.clear();
+    containerStatCache.clear();
+    manifestCheckCache.clear();
     sceneCacheBytes = 0;
+    smallFileCacheBytes = 0;
     vfsKit.clear();
     await new Promise((resolveClose) => {
       try {

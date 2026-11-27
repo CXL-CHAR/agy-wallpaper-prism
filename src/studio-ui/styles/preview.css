@@ -654,6 +654,54 @@
   font-family: var(--sim-popover-font-family, inherit);
 }
 
+/* Simulated Usage & Speed Monitor Capsule & Floating Panel */
+.mini-um-pill {
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 6.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  border-radius: var(--sim-usage-monitor-radius, var(--sim-r-usage-monitor, var(--sim-r-card, 6px)));
+  border: var(--sim-usage-monitor-border, var(--sim-border, 1px solid rgba(255, 255, 255, 0.14)));
+  border-width: var(--sim-usage-monitor-bw-top, 1px) var(--sim-usage-monitor-bw-right, 1px) var(--sim-usage-monitor-bw-bottom, 1px) var(--sim-usage-monitor-bw-left, 1px);
+  background-color: var(--sim-usage-monitor-bg, var(--sim-popover-bg, rgba(22, 22, 28, 0.88)));
+  background-image: var(--sim-usage-monitor-sheen, var(--prism-sheen));
+  backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  -webkit-backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  box-shadow: var(--sim-usage-monitor-shadow, var(--prism-shadow-popover));
+  color: var(--sim-usage-monitor-fg, var(--prism-fg));
+  font-family: var(--sim-usage-monitor-font-family, inherit);
+  transition: border-radius 140ms var(--prism-ease-out), background-color 120ms linear;
+}
+.mini-um-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--prism-ok);
+}
+.mini-um-txt {
+  line-height: 1;
+}
+.mini-um-panel {
+  border-radius: var(--sim-usage-monitor-radius, var(--sim-r-usage-monitor, var(--sim-r-card, 8px)));
+  background-color: var(--sim-usage-monitor-bg, var(--sim-popover-bg, rgba(22, 22, 28, 0.88)));
+  background-image: var(--sim-usage-monitor-sheen, var(--prism-sheen));
+  backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  -webkit-backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  border: var(--sim-usage-monitor-border, var(--sim-border, 1px solid rgba(255, 255, 255, 0.14)));
+  border-width: var(--sim-usage-monitor-bw-top, 1px) var(--sim-usage-monitor-bw-right, 1px) var(--sim-usage-monitor-bw-bottom, 1px) var(--sim-usage-monitor-bw-left, 1px);
+  box-shadow: var(--sim-usage-monitor-shadow, var(--prism-shadow-popover));
+  color: var(--sim-usage-monitor-fg, var(--prism-fg));
+  font-family: var(--sim-usage-monitor-font-family, inherit);
+}
+
 /* Layer 6: Skin Disabled Native Overlay (strictly z-index: 6 < .mini-hud-badges z-index: 8) */
 .mini-disabled-overlay {
   display: none;
@@ -778,6 +826,8 @@
 #prism-mini-stage[data-skin-enabled="false"] .mini-aux-tabs,
 #prism-mini-stage[data-skin-enabled="false"] .mini-standalone-card,
 #prism-mini-stage[data-skin-enabled="false"] .mini-popover,
+#prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+#prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 .prism-mini-stage[data-skin-enabled="false"] .mini-island,
 .prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 .prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
@@ -792,6 +842,8 @@
 .prism-mini-stage[data-skin-enabled="false"] .mini-aux-tabs,
 .prism-mini-stage[data-skin-enabled="false"] .mini-standalone-card,
 .prism-mini-stage[data-skin-enabled="false"] .mini-popover,
+.prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+.prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-island,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-topbar-pill,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill,
@@ -805,7 +857,9 @@
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-ctl-seg,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-aux-tabs,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-standalone-card,
-#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-popover {
+#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-popover,
+#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-pill,
+#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-panel {
   border-radius: 0 !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
@@ -817,16 +871,23 @@ html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-topbar-pill,
-html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill {
+html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-panel {
   background-color: #131316 !important;
   border-color: rgba(255, 255, 255, 0.08) !important;
+  color: #E2E8F0 !important;
 }
 
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-center,
@@ -840,16 +901,23 @@ html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .min
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-topbar-pill,
-html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill {
+html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-panel {
   background-color: #F3F4F6 !important;
   border-color: rgba(15, 23, 42, 0.08) !important;
+  color: #0F172A !important;
 }
 
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-center,

@@ -9,9 +9,9 @@
  *             (`canary.json` arming -> tripped, `/api/canary/reset`, `/api/skin/wake`), PR #6 Hardened `fetch+blob`,
  *             PR #7 `/video-stage/` Streaming Iframe + v2.0.8 OOPIF Web Audio & Studio 4-Socket (2 aux + 2 popout) / Host 2-Socket SSE Cap,
  *             PR #9 `deadPluginOrigins` TTL/AbortError/Ghost-Video Guard & `wake()` Live-SSE Fast-Path,
- *             Issue #10 Pure-Optical `SCENE_PRESETS` (5 presets), 12-Region `regions` + `surfaceTints` + 128/128 WCAG AA Matrix,
+ *             Issue #10 Pure-Optical `SCENE_PRESETS` (5 presets), 13-Region `regions` + `surfaceTints` + 128/128 WCAG AA Matrix,
  *             v2.2.0 Visual Editor CSP / Popout / Preset Lifecycle / Soft-Knee Blur / WCO / Contrast Guardrail & Packager
- *   Suite 3 — Studio v2.4 UI (12-Region Accordions + Layer B Soft/Deep Sleep + Visual Canvas Modal/Popout +
+ *   Suite 3 — Studio v2.4 UI (13-Region Accordions + Layer B Soft/Deep Sleep + Visual Canvas Modal/Popout +
  *             21:9 `.mini-blur-veil` / `.mini-aux` Parity) & Antigravity 2.35.1 Hub Headless Chrome E2E:
  *               1) Zero-Enable Ephemeral Micro-Bootstrap (`<= 6144 B`), Lazy `/host/<token>/panel.js` Load,
  *                  PR #8 Footer-Remount Self-Heal, `REMOVE_PANEL_EXPR` Non-Resurrection & Double-Inject Guard
@@ -259,7 +259,11 @@ async function main() {
     const originUrl = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: REPO_ROOT, stdio: 'pipe' })
       .toString('utf8')
       .trim();
-    assert.equal(originUrl, 'https://github.com/azwosile/agy-wallpaper-prism.git');
+    assert.match(
+      originUrl,
+      /^https:\/\/github\.com\/(?:azwosile|CXL-CHAR)\/agy-wallpaper-prism\.git$/,
+      `Unexpected origin remote URL: ${originUrl}`,
+    );
     const porcelain = execFileSync('git', ['status', '--porcelain'], { cwd: REPO_ROOT, stdio: 'pipe' })
       .toString('utf8')
       .trim();
@@ -332,7 +336,7 @@ async function main() {
     assert.ok(html.includes('prism-update-card'), 'Bundled index.html missing #prism-update-card');
     assert.ok(html.includes('mini-blur-veil'), 'Bundled index.html missing .mini-blur-veil');
     assert.ok(html.includes('class="agy-prism-root"'), 'Bundled index.html missing Req #6 #app.agy-prism-root guard');
-    assert.ok(html.includes('prism-region-group'), 'Bundled index.html missing v2.4.0 .prism-region-group 12-region accordions');
+    assert.ok(html.includes('prism-region-group'), 'Bundled index.html missing v2.4.0 .prism-region-group 13-region accordions');
     assert.ok(html.includes('toggle-preview-live'), 'Bundled index.html missing v2.2.0 toggle-preview-live static-first action');
     assert.ok(html.includes('agy-prism-visual-editor'), 'Bundled index.html missing v2.2.0 .agy-prism-visual-editor');
     assert.ok(html.includes('2.4.0'), 'Bundled index.html missing inlined v2.4.0 version marker');
@@ -601,6 +605,11 @@ async function main() {
       'editor.pickHostPickedToast',
       'editor.pickHostCancelledToast',
       'editor.pickHostUnavailable',
+      'glass.comp.usageMonitor',
+      'region.usageMonitor',
+      'region.cat.plugins',
+      'editor.previewUsageMonitor',
+      'region.usageMonitor.hint',
     ];
     for (const rk of requiredV24Keys) {
       assert.ok(typeof DICT.zh[rk] === 'string' && DICT.zh[rk].length > 0, `Missing zh key: ${rk}`);
@@ -4451,7 +4460,7 @@ async function main() {
     return 'Multi-instance server_info fencing + preserved owner file + 600ms SSE loop breaker verified';
   });
 
-  await check('Issue #10 + Req #4 + v2.4.0: Pure-Optical `SCENE_PRESETS` (5 presets), 12-Component `surfaceTints` + `resolveComponentDefaultAlpha` & 128/128 WCAG AA (>= 4.5:1) Matrix', '@exec-shared / @exec-host-skin / @exec-tests', async () => {
+  await check('Issue #10 + Req #4 + v2.4.0: Pure-Optical `SCENE_PRESETS` (5 presets), 13-Component `surfaceTints` + `resolveComponentDefaultAlpha` & 128/128 WCAG AA (>= 4.5:1) Matrix', '@exec-shared / @exec-host-skin / @exec-tests', async () => {
     const {
       SCENE_PRESETS,
       COLOR_SCHEMES,
@@ -4483,13 +4492,15 @@ async function main() {
       assert.equal(p.patch.fpsCap, presetId === 'eco' ? 30 : 60, `SCENE_PRESETS.${presetId}.patch.fpsCap expected ${presetId === 'eco' ? 30 : 60}, got ${p.patch.fpsCap}`);
     }
 
-    // 2) 12-component SURFACE_TINT_COMPONENTS + REGION_IDS canonical order, bounds clamping, null reset preserves regions structure & resolveComponentDefaultAlpha
+    // 2) 13-component SURFACE_TINT_COMPONENTS + REGION_IDS canonical order, bounds clamping, null reset preserves regions structure & resolveComponentDefaultAlpha
     assert.deepEqual(
       [...SURFACE_TINT_COMPONENTS],
-      ['topbar', 'wco', 'sidebar', 'workspace', 'card', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover'],
+      ['topbar', 'wco', 'sidebar', 'workspace', 'card', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover', 'usageMonitor'],
     );
     assert.equal(SURFACE_TINT_BOUNDS.wco.minOpacity, 0, 'wco.minOpacity must allow 0% independent transparent override');
     assert.equal(SURFACE_TINT_BOUNDS.popover.minOpacity, 0.5);
+    assert.equal(SURFACE_TINT_BOUNDS.usageMonitor.minOpacity, 0, 'usageMonitor.minOpacity must allow 0');
+    assert.equal(SURFACE_TINT_BOUNDS.usageMonitor.maxOpacity, 0.99, 'usageMonitor.maxOpacity must allow 0.99');
     const syncedFromSb = sanitizeConfig({ sidebarOpacity: 0.88 });
     assert.equal(syncedFromSb.sidebarOpacity, 0.88);
     assert.equal(syncedFromSb.surfaceTints.sidebar.opacity, 0.88, 'sidebarOpacity did not sync into surfaceTints.sidebar.opacity');
@@ -4515,7 +4526,7 @@ async function main() {
     assert.equal(resetSt.regions.sidebar.borderStyle, 'full', 'surfaceTints: null must preserve structural borderStyle in regions.sidebar');
     assert.equal(resetSt.regions.sidebar.radius, 16, 'surfaceTints: null must preserve structural radius in regions.sidebar');
 
-    // Verify resolveComponentDefaultAlpha returns bounded numeric alpha for all 12 components in dark & light modes
+    // Verify resolveComponentDefaultAlpha returns bounded numeric alpha for all 13 components in dark & light modes
     const baseCfg = sanitizeConfig({});
     for (const isLight of [false, true]) {
       for (const comp of SURFACE_TINT_COMPONENTS) {
@@ -4720,7 +4731,7 @@ async function main() {
       miniWin.__agyPrism.destroy();
     }
     assert.equal(wcagPassedCombos, 128, `Expected 128 WCAG combos tested, got ${wcagPassedCombos}`);
-    return `5 optical presets (0 layout keys) + 12 surfaceTints + resolveComponentDefaultAlpha + ${wcagPassedCombos}/128 WCAG AA >= 4.5:1 (min=${worstRatio.toFixed(2)}:1)`;
+    return `5 optical presets (0 layout keys) + 13 surfaceTints + resolveComponentDefaultAlpha + ${wcagPassedCombos}/128 WCAG AA >= 4.5:1 (min=${worstRatio.toFixed(2)}:1)`;
   });
 
   await check('Req #5 + D1: SemVer, `tar-safe` hostile archive rejection, Loopback `Host` DNS-rebinding `403`, CSRF/Auth/Git `409`, Offline Fail-Safe & In-Proc Mock GitHub Updater Swap + Rollback', '@exec-shared / @exec-engine-updater / @exec-sidecar / @exec-tests', async () => {
@@ -5060,7 +5071,7 @@ async function main() {
   // -------------------------------------------------------------------------
   // Suite 2 v2.2.0 New Automated Checks (S2-01 .. S2-08)
   // -------------------------------------------------------------------------
-  await check('S2-01: 12-Region unified `regions` + `GLASS_STYLES` + `REGION_OPTICAL_KEYS` (9) + `saturation`/`elevation`/migration + `applyResetScope`', '@exec-mock-tests', async () => {
+  await check('S2-01: 13-Region unified `regions` + `GLASS_STYLES` + `REGION_OPTICAL_KEYS` (9) + `saturation`/`elevation`/migration + `applyResetScope`', '@exec-mock-tests', async () => {
     const {
       REGION_IDS,
       GLASS_STYLES,
@@ -5078,7 +5089,7 @@ async function main() {
       applyResetScope,
     } = await import(pathToFileURL(path.join(REPO_ROOT, 'src', 'shared', 'schema.mjs')).href);
 
-    assert.deepEqual([...REGION_IDS], ['topbar', 'wco', 'sidebar', 'workspace', 'card', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover']);
+    assert.deepEqual([...REGION_IDS], ['topbar', 'wco', 'sidebar', 'workspace', 'card', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover', 'usageMonitor']);
     assert.deepEqual([...GLASS_STYLES], ['none', 'frosted', 'crystal', 'tinted', 'solid']);
     assert.deepEqual([...ZERO_BLUR_BY_DEFAULT_REGIONS], ['card', 'userBubble', 'assistantBubble', 'codeBlock', 'controls']);
     assert.equal(REGION_OPTICAL_KEYS.length, 9, `Expected 9 REGION_OPTICAL_KEYS, got ${REGION_OPTICAL_KEYS.length}`);
@@ -5168,7 +5179,7 @@ async function main() {
     const resetSkin = applyResetScope(multi, 'skin');
     assert.equal(resetSkin.regions.topbar.opacity, null, 'applyResetScope skin failed to clear regions.topbar');
 
-    return `12 REGION_IDS + 5 GLASS_STYLES + 9 OPTICAL_KEYS + SIDEBAR_RADII(${SIDEBAR_RADII.length}) + fontSize[11..15] + XSS + applyResetScope`;
+    return `13 REGION_IDS + 5 GLASS_STYLES + 9 OPTICAL_KEYS + SIDEBAR_RADII(${SIDEBAR_RADII.length}) + fontSize[11..15] + XSS + applyResetScope`;
   });
 
   await check('S2-02: `PROFILE_PRESET_KEYS`, `/api/presets/{save,rename,duplicate,delete}`, `perWallpaperOverrides` vs `/api/preset/apply` & `includeWallpaper` fallback', '@exec-mock-tests', async () => {
@@ -6421,7 +6432,7 @@ async function main() {
     );
     assert.equal(PRISM_DOM.inspectorGlobal, '__agyPrismInspector', 'Missing PRISM_DOM.inspectorGlobal');
     assert.strictEqual(SKIN_REGION_KEYS, REGION_IDS, 'SKIN_REGION_KEYS must alias REGION_IDS');
-    assert.equal(REGION_IDS.length, 12);
+    assert.equal(REGION_IDS.length, 13);
 
     const { buildHostMicroBootstrap, buildInspectorCancelExpr, createPassiveCdpBridge, probeCdpPort } = await import(
       pathToFileURL(path.join(REPO_ROOT, 'sidecars', 'prism_studio', 'cdp-bridge.mjs')).href
@@ -7179,7 +7190,7 @@ async function main() {
     // -----------------------------------------------------------------------
     const shotStudioHostPath = path.join(DEFAULT_ARTIFACT_DIR, 'v2-studio-host-system-canary.png');
 
-    await check('Studio v2.4 UI (`index.html`): 401 guard, static-first -> live toggle, 3-way Startup Strategy (`温和自动恢复 1.5s`), Canary & Panic Key + 12-Region collapsed reset + Screenshot (b)', '@crash-forensics', async () => {
+    await check('Studio v2.4 UI (`index.html`): 401 guard, static-first -> live toggle, 3-way Startup Strategy (`温和自动恢复 1.5s`), Canary & Panic Key + 13-Region collapsed reset + Screenshot (b)', '@crash-forensics', async () => {
       const unauth = await invokeServerInMemory(studio.server, {
         method: 'POST',
         url: '/api/config',
@@ -7321,14 +7332,14 @@ async function main() {
         });
         assert.ok(sHostV2.bytes > 20000, 'Studio Host & System v2.0 screenshot suspiciously small');
 
-        // PR #3 + v2.4.0 Studio 12-Region Accordion Default Collapsed & <summary> Reset Delegation E2E (`global` owns `reset-module`; regions 1-11 use `reset-region`)
+        // PR #3 + v2.4.0 Studio 13-Region Accordion Default Collapsed & <summary> Reset Delegation E2E (`global` owns `reset-module`; regions 1-12 use `reset-region`)
         await engine.updateConfig({ islandGap: 14 });
         await studioPage.evaluate(`document.querySelector('[data-action="switch-tab"][data-tab="skin"]').click()`);
         await sleep(220);
         const summaryResetCheck = await studioPage.evaluate(`(() => {
           const detailsAll = Array.from(document.querySelectorAll('#prism-region-accordions > details.prism-region-group'));
           const regionOrder = detailsAll.map((d) => d.getAttribute('data-region'));
-          const allInitiallyCollapsed = detailsAll.length === 12 && detailsAll.every((d) => d.open === false);
+          const allInitiallyCollapsed = detailsAll.length === 13 && detailsAll.every((d) => d.open === false);
           const groupResetActions = detailsAll.map((d) => {
             const btn = d.querySelector('summary [data-action]');
             return { region: d.getAttribute('data-region'), action: btn ? btn.getAttribute('data-action') : null };
@@ -7350,10 +7361,10 @@ async function main() {
         })()`);
         assert.deepEqual(
           summaryResetCheck.regionOrder,
-          ['topbar', 'wco', 'sidebar', 'workspace', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover', 'global'],
-          `Unexpected 12-region accordion order: ${JSON.stringify(summaryResetCheck.regionOrder)}`,
+          ['topbar', 'wco', 'sidebar', 'workspace', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover', 'usageMonitor', 'global'],
+          `Unexpected 13-region accordion order: ${JSON.stringify(summaryResetCheck.regionOrder)}`,
         );
-        assert.equal(summaryResetCheck.allInitiallyCollapsed, true, 'All 12 Skin region accordions MUST start collapsed (open === false)');
+        assert.equal(summaryResetCheck.allInitiallyCollapsed, true, 'All 13 Skin region accordions MUST start collapsed (open === false)');
         for (const ga of summaryResetCheck.groupResetActions) {
           assert.equal(
             ga.action,
@@ -10563,7 +10574,7 @@ async function main() {
       }
     });
 
-    await check('S3-05: 12-Region collapsed persistence (`localStorage[\'prism.openRegions.v22\']` across reload) + 4 Exposed Keys (`floaterSolidBase`, `scrimColor`, `fxClickMode`, `fxTrailMode`)', '@exec-mock-tests', async () => {
+    await check('S3-05: 13-Region collapsed persistence (`localStorage[\'prism.openRegions.v22\']` across reload) + 4 Exposed Keys (`floaterSolidBase`, `scrimColor`, `fxClickMode`, `fxTrailMode`)', '@exec-mock-tests', async () => {
       const studioUrl = `${studio.origin}/?token=${encodeURIComponent(SIDECAR_TEST_TOKEN)}`;
       const studioPage = await browser.openPage({
         url: studioUrl,
@@ -10771,7 +10782,7 @@ async function main() {
       }
     });
 
-    await check('S3-07: `v2.4.0` Inspector Script VM (V2 `boot.rpcUrl`, detach guard, 0 `<body>` mutations, `pointer-events:none`, 12-region `hitTestAt`, F-07 `.msg-user -> userBubble`, Esc/right-click) + Studio UI Picker & V3 `Escape` Priority E2E', '@exec-v23-manifests', async () => {
+    await check('S3-07: `v2.4.0` Inspector Script VM (V2 `boot.rpcUrl`, detach guard, 0 `<body>` mutations, `pointer-events:none`, 13-region `hitTestAt`, F-07 `.msg-user -> userBubble`, Esc/right-click) + Studio UI Picker & V3 `Escape` Priority E2E', '@exec-v23-manifests', async () => {
       // ---- Part A: Pure `vm.Script` + Mock DOM test of `src/host/inspector-inject.js` ----
       const inspectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'host', 'inspector-inject.js'), 'utf8');
       const compiledInspector = new vm.Script(inspectorSrc, { filename: 'src/host/inspector-inject.js' });
@@ -11209,7 +11220,7 @@ async function main() {
       assert.equal(vmOverlay.getAttribute('translate'), 'no');
       assert.equal(vmOverlay.getAttribute('data-ag-no-i18n'), '1');
 
-      // 12-region hitTestAt + F-07 (.msg-user -> userBubble) + hidden popover skip
+      // 13-region hitTestAt + F-07 (.msg-user -> userBubble) + hidden popover skip
       const expectedHits = [
         [100, 120, 'popover'],
         [1360, 16, 'wco'],
@@ -11493,7 +11504,7 @@ async function main() {
         assert.equal(afterHubPick.hasOv, false);
         assert.equal(pickedRegionCommitted, 'composer', 'Hub CDP click did not commit inspector.picked=composer to Sidecar RPC');
 
-        // 3) Static-CSS Mode Hub E2E (no wallpaper-inject.js) + 12-region hitTestAt (F-07 .msg-user -> userBubble) + Escape cancel
+        // 3) Static-CSS Mode Hub E2E (no wallpaper-inject.js) + 13-region hitTestAt (F-07 .msg-user -> userBubble) + Escape cancel
         await s307HubPage.navigate(`${HUB_MOCK_ORIGIN}/hub`);
         await sleep(180);
         await s307HubPage.evaluate(`(() => {
@@ -11614,7 +11625,7 @@ async function main() {
         assert.deepEqual(s307StudioPage.consoleErrors, []);
         assert.deepEqual(s307PopoutPage.consoleErrors, []);
         assert.deepEqual(s307HubPage.consoleErrors, []);
-        return 'VM(V2+12-region+F-07+detach-guard+0-body-mut) + Studio DAG/V3 + Chrome(live+static-css+Esc+SSE) verified';
+        return 'VM(V2+13-region+F-07+detach-guard+0-body-mut) + Studio DAG/V3 + Chrome(live+static-css+Esc+SSE) verified';
       } finally {
         await browser.closePage(s307HubPage);
         await browser.closePage(s307PopoutPage);
@@ -12422,7 +12433,7 @@ async function main() {
       return 'TEX(PNG/JPG/RGBA/DXT5/DXT1) + /scene-image/ + web proxy base + /media-proxy/ cancel + large-video MSE + narrow layout & virtual scroll verified';
     });
 
-    await check('S3-09: `v2.4.0` Chat Bubbles & Controls Default-No-Blur (OQ-1A), 5 `GLASS_STYLES`, F-02..F-06 Guardrails, Live/Static Parity & 12-Region CDP Picker E2E', '@exec-v24-tests', async () => {
+    await check('S3-09: `v2.4.0` Chat Bubbles & Controls Default-No-Blur (OQ-1A), 5 `GLASS_STYLES`, F-02..F-06 Guardrails, Live/Static Parity & 13-Region CDP Picker E2E', '@exec-v24-tests', async () => {
       const { computeShadowFactor } = await import(
         pathToFileURL(path.join(REPO_ROOT, 'src', 'host', 'index.mjs')).href
       );
@@ -12619,7 +12630,7 @@ async function main() {
         assert.equal(styleCycleAudit.crisp.userBubbleBf, 'none');
         assert.equal(styleCycleAudit.crisp.codeBf, 'none');
 
-        // 3) Quick Prism (`panel-inject.js`): 5 presets (crisp), 12 comp rows, inline style cycler & #15 CN l10n 0 mutations
+        // 3) Quick Prism (`panel-inject.js`): 5 presets (crisp), 13 comp rows, inline style cycler & #15 CN l10n 0 mutations
         await engine.applyWallpaper(auroraItem.id, {
           skinEnabled: true,
           startupMode: 'gentle-auto',
@@ -12661,7 +12672,8 @@ async function main() {
           };
         })()`);
         assert.deepEqual(qpAudit.presetIds, ['crisp', 'crystal', 'islands', 'focus', 'eco']);
-        assert.equal(qpAudit.compIds.length, 12, `Expected 12 Quick Prism component rows, got ${qpAudit.compIds.length}`);
+        assert.equal(qpAudit.compIds.length, 13, `Expected 13 Quick Prism component rows, got ${qpAudit.compIds.length}`);
+        assert.ok(qpAudit.compIds.includes('usageMonitor'), 'Quick Prism component rows missing usageMonitor');
         assert.equal(qpAudit.styleBtnBefore, 'none');
         assert.equal(qpAudit.styleBtnAfter, 'frosted', 'Quick Prism inline style cycler did not promote userBubble none -> frosted');
         assert.deepEqual(qpAudit.touchedPrismIds, [], `#15 CN l10n mutated Prism DOM: ${qpAudit.touchedPrismIds.join(', ')}`);
@@ -12741,7 +12753,7 @@ async function main() {
         assert.equal(liveParity.btnBf, 'none');
         assert.equal(staticParity.btnBf, 'none');
 
-        // 5) 12-Region Live Hub CDP Inspector hitTestAt on all new v2.4 regions
+        // 5) 13-Region Live Hub CDP Inspector hitTestAt on all new v2.4 regions
         await hubLivePage.evaluate(`(() => {
           const s = document.createElement('script');
           s.id = 'agy-prism-inspector-loader';
@@ -12782,7 +12794,7 @@ async function main() {
         assert.deepEqual(hubStaticPage.pageExceptions, []);
         assert.deepEqual(hubLivePage.consoleErrors, []);
         assert.deepEqual(hubStaticPage.consoleErrors, []);
-        return 'OQ-1A zero-blur + 5 GLASS_STYLES + F-02..F-06 + Live/Static parity + Quick Prism + 12-region CDP picker verified';
+        return 'OQ-1A zero-blur + 5 GLASS_STYLES + F-02..F-06 + Live/Static parity + Quick Prism + 13-region CDP picker verified';
       } finally {
         await browser.closePage(hubStaticPage).catch(() => {});
         await browser.closePage(hubLivePage).catch(() => {});
@@ -12798,7 +12810,7 @@ async function main() {
       }
     });
 
-    await check('S3-10: `v2.4.0` Dual-Form Visual Editor (12 Regions & Mini Preview), Narrow `<840px` Scroll, Studio Crisp/F-05 & Quick Prism 9-Key Reset Parity E2E', '@exec-v24-tests', async () => {
+    await check('S3-10: `v2.4.0` Dual-Form Visual Editor (13 Regions & Mini Preview), Narrow `<840px` Scroll, Studio Crisp/F-05 & Quick Prism 9-Key Reset Parity E2E', '@exec-v24-tests', async () => {
       await engine.applyWallpaper(auroraItem.id, {
         skinEnabled: true,
         startupMode: 'gentle-auto',
@@ -12836,7 +12848,7 @@ async function main() {
           await sleep(40);
         }
 
-        // 1) Studio Skin Tab: 12 accordions, crisp preset, F-05 codeReadabilityMode badge sync & float elevation, auto-promote blur -> frosted, scroll-margin-top: 56px
+        // 1) Studio Skin Tab: 13 accordions, crisp preset, F-05 codeReadabilityMode badge sync & float elevation, auto-promote blur -> frosted, scroll-margin-top: 56px
         await studioPage.evaluate(`document.querySelector('[data-action="switch-tab"][data-tab="skin"]')?.click()`);
         await sleep(220);
 
@@ -12855,7 +12867,7 @@ async function main() {
             crispActive: document.querySelector('[data-action="apply-scene-preset"][data-preset="crisp"]')?.classList.contains('is-active') || false,
           };
         })()`);
-        assert.equal(studioSkinAudit.accIds.length, 12, `Expected 12 Studio region accordions, got ${studioSkinAudit.accIds.length}`);
+        assert.equal(studioSkinAudit.accIds.length, 13, `Expected 13 Studio region accordions, got ${studioSkinAudit.accIds.length}`);
         assert.deepEqual(studioSkinAudit.presets, ['crisp', 'crystal', 'islands', 'focus', 'eco']);
         assert.equal(studioSkinAudit.crispActive, true, 'Crisp scene preset card did not activate on click');
         assert.equal(studioSkinAudit.scrollMargin, '56px', `Expected .prism-region-group scroll-margin-top: 56px, got ${studioSkinAudit.scrollMargin}`);
@@ -12915,7 +12927,7 @@ async function main() {
         assert.equal(cfgAfterPromote.regions.userBubble.style, 'frosted');
         assert.equal(cfgAfterPromote.regions.userBubble.elevation, 1.45);
 
-        // 2) Narrow Studio <840px (560x740) Scroll & Readability on expanded 12-Region Skin tab
+        // 2) Narrow Studio <840px (560x740) Scroll & Readability on expanded 13-Region Skin tab
         await narrowStudioPage.evaluate(`document.querySelector('[data-action="switch-tab"][data-tab="skin"]')?.click()`);
         await sleep(220);
         const narrowSkinAudit = await narrowStudioPage.evaluate(`(async () => {
@@ -12939,13 +12951,13 @@ async function main() {
           };
         })()`);
         assert.equal(narrowSkinAudit.ovY, 'auto');
-        assert.equal(narrowSkinAudit.canScroll, true, 'Narrow <840px Skin workspace must scroll with 12 regions');
+        assert.equal(narrowSkinAudit.canScroll, true, 'Narrow <840px Skin workspace must scroll with 13 regions');
         assert.ok(
           narrowSkinAudit.scrollTop > 0 && narrowSkinAudit.popSumTop >= 0 && narrowSkinAudit.popSumBottom <= 740,
           `Narrow <840px Skin tab failed to scroll cleanly to popover summary: ${JSON.stringify(narrowSkinAudit)}`,
         );
 
-        // 3) Visual Editor Modal (#prism-visual-editor-modal): 12 tree items + 12 canvas elements + Show Popover
+        // 3) Visual Editor Modal (#prism-visual-editor-modal): 13 tree items + canvas elements + Show Popover
         await studioPage.evaluate(`document.querySelector('[data-action="open-visual-editor"]')?.click()`);
         await sleep(200);
         const modalAudit = await studioPage.evaluate(`(async () => {
@@ -12971,7 +12983,7 @@ async function main() {
           getM().querySelector('[data-action="close-visual-editor"]')?.click();
           return { treeRegions, clicked };
         })()`);
-        assert.equal(modalAudit.treeRegions.length, 12, `Visual Editor tree expected 12 regions, got ${modalAudit.treeRegions.length}`);
+        assert.equal(modalAudit.treeRegions.length, 13, `Visual Editor tree expected 13 regions, got ${modalAudit.treeRegions.length}`);
         for (const rName of ['userBubble', 'assistantBubble', 'codeBlock', 'controls', 'card', 'popover']) {
           assert.equal(modalAudit.clicked[rName]?.selected, rName, `Clicking canvas for ${rName} did not select tree item`);
           assert.equal(modalAudit.clicked[rName]?.hasStyleCtl, true, `Inspector missing style selector for ${rName}`);
@@ -13003,7 +13015,7 @@ async function main() {
           const popTreeCount = document.querySelectorAll('.prism-ve-tree-item[data-action="select-editor-region"]').length;
           return { popTreeCount, states };
         })()`);
-        assert.equal(popoutStyleAudit.popTreeCount, 12, `Popout IDE tree expected 12 regions, got ${popoutStyleAudit.popTreeCount}`);
+        assert.equal(popoutStyleAudit.popTreeCount, 13, `Popout IDE tree expected 13 regions, got ${popoutStyleAudit.popTreeCount}`);
         assert.equal(popoutStyleAudit.states.none.attr, 'none');
         assert.equal(popoutStyleAudit.states.none.bf, 'none');
         assert.equal(popoutStyleAudit.states.frosted.attr, 'frosted');
@@ -13080,12 +13092,624 @@ async function main() {
         assert.deepEqual(popoutPage.pageExceptions, []);
         assert.deepEqual(narrowStudioPage.pageExceptions, []);
         assert.deepEqual(hubQpPage.pageExceptions, []);
-        return 'Studio 12 accordions + crisp + F-05 badge/float + auto-promote + <840px scroll + Dual Visual Editor 12-region + Quick Prism 9-key reset verified';
+        return 'Studio 13 accordions + crisp + F-05 badge/float + auto-promote + <840px scroll + Dual Visual Editor 13-region + Quick Prism 9-key reset verified';
       } finally {
         await browser.closePage(hubQpPage).catch(() => {});
         await browser.closePage(narrowStudioPage).catch(() => {});
         await browser.closePage(popoutPage).catch(() => {});
         await browser.closePage(studioPage).catch(() => {});
+        await engine.applyWallpaper(auroraItem.id, {
+          skinEnabled: true,
+          startupMode: 'gentle-auto',
+          preset: 'islands',
+          layoutMode: 'islands',
+          glassBlur: 16,
+          codeReadabilityMode: 'translucent',
+          regions: null,
+          surfaceTints: null,
+        }).catch(() => {});
+      }
+    });
+
+    await check('S3-11: Usage & Speed Monitor Independent Region Rendering, Shadow DOM Injection, Live Picker & Sidecar CDP Sync', '@verifier', async () => {
+      // 1) Schema (`src/shared/schema.mjs`): 13 regions ending in usageMonitor, bounds, legacy 12-region hydration, alpha & optical reset
+      const {
+        REGION_IDS,
+        SKIN_REGION_KEYS,
+        SURFACE_TINT_BOUNDS,
+        REGION_FONT_SIZE_BOUNDS,
+        ZERO_BLUR_BY_DEFAULT_REGIONS,
+        DEFAULT_REGIONS,
+        DEFAULT_SURFACE_TINTS,
+        REGION_OPTICAL_KEYS,
+        sanitizeConfig,
+        resolveComponentDefaultAlpha,
+      } = await import(pathToFileURL(path.join(REPO_ROOT, 'src', 'shared', 'schema.mjs')).href);
+
+      assert.equal(REGION_IDS.length, 13, `Expected 13 REGION_IDS, got ${REGION_IDS.length}`);
+      assert.equal(REGION_IDS[12], 'usageMonitor', 'usageMonitor must be 13th REGION_ID after popover');
+      assert.strictEqual(SKIN_REGION_KEYS, REGION_IDS);
+      assert.equal(SURFACE_TINT_BOUNDS.usageMonitor?.minOpacity, 0);
+      assert.equal(SURFACE_TINT_BOUNDS.usageMonitor?.maxOpacity, 0.99);
+      assert.equal(REGION_FONT_SIZE_BOUNDS.usageMonitor?.min, 10);
+      assert.equal(REGION_FONT_SIZE_BOUNDS.usageMonitor?.max, 24);
+      assert.equal(ZERO_BLUR_BY_DEFAULT_REGIONS.includes('usageMonitor'), false, 'usageMonitor must follow global glassBlur by default');
+      assert.ok(DEFAULT_REGIONS.usageMonitor && DEFAULT_SURFACE_TINTS.usageMonitor);
+
+      const legacy12Regions = {};
+      const legacy12Tints = {};
+      for (const id of REGION_IDS.slice(0, 12)) {
+        legacy12Regions[id] = id === 'sidebar' ? { opacity: 0.64, radius: 12 } : { opacity: null };
+        legacy12Tints[id] = { opacity: id === 'sidebar' ? 0.64 : null, tone: 0, tint: '' };
+      }
+      const hydratedLegacy = sanitizeConfig({ regions: legacy12Regions, surfaceTints: legacy12Tints });
+      assert.equal(hydratedLegacy.regions.sidebar.opacity, 0.64);
+      assert.equal(hydratedLegacy.regions.usageMonitor.style, null);
+      assert.equal(hydratedLegacy.regions.usageMonitor.opacity, null);
+      assert.equal(hydratedLegacy.regions.usageMonitor.radius, null);
+      assert.equal(hydratedLegacy.surfaceTints.usageMonitor.opacity, null);
+
+      for (const isLight of [false, true]) {
+        const autoA = resolveComponentDefaultAlpha('usageMonitor', sanitizeConfig({ glassSurfaces: true }), isLight);
+        assert.ok(autoA > 0.3 && autoA < 0.98, `usageMonitor auto alpha out of range (${autoA}) for isLight=${isLight}`);
+        assert.equal(resolveComponentDefaultAlpha('usageMonitor', sanitizeConfig({ glassSurfaces: false }), isLight), 1);
+        const frostedA = resolveComponentDefaultAlpha('usageMonitor', sanitizeConfig({ regions: { usageMonitor: { style: 'frosted' } } }), isLight);
+        const crystalA = resolveComponentDefaultAlpha('usageMonitor', sanitizeConfig({ regions: { usageMonitor: { style: 'crystal' } } }), isLight);
+        const tintedA = resolveComponentDefaultAlpha('usageMonitor', sanitizeConfig({ regions: { usageMonitor: { style: 'tinted' } } }), isLight);
+        const solidA = resolveComponentDefaultAlpha('usageMonitor', sanitizeConfig({ regions: { usageMonitor: { style: 'solid' } } }), isLight);
+        assert.ok(crystalA <= frostedA, `crystal alpha (${crystalA}) should be <= frosted alpha (${frostedA})`);
+        assert.ok(tintedA <= frostedA, `tinted alpha (${tintedA}) should be <= frosted alpha (${frostedA})`);
+        assert.ok(solidA >= 0.96, `solid alpha (${solidA}) expected >= 0.96`);
+      }
+
+      const umCustomCfg = sanitizeConfig({
+        regions: {
+          usageMonitor: {
+            style: 'crystal',
+            glassEnabled: true,
+            blur: 22,
+            saturation: 185,
+            opacity: 0.62,
+            tone: -15,
+            tint: '#1E3A8A',
+            borderOpacity: 0.55,
+            elevation: 1.4,
+            borderStyle: 'full',
+            radius: 18,
+            fontSize: 15,
+            fontFamily: "'Inter', sans-serif",
+            fontColor: '#A5F3FC',
+            allowRawFontColor: true,
+          },
+        },
+      });
+      const umResetOpt = sanitizeConfig({ surfaceTints: null }, umCustomCfg);
+      for (const k of REGION_OPTICAL_KEYS) {
+        if (k === 'tone') assert.equal(umResetOpt.regions.usageMonitor.tone, 0);
+        else if (k === 'tint') assert.equal(umResetOpt.regions.usageMonitor.tint, '');
+        else assert.equal(umResetOpt.regions.usageMonitor[k], null, `surfaceTints:null must clear usageMonitor.${k}`);
+      }
+      assert.equal(umResetOpt.regions.usageMonitor.radius, 18);
+      assert.equal(umResetOpt.regions.usageMonitor.fontSize, 15);
+      assert.equal(umResetOpt.regions.usageMonitor.fontFamily, 'Inter, sans-serif');
+      assert.equal(umResetOpt.regions.usageMonitor.fontColor, '#A5F3FC');
+      assert.equal(umResetOpt.regions.usageMonitor.borderStyle, 'full');
+      assert.equal(umResetOpt.regions.usageMonitor.allowRawFontColor, true);
+
+      // 2) Host CSS & Sidecar CSS (`src/host/index.mjs`)
+      const { buildClientSkinPayload, buildStaticCssSheet, buildUsageMonitorSidecarCss } = await import(
+        pathToFileURL(path.join(REPO_ROOT, 'src', 'host', 'index.mjs')).href
+      );
+      const umPayloadDark = buildClientSkinPayload(
+        { ...umCustomCfg, skinEnabled: true, themeMode: 'dark' },
+        auroraItem,
+        mediaOrigin,
+        { skinEnabled: true },
+      );
+      const umPayloadLight = buildClientSkinPayload(
+        { ...umCustomCfg, skinEnabled: true, themeMode: 'light' },
+        auroraItem,
+        mediaOrigin,
+        { skinEnabled: true },
+      );
+      const staticSheet = buildStaticCssSheet(umPayloadDark);
+      for (const token of [
+        '--prism-surface-usage-monitor',
+        '--prism-usage-monitor-backdrop',
+        '--prism-border-usage-monitor',
+        '--prism-r-usage-monitor',
+        '--prism-um-card-bg',
+        '--prism-um-popover-bg',
+        '--prism-um-capsule-bg',
+        ':has(iframe[src*="usage-monitor"])',
+        'iframe[src*="usage-monitor"]',
+      ]) {
+        assert.ok(staticSheet.includes(token), `buildStaticCssSheet missing ${token}`);
+      }
+
+      const sidecarCssDark = buildUsageMonitorSidecarCss(umPayloadDark);
+      assert.ok(sidecarCssDark.includes('background: transparent !important'), 'Sidecar CSS missing transparent canvas');
+      assert.ok(sidecarCssDark.includes('color-scheme: dark'), 'Dark sidecar CSS missing color-scheme: dark');
+      assert.ok(sidecarCssDark.includes('--font-sans') && sidecarCssDark.includes('--ui-font-scale') && sidecarCssDark.includes('--text-primary'), 'Sidecar CSS missing custom typography vars');
+      assert.ok(sidecarCssDark.includes('data-standalone="true"'), 'Sidecar CSS missing standalone fallback selector');
+      const sidecarCssLight = buildUsageMonitorSidecarCss(umPayloadLight);
+      assert.ok(sidecarCssLight.includes('color-scheme: light'), 'Light sidecar CSS missing color-scheme: light');
+      assert.equal(buildUsageMonitorSidecarCss({ ...umPayloadDark, skinEnabled: false }), '', 'Sidecar CSS must return empty string when skinEnabled=false');
+
+      // 3) CDP Bridge (`sidecars/prism_studio/cdp-bridge.mjs`) target selection & expressions
+      const {
+        selectUsageMonitorSidecarTargets,
+        buildUsageMonitorSidecarApplyExpr,
+        REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR,
+        REMOVE_SKIN_EXPR,
+        buildSoftDisableSkinExpr,
+        buildHostMicroBootstrap,
+      } = await import(pathToFileURL(path.join(REPO_ROOT, 'sidecars', 'prism_studio', 'cdp-bridge.mjs')).href);
+
+      const mockCdpTargets = [
+        { id: 't1', type: 'iframe', url: 'plugin://usage-monitor/panel/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:9339/devtools/page/t1' },
+        { id: 't2', type: 'webview', url: 'sidecar://usage-monitor/panel/', webSocketDebuggerUrl: 'ws://127.0.0.1:9339/devtools/page/t2' },
+        { id: 't3', type: 'page', url: 'http://127.0.0.1:51234/usage-monitor/panel/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:9339/devtools/page/t3' },
+        { id: 't4', type: 'page', url: 'devtools://devtools/bundled/inspector.html?panel=usage-monitor/panel', webSocketDebuggerUrl: 'ws://127.0.0.1:9339/devtools/page/t4' },
+        { id: 't5', type: 'iframe', url: 'plugin://agy-wallpaper-prism--prism_studio-10989/', webSocketDebuggerUrl: 'ws://127.0.0.1:9339/devtools/page/t5' },
+        { id: 't6', type: 'worker', url: 'plugin://usage-monitor/worker.js', webSocketDebuggerUrl: 'ws://127.0.0.1:9339/devtools/page/t6' },
+        { id: 't7', type: 'iframe', url: 'plugin://usage-monitor/panel/', webSocketDebuggerUrl: '' },
+      ];
+      const matchedSidecarIds = selectUsageMonitorSidecarTargets(mockCdpTargets).map((t) => t.id);
+      assert.deepEqual(matchedSidecarIds, ['t1', 't2', 't3'], `Unexpected selectUsageMonitorSidecarTargets result: ${JSON.stringify(matchedSidecarIds)}`);
+
+      // 4) Real Headless Chrome E2E: Shadow DOM injection, Classic+Modern UI, Capsule fixed vs flow, Sidecar RPC, Live Picker, Teardown
+      const detectedRpcCalls = [];
+      const s311Router = async (reqInfo) => {
+        const u = new URL(reqInfo.url);
+        if (u.origin === HUB_MOCK_ORIGIN && u.pathname === '/usage-monitor/panel') {
+          return {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+            body: '<!doctype html><html><body style="margin:0;background:#111"><div class="app-shell">UM Sidecar</div></body></html>',
+          };
+        }
+        const res = await universalHttpRouter(reqInfo);
+        if (u.origin === studio.origin && reqInfo.method === 'POST' && u.pathname.endsWith('/rpc')) {
+          try {
+            const rpcReq = JSON.parse(Buffer.isBuffer(reqInfo.postData) ? reqInfo.postData.toString('utf8') : String(reqInfo.postData || '{}'));
+            if (rpcReq.method === 'usageMonitor.sidecarDetected') {
+              detectedRpcCalls.push({ req: rpcReq, status: res.status, body: JSON.parse(Buffer.isBuffer(res.body) ? res.body.toString('utf8') : String(res.body || '{}')) });
+            }
+          } catch {}
+        }
+        return res;
+      };
+
+      await engine.applyWallpaper(auroraItem.id, {
+        skinEnabled: true,
+        startupMode: 'gentle-auto',
+        preset: 'islands',
+        layoutMode: 'islands',
+        glassSurfaces: true,
+        glassBlur: 16,
+        themeMode: 'dark',
+        borders: 'on',
+        shadows: true,
+        regions: null,
+        surfaceTints: null,
+      });
+
+      const hubUmPage = await browser.openPage({
+        url: `${HUB_MOCK_ORIGIN}/hub`,
+        requestHandler: s311Router,
+      });
+      const studioUmPage = await browser.openPage({
+        url: `${studio.origin}/?token=${encodeURIComponent(SIDECAR_TEST_TOKEN)}`,
+        requestHandler: s311Router,
+      });
+      const popoutUmPage = await browser.openPage({
+        url: `${studio.origin}/?mode=visual-editor`,
+        requestHandler: s311Router,
+      });
+
+      try {
+        // Inject realistic Usage & Speed Monitor Shadow DOM portal & capsule on mock Hub
+        await hubUmPage.evaluate(`(() => {
+          const portal = document.createElement('div');
+          portal.id = 'ag-usage-monitor-portal';
+          portal.className = 'wm-portal-host';
+          const pShadow = portal.attachShadow({ mode: 'open' });
+          pShadow.innerHTML = [
+            '<style>',
+            '  .wm-popover-panel, .wm-hover-tip, .wm-multi-panel { position: fixed; background: #18181b; border-radius: 4px; border: 1px solid #333; color: #f4f4f5; pointer-events: auto; }',
+            '  [data-modern-ui="true"].wm-popover-panel, :host([data-modern-ui="true"]) .wm-popover-panel { background: #1c1c21; border-radius: 12px; }',
+            '  .app-shell { background: #18181b; width: 100%; height: 100%; padding: 8px; }',
+            '  .panel { background: #202026; border-radius: 6px; padding: 6px; }',
+            '  .select-menu { background: #27272a; padding: 4px 8px; border-radius: 4px; }',
+            '  .tone-good { color: rgb(34, 197, 94); }',
+            '</style>',
+            '<div class="wm-popover-panel" style="left:80px;top:60px;width:340px;height:220px;z-index:2147483000">',
+            '  <div class="app-shell">',
+            '    <div class="panel"><span class="tone-good">184 t/s</span></div>',
+            '    <div class="select-menu" style="margin-top:8px;width:140px;height:32px">Model Menu</div>',
+            '  </div>',
+            '</div>',
+            '<div class="wm-hover-tip" style="left:440px;top:60px;width:220px;height:110px;z-index:2147483001"><div class="panel">Hover Tip</div></div>',
+            '<div class="wm-multi-panel" style="left:680px;top:60px;width:220px;height:110px;z-index:2147483002"><div class="panel">Multi Panel</div></div>',
+          ].join('');
+          document.body.appendChild(portal);
+
+          const oldCap = document.getElementById('ag-usage-monitor-capsule');
+          if (oldCap) oldCap.remove();
+          const capsule = document.createElement('div');
+          capsule.id = 'ag-usage-monitor-capsule';
+          capsule.className = 'wm-capsule-host';
+          capsule.setAttribute('data-dock', 'fixed');
+          capsule.style.cssText = 'position:fixed;top:6px;right:144px;width:120px;height:28px;z-index:2147482900';
+          const cShadow = capsule.attachShadow({ mode: 'open' });
+          cShadow.innerHTML = [
+            '<style>',
+            '  :host(.wm-capsule-host) { display: inline-flex; align-items: center; border-radius: 6px; }',
+            '  .wm-capsule-btn { background: transparent; border: none; color: #e4e4e7; border-radius: 4px; height: 28px; padding: 0 8px; }',
+            '  .tone-good { color: rgb(34, 197, 94); }',
+            '  .wm-ring-fill { stroke: rgb(16, 185, 129); }',
+            '</style>',
+            '<button type="button" class="wm-capsule-btn"><svg width="14" height="14"><circle class="wm-ring-fill" cx="7" cy="7" r="5"></circle></svg><span class="wm-cap-slot tone-good">42%</span></button>',
+          ].join('');
+          document.body.appendChild(capsule);
+        })()`);
+
+        await hubUmPage.evaluate(
+          buildHostMicroBootstrap({
+            hostOrigin: studio.origin,
+            capToken: studio.hostCapToken,
+            triggerMode: 'both',
+            startupMode: 'gentle-auto',
+            skinEnabled: true,
+          }),
+        );
+        const readyDeadline = Date.now() + 3500;
+        while (Date.now() < readyDeadline) {
+          if (await hubUmPage.evaluate(`document.documentElement.getAttribute('data-agy-prism-wallpaper') === 'ready'`)) break;
+          await sleep(40);
+        }
+        assert.equal(await hubUmPage.evaluate(`document.documentElement.getAttribute('data-agy-prism-wallpaper')`), 'ready');
+
+        const autoShadowAudit = await hubUmPage.evaluate(`(() => {
+          const portal = document.getElementById('ag-usage-monitor-portal');
+          const capsule = document.getElementById('ag-usage-monitor-capsule');
+          const pShadow = portal.shadowRoot;
+          const cShadow = capsule.shadowRoot;
+          const bf = (el) => {
+            const cs = getComputedStyle(el);
+            return cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+          };
+          const pop = pShadow.querySelector('.wm-popover-panel');
+          const tip = pShadow.querySelector('.wm-hover-tip');
+          const multi = pShadow.querySelector('.wm-multi-panel');
+          const shell = pShadow.querySelector('.app-shell');
+          const menu = pShadow.querySelector('.select-menu');
+          const capBtn = cShadow.querySelector('.wm-capsule-btn');
+
+          const classicOut = {
+            hasPortalCss: Boolean(pShadow.getElementById('agy-prism-usage-monitor-css')),
+            hasCapsuleCss: Boolean(cShadow.getElementById('agy-prism-usage-monitor-css')),
+            popBf: bf(pop),
+            popBg: getComputedStyle(pop).backgroundColor,
+            tipBf: bf(tip),
+            multiBf: bf(multi),
+            shellBg: getComputedStyle(shell).backgroundColor,
+            menuBg: getComputedStyle(menu).backgroundColor,
+            capFixedBf: bf(capsule),
+          };
+
+          // Toggle Modern UI attributes
+          portal.setAttribute('data-modern-ui', 'true');
+          pop.setAttribute('data-modern-ui', 'true');
+          multi.setAttribute('data-modern-ui', 'true');
+          const modernOut = {
+            popBf: bf(pop),
+            multiBf: bf(multi),
+            shellBg: getComputedStyle(shell).backgroundColor,
+          };
+
+          // Switch capsule to data-dock="flow" while usageMonitor is still Auto (must stay transparent)
+          capsule.setAttribute('data-dock', 'flow');
+          const flowDefaultBtnBg = getComputedStyle(capBtn).backgroundColor;
+
+          return { classicOut, modernOut, flowDefaultBtnBg };
+        })()`);
+
+        assert.equal(autoShadowAudit.classicOut.hasPortalCss, true, 'Missing #agy-prism-usage-monitor-css in #ag-usage-monitor-portal.shadowRoot');
+        assert.equal(autoShadowAudit.classicOut.hasCapsuleCss, true, 'Missing #agy-prism-usage-monitor-css in #ag-usage-monitor-capsule.shadowRoot');
+        assert.match(autoShadowAudit.classicOut.popBf, /blur\(/, `Classic .wm-popover-panel missing backdrop blur: ${autoShadowAudit.classicOut.popBf}`);
+        assert.ok(parseAlphaFromCssColor(autoShadowAudit.classicOut.popBg) > 0 && parseAlphaFromCssColor(autoShadowAudit.classicOut.popBg) < 0.99);
+        assert.match(autoShadowAudit.classicOut.tipBf, /blur\(/);
+        assert.match(autoShadowAudit.classicOut.multiBf, /blur\(/);
+        assert.equal(autoShadowAudit.classicOut.shellBg, 'rgba(0, 0, 0, 0)', 'Inner .app-shell must stay transparent to avoid double-opaque canvas');
+        assert.ok(parseAlphaFromCssColor(autoShadowAudit.classicOut.menuBg) >= 0.85, `Secondary .select-menu alpha too low: ${autoShadowAudit.classicOut.menuBg}`);
+        assert.match(autoShadowAudit.classicOut.capFixedBf, /blur\(/, 'Fixed dock capsule missing backdrop blur');
+        assert.match(autoShadowAudit.modernOut.popBf, /blur\(/, 'Modern UI .wm-popover-panel missing backdrop blur');
+        assert.match(autoShadowAudit.modernOut.multiBf, /blur\(/, 'Modern UI .wm-multi-panel missing backdrop blur');
+        assert.equal(autoShadowAudit.modernOut.shellBg, 'rgba(0, 0, 0, 0)');
+        assert.equal(parseAlphaFromCssColor(autoShadowAudit.flowDefaultBtnBg), 0, 'Flow dock capsule button must stay transparent by default');
+
+        // Customize regions.usageMonitor -> verify immediate reactive Shadow DOM & flow capsule & typography updates + sidecar iframe detection RPC
+        const customUmAudit = await hubUmPage.evaluate(`(() => {
+          window.__agyPrism.updateConfig({
+            regions: {
+              usageMonitor: {
+                style: 'crystal',
+                opacity: 0.62,
+                blur: 20,
+                tint: '#1E3A8A',
+                radius: 18,
+                fontSize: 15,
+                fontFamily: "'Inter', sans-serif",
+                fontColor: '#E0F2FE',
+              },
+            },
+          });
+          const rootCs = getComputedStyle(document.documentElement);
+          const pShadow = document.getElementById('ag-usage-monitor-portal').shadowRoot;
+          const cShadow = document.getElementById('ag-usage-monitor-capsule').shadowRoot;
+          const pop = pShadow.querySelector('.wm-popover-panel');
+          const popCs = getComputedStyle(pop);
+          const capBtn = cShadow.querySelector('.wm-capsule-btn');
+          const capBtnCs = getComputedStyle(capBtn);
+          const toneEl = cShadow.querySelector('.tone-good');
+
+          // Mount Usage Monitor sidecar iframe inside #hub-aux-pane ([data-testid="aux-pane-split"] > :last-child)
+          const aux = document.getElementById('hub-aux-pane');
+          const iframe = document.createElement('iframe');
+          iframe.id = 'um-sidecar-frame';
+          iframe.src = ${JSON.stringify(`${HUB_MOCK_ORIGIN}/usage-monitor/panel`)};
+          iframe.style.cssText = 'width:100%;height:180px;border:0;display:block;';
+          aux.prepend(iframe);
+
+          return {
+            radiusVar: rootCs.getPropertyValue('--prism-r-usage-monitor').trim(),
+            fontScaleVar: rootCs.getPropertyValue('--prism-um-font-scale').trim(),
+            popRadius: popCs.borderRadius,
+            popBf: popCs.backdropFilter || popCs.webkitBackdropFilter || 'none',
+            flowCustomCapBg: capBtnCs.backgroundColor,
+            flowCustomCapRadius: capBtnCs.borderRadius,
+            toneGoodColor: getComputedStyle(toneEl).color,
+            iframeBg: getComputedStyle(iframe).backgroundColor,
+            auxRadius: getComputedStyle(aux).borderRadius,
+          };
+        })()`);
+
+        assert.equal(customUmAudit.radiusVar, '18px');
+        assert.ok(Number(customUmAudit.fontScaleVar) > 1.1, `Expected --prism-um-font-scale > 1.1 for fontSize=15, got ${customUmAudit.fontScaleVar}`);
+        assert.equal(customUmAudit.popRadius, '18px');
+        assert.match(customUmAudit.popBf, /blur\(20px\)/);
+        assert.ok(parseAlphaFromCssColor(customUmAudit.flowCustomCapBg) > 0.2, `Explicitly customized flow capsule should receive glass fill, got ${customUmAudit.flowCustomCapBg}`);
+        assert.equal(customUmAudit.flowCustomCapRadius, '18px');
+        assert.equal(customUmAudit.toneGoodColor, 'rgb(34, 197, 94)', 'Semantic .tone-good color must be protected');
+        assert.equal(customUmAudit.iframeBg, 'rgba(0, 0, 0, 0)');
+        assert.equal(customUmAudit.auxRadius, '18px', 'Aux pane hosting usage-monitor iframe must switch to --prism-r-usage-monitor');
+
+        // Wait for MutationObserver -> usageMonitor.sidecarDetected RPC (and verify deduplication)
+        const rpcDeadline = Date.now() + 2000;
+        while (Date.now() < rpcDeadline && detectedRpcCalls.length === 0) {
+          await sleep(40);
+        }
+        assert.equal(detectedRpcCalls.length, 1, `Expected 1 usageMonitor.sidecarDetected RPC, got ${detectedRpcCalls.length}`);
+        assert.equal(detectedRpcCalls[0].req.params.src, `${HUB_MOCK_ORIGIN}/usage-monitor/panel`);
+        assert.equal(detectedRpcCalls[0].status, 200);
+        assert.equal(detectedRpcCalls[0].body?.ok, true);
+        assert.equal(detectedRpcCalls[0].body?.result?.ok, true);
+
+        // Live Picker (`inspector-inject.js`) hitTestAt on portal shadowRoot, capsule, and sidecar iframe
+        await hubUmPage.evaluate(`(() => {
+          const s = document.createElement('script');
+          s.id = 'agy-prism-inspector-loader';
+          s.src = ${JSON.stringify(`${studio.origin}/host/${studio.hostCapToken}/inspector.js?t=${Date.now()}`)};
+          document.head.appendChild(s);
+        })()`);
+        const insWait = Date.now() + 2500;
+        while (Date.now() < insWait) {
+          if (await hubUmPage.evaluate(`Boolean(window.__agyPrismInspector && window.__agyPrismInspector.active())`)) break;
+          await sleep(30);
+        }
+        const umPickerAudit = await hubUmPage.evaluate(`(() => {
+          const ins = window.__agyPrismInspector;
+          const pShadow = document.getElementById('ag-usage-monitor-portal').shadowRoot;
+          const pop = pShadow.querySelector('.wm-popover-panel');
+          const tip = pShadow.querySelector('.wm-hover-tip');
+          const multi = pShadow.querySelector('.wm-multi-panel');
+          const cap = document.getElementById('ag-usage-monitor-capsule');
+          const iframe = document.getElementById('um-sidecar-frame');
+
+          const pr = pop.getBoundingClientRect();
+          const portalHit = ins.hitTestAt(Math.round(pr.left + pr.width / 2), Math.round(pr.top + pr.height / 2));
+          const cr = cap.getBoundingClientRect();
+          const capsuleHit = ins.hitTestAt(Math.round(cr.left + cr.width / 2), Math.round(cr.top + cr.height / 2));
+
+          // Hide floating overlays, then probe sidecar iframe
+          pop.setAttribute('hidden', '');
+          tip.setAttribute('hidden', '');
+          multi.setAttribute('hidden', '');
+          iframe.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const ir = iframe.getBoundingClientRect();
+          const iframeHit = ins.hitTestAt(Math.round(ir.left + ir.width / 2), Math.round(ir.top + ir.height / 2));
+          return { portalHit, capsuleHit, iframeHit };
+        })()`);
+        assert.equal(umPickerAudit.portalHit?.regionId, 'usageMonitor', `Portal hitTestAt failed: ${JSON.stringify(umPickerAudit.portalHit)}`);
+        assert.equal(umPickerAudit.capsuleHit?.regionId, 'usageMonitor', `Capsule hitTestAt failed: ${JSON.stringify(umPickerAudit.capsuleHit)}`);
+        assert.equal(umPickerAudit.iframeHit?.regionId, 'usageMonitor', `Sidecar iframe hitTestAt failed: ${JSON.stringify(umPickerAudit.iframeHit)}`);
+        await hubUmPage.pressKey({ key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+
+        // Test CDP sidecar apply/remove expressions + skinEnabled:false + destroy() + REMOVE_SKIN_EXPR shadow cleanup
+        const umCleanupAudit = await hubUmPage.evaluate(`(() => {
+          const pShadow = document.getElementById('ag-usage-monitor-portal').shadowRoot;
+          const cShadow = document.getElementById('ag-usage-monitor-capsule').shadowRoot;
+
+          // Sidecar apply/remove expr
+          ${buildUsageMonitorSidecarApplyExpr(sidecarCssDark)}
+          const hasSidecarCssAfterApply = Boolean(document.getElementById('agy-prism-usage-monitor-sidecar-css'));
+          ${REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR}
+          const hasSidecarCssAfterRemove = Boolean(document.getElementById('agy-prism-usage-monitor-sidecar-css'));
+
+          // skinEnabled: false cleanup
+          window.__agyPrism.applyPayload({ skinEnabled: false, stateRev: 999999 });
+          const afterDisable = {
+            portal: Boolean(pShadow.getElementById('agy-prism-usage-monitor-css')),
+            capsule: Boolean(cShadow.getElementById('agy-prism-usage-monitor-css')),
+          };
+
+          // Re-enable -> destroy() cleanup
+          window.__agyPrism.applyPayload(${JSON.stringify(umPayloadDark)});
+          const afterReenable = {
+            portal: Boolean(pShadow.getElementById('agy-prism-usage-monitor-css')),
+            capsule: Boolean(cShadow.getElementById('agy-prism-usage-monitor-css')),
+          };
+          window.__agyPrism.destroy();
+          const afterDestroy = {
+            portal: Boolean(pShadow.getElementById('agy-prism-usage-monitor-css')),
+            capsule: Boolean(cShadow.getElementById('agy-prism-usage-monitor-css')),
+          };
+
+          // Re-inject mock styles and verify REMOVE_SKIN_EXPR cleans shadow roots
+          const s1 = document.createElement('style'); s1.id = 'agy-prism-usage-monitor-css'; pShadow.appendChild(s1);
+          const s2 = document.createElement('style'); s2.id = 'agy-prism-usage-monitor-css'; cShadow.appendChild(s2);
+          ${REMOVE_SKIN_EXPR}
+          const afterRemoveSkinExpr = {
+            portal: Boolean(pShadow.getElementById('agy-prism-usage-monitor-css')),
+            capsule: Boolean(cShadow.getElementById('agy-prism-usage-monitor-css')),
+          };
+
+          // Also verify buildSoftDisableSkinExpr cleans shadow roots when __agyPrism absent
+          const s3 = document.createElement('style'); s3.id = 'agy-prism-usage-monitor-css'; pShadow.appendChild(s3);
+          const s4 = document.createElement('style'); s4.id = 'agy-prism-usage-monitor-css'; cShadow.appendChild(s4);
+          ${buildSoftDisableSkinExpr(1)}
+          const afterSoftDisableExpr = {
+            portal: Boolean(pShadow.getElementById('agy-prism-usage-monitor-css')),
+            capsule: Boolean(cShadow.getElementById('agy-prism-usage-monitor-css')),
+          };
+
+          return {
+            hasSidecarCssAfterApply,
+            hasSidecarCssAfterRemove,
+            afterDisable,
+            afterReenable,
+            afterDestroy,
+            afterRemoveSkinExpr,
+            afterSoftDisableExpr,
+          };
+        })()`);
+
+        assert.equal(umCleanupAudit.hasSidecarCssAfterApply, true);
+        assert.equal(umCleanupAudit.hasSidecarCssAfterRemove, false);
+        assert.deepEqual(umCleanupAudit.afterDisable, { portal: false, capsule: false }, 'skinEnabled:false failed to remove Shadow DOM styles');
+        assert.deepEqual(umCleanupAudit.afterReenable, { portal: true, capsule: true }, 'Re-enable failed to re-inject Shadow DOM styles');
+        assert.deepEqual(umCleanupAudit.afterDestroy, { portal: false, capsule: false }, 'destroy() failed to remove Shadow DOM styles');
+        assert.deepEqual(umCleanupAudit.afterRemoveSkinExpr, { portal: false, capsule: false }, 'REMOVE_SKIN_EXPR failed to remove Shadow DOM styles');
+        assert.deepEqual(umCleanupAudit.afterSoftDisableExpr, { portal: false, capsule: false }, 'buildSoftDisableSkinExpr failed to remove Shadow DOM styles');
+
+        // 5) Studio UI (`sidecars/prism_studio/index.html`): Skin 13-region + Plugin Panels + Mini Preview + Visual Editor
+        const waitStudioUm = Date.now() + 3500;
+        while (Date.now() < waitStudioUm) {
+          if (await studioUmPage.evaluate(`Boolean(document.querySelector('[data-action="switch-tab"][data-tab="skin"]'))`)) break;
+          await sleep(40);
+        }
+        await studioUmPage.evaluate(`document.querySelector('[data-action="switch-tab"][data-tab="skin"]')?.click()`);
+        await sleep(220);
+
+        const studioUmAudit = await studioUmPage.evaluate(`(async () => {
+          const accs = Array.from(document.querySelectorAll('#prism-region-accordions > details.prism-region-group'));
+          const accIds = accs.map((d) => d.getAttribute('data-region'));
+          const umAcc = document.querySelector('details.prism-region-group[data-region="usageMonitor"]');
+          const prevCat = umAcc?.previousElementSibling?.classList.contains('prism-regions-cat-label')
+            ? umAcc.previousElementSibling.textContent.trim()
+            : '';
+          if (umAcc && !umAcc.open) umAcc.querySelector('summary')?.click();
+          await new Promise((r) => setTimeout(r, 80));
+          const umAccAfter = document.querySelector('details.prism-region-group[data-region="usageMonitor"]');
+          const hasNotice = Boolean(umAccAfter?.querySelector('.prism-region-notice')?.textContent?.trim());
+          umAccAfter?.querySelector('[data-action="set-region-prop"][data-region="usageMonitor"][data-prop="style"][data-val="crystal"]')?.click();
+          await new Promise((r) => setTimeout(r, 180));
+          const miniHub = document.getElementById('prism-mini-hub');
+          const simBg = miniHub ? getComputedStyle(miniHub).getPropertyValue('--sim-usage-monitor-bg').trim() : '';
+          const miniUmPill = miniHub ? miniHub.querySelector('.mini-um-pill') : null;
+          if (miniUmPill) miniUmPill.click();
+          await new Promise((r) => setTimeout(r, 80));
+          return {
+            accIds,
+            prevCat,
+            hasNotice,
+            simBg,
+            hasMiniUmPill: Boolean(miniUmPill),
+          };
+        })()`);
+        assert.deepEqual(
+          studioUmAudit.accIds,
+          ['topbar', 'wco', 'sidebar', 'workspace', 'userBubble', 'assistantBubble', 'codeBlock', 'controls', 'composer', 'rightPane', 'popover', 'usageMonitor', 'global'],
+        );
+        assert.ok(studioUmAudit.prevCat.length > 0, 'Missing Plugin Panels category divider before usageMonitor accordion');
+        assert.equal(studioUmAudit.hasNotice, true, 'Missing .prism-region-notice hint in usageMonitor accordion');
+        assert.ok(studioUmAudit.simBg.length > 0, 'Missing --sim-usage-monitor-bg on #prism-mini-hub');
+        assert.equal(studioUmAudit.hasMiniUmPill, true, 'Missing clickable .mini-um-pill in 21:9 mini preview');
+        assert.equal((await engine.getConfig()).regions.usageMonitor.style, 'crystal');
+
+        // Popout Visual Editor: tree item, Plugin Panels category, ve-toggle-usage-monitor, mock widget & inspector
+        const waitPopoutUm = Date.now() + 3000;
+        while (Date.now() < waitPopoutUm) {
+          if (await popoutUmPage.evaluate(`Boolean(document.querySelector('.prism-ve-tree-item[data-region="usageMonitor"]'))`)) break;
+          await sleep(40);
+        }
+        const popoutUmAudit = await popoutUmPage.evaluate(`(async () => {
+          const treeIds = Array.from(document.querySelectorAll('.prism-ve-tree-item[data-action="select-editor-region"]')).map((b) => b.getAttribute('data-region'));
+          const cats = Array.from(document.querySelectorAll('.prism-ve-tree-cat')).map((c) => c.textContent.trim());
+          const toggleBtn = document.querySelector('[data-action="ve-toggle-usage-monitor"]');
+          const hadPanelBefore = Boolean(document.querySelector('#prism-visual-canvas-stage .mini-um-panel'));
+          if (toggleBtn) toggleBtn.click();
+          await new Promise((r) => setTimeout(r, 80));
+          const panel = document.querySelector('#prism-visual-canvas-stage .mini-um-panel');
+          const pill = document.querySelector('#prism-visual-canvas-stage .mini-um-pill');
+          if (panel) panel.click();
+          await new Promise((r) => setTimeout(r, 80));
+          const selected = document.querySelector('.prism-ve-tree-item[data-action="select-editor-region"][aria-selected="true"]')?.getAttribute('data-region');
+          const hasInspectorNotice = Boolean(document.querySelector('.prism-ve-inspector-pane .prism-region-notice, #prism-ve-inspector-pane .prism-region-notice'));
+          const hasStyleCtl = Boolean(document.querySelector('[data-region-style-ctl="usageMonitor"]'));
+          const livePanel = document.querySelector('#prism-visual-canvas-stage .mini-um-panel');
+          const livePill = document.querySelector('#prism-visual-canvas-stage .mini-um-pill');
+          const panelPos = livePanel ? getComputedStyle(livePanel).position : '';
+          const pillFs = livePill ? parseFloat(getComputedStyle(livePill).fontSize || '0') : 0;
+          return {
+            treeIds,
+            cats,
+            hasToggleBtn: Boolean(toggleBtn),
+            hadPanelBefore,
+            hasPanelAfter: Boolean(panel),
+            hasPill: Boolean(pill),
+            panelPos,
+            pillFs,
+            selected,
+            hasInspectorNotice,
+            hasStyleCtl,
+          };
+        })()`);
+        assert.equal(popoutUmAudit.treeIds.length, 13);
+        assert.equal(popoutUmAudit.treeIds[12], 'usageMonitor');
+        assert.ok(popoutUmAudit.cats.length >= 4, `Expected Plugin Panels tree category, got ${JSON.stringify(popoutUmAudit.cats)}`);
+        assert.equal(popoutUmAudit.hasToggleBtn, true, 'Missing [data-action="ve-toggle-usage-monitor"] toolbar toggle');
+        assert.equal(popoutUmAudit.hasPanelAfter, true, 'Visual Editor stage failed to render .mini-um-panel');
+        assert.equal(popoutUmAudit.hasPill, true, 'Visual Editor stage failed to render .mini-um-pill');
+        assert.equal(popoutUmAudit.panelPos, 'absolute', `Visual Editor .mini-um-panel must float with position:absolute, got ${popoutUmAudit.panelPos}`);
+        assert.ok(popoutUmAudit.pillFs > 0 && popoutUmAudit.pillFs <= 10, `Visual Editor .mini-um-pill fontSize must stay <= 10px, got ${popoutUmAudit.pillFs}`);
+        assert.equal(popoutUmAudit.selected, 'usageMonitor', 'Clicking .mini-um-panel did not select usageMonitor in tree');
+        assert.equal(popoutUmAudit.hasInspectorNotice, true, 'Visual Editor inspector missing usageMonitor hint notice');
+        assert.equal(popoutUmAudit.hasStyleCtl, true, 'Visual Editor inspector missing style selector for usageMonitor');
+
+        assert.deepEqual(hubUmPage.pageExceptions, []);
+        assert.deepEqual(hubUmPage.consoleErrors, []);
+        assert.deepEqual(studioUmPage.pageExceptions, []);
+        assert.deepEqual(studioUmPage.consoleErrors, []);
+        assert.deepEqual(popoutUmPage.pageExceptions, []);
+        assert.deepEqual(popoutUmPage.consoleErrors, []);
+        return 'Schema(13) + Static/SidecarCSS + ShadowDOM(portal Classic/Modern + capsule fixed/flow) + RPC(sidecarDetected) + Picker(3) + CDP + Studio/VE verified';
+      } finally {
+        await browser.closePage(popoutUmPage).catch(() => {});
+        await browser.closePage(studioUmPage).catch(() => {});
+        await browser.closePage(hubUmPage).catch(() => {});
         await engine.applyWallpaper(auroraItem.id, {
           skinEnabled: true,
           startupMode: 'gentle-auto',

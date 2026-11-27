@@ -42,6 +42,8 @@ export const REGION_UI_ORDER = Object.freeze([
   'composer',
   'rightPane',
   'popover',
+  // Third-Party Plugin Panels
+  'usageMonitor',
   // Global Canvas, Media & Visual Extensions
   'global',
 ]);
@@ -72,6 +74,7 @@ export const REGION_RESET_EXTRA_KEYS = Object.freeze({
   composer: Object.freeze({ caretColor: DEFAULT_CONFIG.caretColor }),
   rightPane: Object.freeze({ rightSidebarRadius: DEFAULT_CONFIG.rightSidebarRadius }),
   popover: Object.freeze({ floaterSolidBase: DEFAULT_CONFIG.floaterSolidBase }),
+  usageMonitor: Object.freeze({}),
 });
 
 // Extra Studio-specific bilingual labels supplementing shared/i18n.mjs
@@ -271,6 +274,7 @@ function readDismissedUpdateVersion() {
 // Single mutable reactive state container (no `export let` live bindings).
 export const store = {
   ready: false,
+  dormant: false,
   activeTab: 'library', // 'library' | 'skin' | 'playback' | 'system'
   config: sanitizeConfig(DEFAULT_CONFIG),
   skinEnabled: true,
@@ -362,6 +366,7 @@ export const store = {
   canvasPanX: 0,
   canvasPanY: 0,
   canvasShowPopover: false,
+  canvasShowUsageMonitor: false,
   canvasShowEmptyLogo: false,
   canvasPreviewTheme: null, // null (follow config) | 'dark' | 'light'
 
@@ -467,6 +472,8 @@ export const store = {
     frozenThumbLru: new Map(),
     miniStageObserver: null,
     rootResizeObserver: null,
+    searchDebounceTimer: null,
+    opticalSyncRafId: 0,
   },
 };
 
@@ -581,6 +588,13 @@ export function withStaticPreviewParam(url) {
   if (/(?:[?&])static=1(?:&|$)/.test(base)) return trimmed;
   const sep = base.includes('?') ? '&' : '?';
   return `${base}${sep}static=1${hash}`;
+}
+
+export function isStudioDormantOrHidden() {
+  if (typeof document === 'undefined') return false;
+  if (document.hidden || (document.visibilityState !== undefined && document.visibilityState !== 'visible')) return true;
+  if (store.dormant || store.runtime?.isDormant) return true;
+  return document.documentElement?.dataset?.prismDormant === '1';
 }
 
 export function isStudioViewportActive() {
@@ -767,8 +781,16 @@ export function getActiveId() {
   return store.activeItem?.id || store.config.activeWallpaperId || store.config.wallpaperId || '';
 }
 
+let effConfigCache = { configRef: null, activeId: '', eff: null };
+
 export function getEffectiveConfig() {
-  return resolveEffectiveConfig(store.config, getActiveId());
+  const activeId = getActiveId();
+  if (effConfigCache.configRef === store.config && effConfigCache.activeId === activeId && effConfigCache.eff) {
+    return effConfigCache.eff;
+  }
+  const eff = resolveEffectiveConfig(store.config, activeId);
+  effConfigCache = { configRef: store.config, activeId, eff };
+  return eff;
 }
 
 export function getResolvedPolarity(eff = getEffectiveConfig()) {
@@ -1166,19 +1188,22 @@ export function setSaveStatus(status, errorMsg = '') {
     if (primary) nodes.add(primary);
     document.querySelectorAll('[data-autosave-indicator="true"]').forEach((el) => nodes.add(el));
     for (const el of nodes) {
+      if (el.dataset.state === next && next !== 'error') continue;
       el.dataset.state = next;
       if (next === 'saving') {
-        el.textContent = `◌ ${tr('autosave.saving')}`;
-        el.title = '';
+        const txt = `◌ ${tr('autosave.saving')}`;
+        if (el.textContent !== txt) el.textContent = txt;
+        if (el.title) el.title = '';
       } else if (next === 'saved') {
-        el.textContent = tr('autosave.saved');
-        el.title = '';
+        const txt = tr('autosave.saved');
+        if (el.textContent !== txt) el.textContent = txt;
+        if (el.title) el.title = '';
       } else if (next === 'error') {
         el.innerHTML = `<button type="button" class="prism-autosave-retry" data-action="retry-config-flush">${esc(tr('autosave.error'))} · ${esc(tr('autosave.retry'))}</button>`;
         el.title = store.saveError;
       } else {
-        el.textContent = '';
-        el.title = '';
+        if (el.textContent) el.textContent = '';
+        if (el.title) el.title = '';
       }
     }
   }
@@ -1195,19 +1220,21 @@ export function setSaveStatus(status, errorMsg = '') {
   hooks.onSaveStatusChange(next, store.saveError);
 }
 
-export function applyLocalPatch(rawPatch, routeThroughPin = true) {
+export function applyLocalPatch(rawPatch, routeThroughPin = true, opts = {}) {
   const patch = routeThroughPin ? buildConfigPatchForKey(rawPatch) : rawPatch;
   store.config = sanitizeConfig(patch, store.config);
   if (patch && 'skinEnabled' in patch) {
     store.skinEnabled = Boolean(patch.skinEnabled);
   }
-  hooks.syncOpticalCssVars();
+  if (!opts?.deferOpticalSync) {
+    hooks.syncOpticalCssVars();
+  }
   return patch;
 }
 
-export function queueConfigPatch(rawPatch, immediate = false, routeThroughPin = true) {
+export function queueConfigPatch(rawPatch, immediate = false, routeThroughPin = true, opts = {}) {
   const rt = store.runtime;
-  const patch = applyLocalPatch(rawPatch, routeThroughPin);
+  const patch = applyLocalPatch(rawPatch, routeThroughPin, opts);
   rt.pendingConfigPatch = mergeConfigPatches(rt.pendingConfigPatch, patch);
   if (rt.configRetryTimer) {
     clearTimeout(rt.configRetryTimer);
@@ -1858,15 +1885,68 @@ export function evaluateWeCondition(expr, valuesMap) {
 // ============================================================================
 // Library Model, Queue & State Change Signatures
 // ============================================================================
+const itemSearchHayCache = new WeakMap();
+let libraryModelCache = null;
+
+function getItemSearchHaystack(it) {
+  const title = it.title || '';
+  const tags = Array.isArray(it.tags) ? it.tags : null;
+  const tagsLen = tags ? tags.length : 0;
+  const wid = it.workshopId || '';
+  const src = it.source || '';
+  const kind = it.kind || '';
+  const cached = itemSearchHayCache.get(it);
+  if (
+    cached &&
+    cached.title === title &&
+    cached.tagsLen === tagsLen &&
+    cached.wid === wid &&
+    cached.src === src &&
+    cached.kind === kind
+  ) {
+    return cached.hay;
+  }
+  const hay = `${title} ${tags ? tags.join(' ') : ''} ${wid} ${src} ${kind}`.toLowerCase();
+  itemSearchHayCache.set(it, { title, tagsLen, wid, src, kind, hay });
+  return hay;
+}
+
 export function computeLibraryModel() {
-  const playable = store.items.filter((it) => it && it.kind !== 'application');
-  const hiddenSet = new Set(store.config.hiddenIds || []);
-  const favSet = new Set(store.config.favorites || []);
-  const kindSet = new Set(store.config.typeFilter?.length ? store.config.typeFilter : LIBRARY_KINDS);
-  const ratingSet = new Set(
-    store.config.contentRatingFilter?.length ? store.config.contentRatingFilter : CONTENT_RATINGS,
-  );
+  const itemsRef = store.items;
+  const hiddenRef = store.config.hiddenIds || null;
+  const favRef = store.config.favorites || null;
+  const typeRef = store.config.typeFilter || null;
+  const ratingRef = store.config.contentRatingFilter || null;
   const q = String(store.searchQuery || '').trim().toLowerCase();
+  const itemsLen = Array.isArray(itemsRef) ? itemsRef.length : 0;
+  const hiddenLen = Array.isArray(hiddenRef) ? hiddenRef.length : 0;
+  const favLen = Array.isArray(favRef) ? favRef.length : 0;
+  const typeLen = Array.isArray(typeRef) ? typeRef.length : 0;
+  const ratingLen = Array.isArray(ratingRef) ? ratingRef.length : 0;
+
+  if (
+    libraryModelCache &&
+    libraryModelCache.itemsRef === itemsRef &&
+    libraryModelCache.itemsLen === itemsLen &&
+    libraryModelCache.hiddenRef === hiddenRef &&
+    libraryModelCache.hiddenLen === hiddenLen &&
+    libraryModelCache.favRef === favRef &&
+    libraryModelCache.favLen === favLen &&
+    libraryModelCache.typeRef === typeRef &&
+    libraryModelCache.typeLen === typeLen &&
+    libraryModelCache.ratingRef === ratingRef &&
+    libraryModelCache.ratingLen === ratingLen &&
+    libraryModelCache.libScope === store.libScope &&
+    libraryModelCache.q === q
+  ) {
+    return libraryModelCache.model;
+  }
+
+  const playable = itemsRef.filter((it) => it && it.kind !== 'application');
+  const hiddenSet = new Set(hiddenRef || []);
+  const favSet = new Set(favRef || []);
+  const kindSet = new Set(typeLen ? typeRef : LIBRARY_KINDS);
+  const ratingSet = new Set(ratingLen ? ratingRef : CONTENT_RATINGS);
 
   const kindCounts = Object.fromEntries(LIBRARY_KINDS.map((k) => [k, 0]));
   const ratingCounts = Object.fromEntries(CONTENT_RATINGS.map((r) => [r, 0]));
@@ -1900,13 +1980,12 @@ export function computeLibraryModel() {
     if (!ratingSet.has(r)) continue;
 
     if (q) {
-      const hay = `${it.title || ''} ${(it.tags || []).join(' ')} ${it.workshopId || ''} ${it.source || ''} ${it.kind || ''}`.toLowerCase();
-      if (!hay.includes(q)) continue;
+      if (!getItemSearchHaystack(it).includes(q)) continue;
     }
     visibleItems.push(it);
   }
 
-  return {
+  const model = {
     totalPlayable: playable.length,
     visibleItems,
     hiddenItems,
@@ -1921,6 +2000,22 @@ export function computeLibraryModel() {
     kindSet,
     ratingSet,
   };
+  libraryModelCache = {
+    itemsRef,
+    itemsLen,
+    hiddenRef,
+    hiddenLen,
+    favRef,
+    favLen,
+    typeRef,
+    typeLen,
+    ratingRef,
+    ratingLen,
+    libScope: store.libScope,
+    q,
+    model,
+  };
+  return model;
 }
 
 export function computeQuickQueueItems(limit = 4) {

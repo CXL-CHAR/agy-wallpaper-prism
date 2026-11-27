@@ -111,6 +111,7 @@
     'composer',
     'rightPane',
     'popover',
+    'usageMonitor',
   ];
   var SURFACE_TINT_BOUNDS = {
     topbar: { min: 0, max: 0.98 },
@@ -125,6 +126,7 @@
     composer: { min: 0, max: 0.98 },
     rightPane: { min: 0, max: 0.98 },
     popover: { min: 0.5, max: 0.99 },
+    usageMonitor: { min: 0, max: 0.99 },
   };
   var GLASS_STYLES = ['none', 'frosted', 'crystal', 'tinted', 'solid'];
   var STYLE_CYCLE_ORDER = [null, 'none', 'frosted', 'crystal', 'tinted', 'solid'];
@@ -371,6 +373,7 @@
       compCat_shell: '框架与工作区',
       compCat_chat: '对话气泡与代码',
       compCat_controls: '卡片、控件与浮窗',
+      compCat_plugins: '第三方插件面板',
       comp_topbar: '顶部菜单胶囊',
       comp_wco: '右上角窗口控制胶囊',
       wcoNeedsTransparent: '请先开启右上角控制按钮透明',
@@ -385,6 +388,7 @@
       comp_card: '扩展与接管卡片',
       comp_controls: '按钮与交互控件',
       comp_popover: '浮窗菜单与快捷面板',
+      comp_usageMonitor: 'Usage & Speed Monitor 面板',
       style_auto: '跟随',
       style_autoNoBlur: '默认无雾',
       style_autoFrosted: '跟随·磨砂',
@@ -495,6 +499,7 @@
       compCat_shell: 'Shell & Panes',
       compCat_chat: 'Chat Bubbles & Code',
       compCat_controls: 'Cards, Controls & Popovers',
+      compCat_plugins: 'Plugin Panels',
       comp_topbar: 'Topbar Menu Pills',
       comp_wco: 'Window Control Pill (WCO)',
       wcoNeedsTransparent: 'Enable transparent window controls first',
@@ -509,6 +514,7 @@
       comp_card: 'Extension & Takeover Cards',
       comp_controls: 'Host Controls & Pills',
       comp_popover: 'Popovers & Quick Prism',
+      comp_usageMonitor: 'Usage & Speed Monitor',
       style_auto: 'Auto',
       style_autoNoBlur: 'No Blur',
       style_autoFrosted: 'Auto·Frost',
@@ -1203,6 +1209,11 @@
       var minCardFloor = light ? 0.62 : 0.48;
       alpha = Math.max(rawCardA, minCardFloor * gf);
       contrastMin = light ? 0.42 : 0.32;
+    } else if (comp === 'usageMonitor') {
+      var rawUmA = light ? clamp(g * 0.94, 0.62, 0.97) : clamp(g * 0.92, 0.54, 0.96);
+      var minUmFloor = contrastFloor ? (light ? 0.68 : 0.56) : 0.20;
+      alpha = Math.max(rawUmA, minUmFloor * gf);
+      contrastMin = light ? 0.42 : 0.34;
     } else {
       alpha = g;
     }
@@ -2128,16 +2139,34 @@
     return 'dark';
   }
 
+  var lastAppliedTheme = '';
+  var lastAppliedAccent = '';
+  var lastPositionSig = '';
+  var posRaf = 0;
+  var themeSyncTimer = 0;
+  var panelStyleElRef = null;
+
   function syncHostTheme() {
     store.theme = detectTheme();
     if (!els.root) return;
-    els.root.setAttribute('data-theme', store.theme);
+    if (lastAppliedTheme !== store.theme) {
+      els.root.setAttribute('data-theme', store.theme);
+      lastAppliedTheme = store.theme;
+    }
     var acc = '';
     try {
-      acc = getComputedStyle(doc.documentElement).getPropertyValue('--prism-accent').trim();
-      if (!acc && doc.body) acc = getComputedStyle(doc.body).getPropertyValue('--primary').trim();
+      if (doc.documentElement && doc.documentElement.style) {
+        acc = doc.documentElement.style.getPropertyValue('--prism-accent').trim();
+      }
+      if (!acc && ui.open) {
+        acc = getComputedStyle(doc.documentElement).getPropertyValue('--prism-accent').trim();
+        if (!acc && doc.body) acc = getComputedStyle(doc.body).getPropertyValue('--primary').trim();
+      }
     } catch (_) {}
-    if (acc && /^#|rgb/i.test(acc)) els.root.style.setProperty('--pp-accent', acc);
+    if (acc && /^#|rgb/i.test(acc) && acc !== lastAppliedAccent) {
+      els.root.style.setProperty('--pp-accent', acc);
+      lastAppliedAccent = acc;
+    }
   }
 
   function applyOptimisticSkinEnabled(enabled) {
@@ -2308,8 +2337,8 @@
     var pillMounted = mountInlinePill();
     var mode = String(cfgVal('triggerMode') || 'both');
     var showOrb = mode === 'corner' || mode === 'both' || (mode === 'pill' && !pillMounted);
-    els.orb.hidden = !showOrb;
 
+    // Batch all layout reads before mutating orb/sheet visibility or styles
     var vw = Math.max(320, W.innerWidth || 1280);
     var vh = Math.max(280, W.innerHeight || 800);
     var left = 12;
@@ -2334,25 +2363,48 @@
 
     left = clamp(left, 8, vw - 36);
     bottom = clamp(bottom, 8, vh - 36);
-    els.orb.style.left = left + 'px';
-    els.orb.style.bottom = bottom + 'px';
 
     var sheetW = Math.min(384, vw - 16);
+    var nextSheetLeft, nextSheetTop, nextSheetBot, nextSheetMaxH;
     if (ui.pos) {
       var sx = clamp(ui.pos.x, 8, Math.max(8, vw - sheetW - 8));
       var sy = clamp(ui.pos.y, 8, Math.max(8, vh - 140));
-      els.sheet.style.left = sx + 'px';
-      els.sheet.style.top = sy + 'px';
-      els.sheet.style.bottom = 'auto';
-      els.sheet.style.maxHeight = Math.max(240, Math.min(560, vh - sy - 8)) + 'px';
+      nextSheetLeft = sx + 'px';
+      nextSheetTop = sy + 'px';
+      nextSheetBot = 'auto';
+      nextSheetMaxH = Math.max(240, Math.min(560, vh - sy - 8)) + 'px';
     } else {
       var sLeft = clamp(left, 8, Math.max(8, vw - sheetW - 8));
       var sBot = showOrb ? bottom + 36 : 48;
       if (vh - sBot < 280) sBot = 12;
-      els.sheet.style.left = sLeft + 'px';
-      els.sheet.style.top = 'auto';
-      els.sheet.style.bottom = sBot + 'px';
-      els.sheet.style.maxHeight = Math.max(240, Math.min(560, vh - sBot - 10)) + 'px';
+      nextSheetLeft = sLeft + 'px';
+      nextSheetTop = 'auto';
+      nextSheetBot = sBot + 'px';
+      nextSheetMaxH = Math.max(240, Math.min(560, vh - sBot - 10)) + 'px';
+    }
+
+    var nextSig = (showOrb ? 1 : 0) + '|' + left + '|' + bottom + '|' + nextSheetLeft + '|' + nextSheetTop + '|' + nextSheetBot + '|' + nextSheetMaxH;
+    if (nextSig === lastPositionSig) return;
+    lastPositionSig = nextSig;
+
+    els.orb.hidden = !showOrb;
+    els.orb.style.left = left + 'px';
+    els.orb.style.bottom = bottom + 'px';
+    els.sheet.style.left = nextSheetLeft;
+    els.sheet.style.top = nextSheetTop;
+    els.sheet.style.bottom = nextSheetBot;
+    els.sheet.style.maxHeight = nextSheetMaxH;
+  }
+
+  function schedulePositionTriggersAndSheet() {
+    if (destroyed || posRaf) return;
+    if (typeof W.requestAnimationFrame === 'function') {
+      posRaf = W.requestAnimationFrame(function () {
+        posRaf = 0;
+        if (!destroyed && mounted) positionTriggersAndSheet();
+      });
+    } else {
+      positionTriggersAndSheet();
     }
   }
 
@@ -2946,11 +2998,13 @@
     els.compCatShell = h('div', { class: 'pp-comp-cat' });
     els.compCatChat = h('div', { class: 'pp-comp-cat' });
     els.compCatControls = h('div', { class: 'pp-comp-cat' });
+    els.compCatPlugins = h('div', { class: 'pp-comp-cat' });
     var compRows = [];
     SURFACE_TINT_COMPONENTS.forEach(function (cid) {
       if (cid === 'topbar') compRows.push(els.compCatShell);
       else if (cid === 'userBubble') compRows.push(els.compCatChat);
       else if (cid === 'card') compRows.push(els.compCatControls);
+      else if (cid === 'usageMonitor') compRows.push(els.compCatPlugins);
       compRows.push(buildComponentOpacityRow(cid));
     });
     compRows.push(els.compResetAllBtn);
@@ -3492,7 +3546,7 @@
       }
     }
 
-    // Per-Component Glass Depth Accordion (12 components with resolveComponentDefaultAlpha Auto-follow & style cycler)
+    // Per-Component Glass Depth Accordion (13 components with resolveComponentDefaultAlpha Auto-follow & style cycler)
     var effOptics = effectiveOpticsCfg();
     var isLightTheme = store.theme === 'light';
     var wcoDisabled = cfgVal('transparentWindowControls') === false;
@@ -3502,6 +3556,7 @@
     if (els.compCatShell) els.compCatShell.textContent = tr('compCat_shell');
     if (els.compCatChat) els.compCatChat.textContent = tr('compCat_chat');
     if (els.compCatControls) els.compCatControls.textContent = tr('compCat_controls');
+    if (els.compCatPlugins) els.compCatPlugins.textContent = tr('compCat_plugins');
     for (var ci = 0; ci < SURFACE_TINT_COMPONENTS.length; ci += 1) {
       var cid = SURFACE_TINT_COMPONENTS[ci];
       var cr = compSliderRefs[cid];
@@ -3779,13 +3834,14 @@
           stopHousekeepTimer();
           return;
         }
+        if (doc.hidden) return;
         var curMode = String(cfgVal('triggerMode') || 'both');
         var curWantPill = curMode === 'pill' || curMode === 'both';
         if (!curWantPill) {
           stopHousekeepTimer();
           return;
         }
-        if (!els.root.isConnected || !doc.getElementById(STYLE_ID) || !doc.getElementById(PILL_ID)) {
+        if (!els.root.isConnected || !(panelStyleElRef && panelStyleElRef.isConnected) || !doc.getElementById(PILL_ID)) {
           heal();
         }
       }, 8000);
@@ -3793,13 +3849,14 @@
   }
 
   function ensureStyles() {
-    var s = doc.getElementById(STYLE_ID);
+    var s = panelStyleElRef && panelStyleElRef.isConnected ? panelStyleElRef : doc.getElementById(STYLE_ID);
     if (!s) {
       s = doc.createElement('style');
       s.id = STYLE_ID;
       s.textContent = PANEL_CSS;
       (doc.head || doc.documentElement).appendChild(s);
     }
+    panelStyleElRef = s;
   }
 
   function heal() {
@@ -3825,22 +3882,26 @@
     renderAll();
 
     listen(W, 'keydown', handleWindowKeyDown, true);
-    listen(W, 'resize', positionTriggersAndSheet);
+    listen(W, 'resize', schedulePositionTriggersAndSheet);
 
     if (W.MutationObserver) {
       domObserver = new MutationObserver(function () {
         if (destroyed) return;
-        if (!els.root.isConnected || !doc.getElementById(STYLE_ID)) heal();
+        if (!els.root.isConnected || (!(panelStyleElRef && panelStyleElRef.isConnected) && !doc.getElementById(STYLE_ID))) heal();
       });
       try {
         domObserver.observe(doc.body, { childList: true });
       } catch (_) {}
 
       themeObserver = new MutationObserver(function () {
-        if (destroyed) return;
-        var prevTheme = store.theme;
-        syncHostTheme();
-        if (ui.open && store.theme !== prevTheme) renderAll();
+        if (destroyed || themeSyncTimer) return;
+        themeSyncTimer = setTimeout(function () {
+          themeSyncTimer = 0;
+          if (destroyed) return;
+          var prevTheme = store.theme;
+          syncHostTheme();
+          if (ui.open && store.theme !== prevTheme) renderAll();
+        }, 32);
       });
       try {
         themeObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'data-prism-theme'] });
@@ -3897,6 +3958,16 @@
     clearTimeout(patchTimer);
     clearTimeout(searchTimer);
     clearTimeout(toastTimer);
+    clearTimeout(themeSyncTimer);
+    themeSyncTimer = 0;
+    if (posRaf) {
+      try { W.cancelAnimationFrame(posRaf); } catch (_) {}
+      posRaf = 0;
+    }
+    panelStyleElRef = null;
+    lastPositionSig = '';
+    lastAppliedTheme = '';
+    lastAppliedAccent = '';
     stopHousekeepTimer();
     try {
       if (domObserver) domObserver.disconnect();

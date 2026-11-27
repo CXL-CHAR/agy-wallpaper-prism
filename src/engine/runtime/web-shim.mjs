@@ -269,7 +269,14 @@ export function buildWebShimScript(seedProps = {}, options = {}) {
     }
   };
 
-  document.addEventListener('visibilitychange', syncAudioLoop);
+  function syncVisibilityPause() {
+    syncAudioLoop();
+    if (state.listener && typeof state.listener.setPaused === 'function') {
+      try { state.listener.setPaused(Boolean(state.paused || state.occluded || document.hidden)); } catch (_) {}
+    }
+  }
+
+  document.addEventListener('visibilitychange', syncVisibilityPause);
   window.addEventListener('pagehide', stopAudioLoop);
 
   window.__wePushAudio = function (arr) {
@@ -395,7 +402,7 @@ function buildWebWallGLSceneHtml(
   } = {},
 ) {
   const onBattery = Boolean(config.onBattery);
-  const baseFps = Math.max(10, Math.min(60, Number(config.sceneLiveFps) || 30));
+  const baseFps = Math.max(10, Math.min(60, Number(config.sceneLiveFps) || Number(config.fpsCap) || 30));
   const paused = Boolean(config.paused);
   const muted = config.muted !== false;
   const volume = Number.isFinite(Number(config.volume)) ? Math.min(1, Math.max(0, Number(config.volume))) : 0.5;
@@ -564,6 +571,12 @@ function buildWebWallGLSceneHtml(
     return runtime.onBattery ? Math.min(15, runtime.baseFps) : runtime.baseFps;
   };
 
+  var effRenderDpr = function () {
+    var rawDpr = Number(window.devicePixelRatio) || 1;
+    var cap = runtime.onBattery ? 1.0 : 1.5;
+    return Math.max(0.75, Math.min(rawDpr, cap));
+  };
+
   var effVol = function () {
     return runtime.muted ? 0 : runtime.volume;
   };
@@ -607,6 +620,7 @@ function buildWebWallGLSceneHtml(
     volume: effVol(),
     fit: runtime.fit,
     fps: effFps(),
+    renderDpr: effRenderDpr(),
     propsSig: JSON.stringify(runtime.props || {})
   };
 
@@ -709,15 +723,15 @@ function buildWebWallGLSceneHtml(
       return;
     }
     if (!inst) return;
-    if (loadSettled) {
-      var wantPause = shouldPause();
-      if (applied.paused !== wantPause) {
-        applied.paused = wantPause;
-        try {
-          if (wantPause) inst.pause();
-          else inst.resume();
-        } catch (_) {}
+    var wantPause = shouldPause();
+    if (wantPause) {
+      if (!applied.paused) {
+        applied.paused = true;
+        try { inst.pause(); } catch (_) {}
       }
+    } else if (loadSettled && applied.paused) {
+      applied.paused = false;
+      try { inst.resume(); } catch (_) {}
     }
     var wantVol = effVol();
     if (applied.volume !== wantVol) {
@@ -732,6 +746,11 @@ function buildWebWallGLSceneHtml(
     if (applied.fps !== wantFps) {
       applied.fps = wantFps;
       try { inst.setFps(wantFps); } catch (_) {}
+    }
+    var wantDpr = effRenderDpr();
+    if (applied.renderDpr !== wantDpr) {
+      applied.renderDpr = wantDpr;
+      try { if (typeof inst.setRenderDpr === 'function') inst.setRenderDpr(wantDpr); } catch (_) {}
     }
     if (loadSettled && runtime.props) {
       var nextSig = JSON.stringify(runtime.props);
@@ -943,6 +962,14 @@ function buildWebWallGLSceneHtml(
 
   document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
   document.addEventListener('visibilitychange', syncControls);
+  document.addEventListener('freeze', function () {
+    runtime.occluded = true;
+    syncControls();
+  });
+  document.addEventListener('resume', function () {
+    runtime.occluded = false;
+    syncControls();
+  });
   window.addEventListener('pagehide', disposeAll);
   window.addEventListener('beforeunload', disposeAll);
 
@@ -1027,6 +1054,7 @@ function buildWebWallGLSceneHtml(
     inst = WWGL.createScene(host, {
       fit: runtime.fit,
       fps: applied.fps,
+      renderDpr: applied.renderDpr,
       volume: applied.volume,
       autoQuality: cfg.autoQuality !== false,
       localAssets: cfg.weAssetsAvailable ? 'lazy' : 'off',
@@ -1044,6 +1072,7 @@ function buildWebWallGLSceneHtml(
       if (disposed || curGen !== loadGen || fallbackActive) return;
       sceneInfo = info || sceneInfo;
       revealLiveHost();
+      if (shouldPause()) syncControls();
     });
     inst.on('error', function (err) {
       if (disposed || curGen !== loadGen || fallbackActive) return;
@@ -1233,6 +1262,10 @@ export function buildLiveSceneHtml(
     targetY: 0.5
   };
   var rafId = 0;
+  var frameTimer = 0;
+  var cachedBgGrad = null;
+  var cachedBgGradW = 0;
+  var cachedBgGradH = 0;
 
   window.__wp = runtime;
   window.__wpStats = function () {
@@ -1259,6 +1292,10 @@ export function buildLiveSceneHtml(
   }
 
   function stopRenderLoop() {
+    if (frameTimer) {
+      clearTimeout(frameTimer);
+      frameTimer = 0;
+    }
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
@@ -1267,7 +1304,7 @@ export function buildLiveSceneHtml(
   }
 
   function startRenderLoop() {
-    if (!rafId && shouldRender()) {
+    if (!rafId && !frameTimer && shouldRender()) {
       rafId = requestAnimationFrame(render);
     }
   }
@@ -1900,20 +1937,42 @@ export function buildLiveSceneHtml(
   window.addEventListener('pagehide', disposeSceneRuntime);
   window.addEventListener('beforeunload', disposeSceneRuntime);
 
+  function scheduleNextFrame(effFps) {
+    if (disposed || !shouldRender() || rafId || frameTimer) return;
+    if (effFps >= 55) {
+      rafId = requestAnimationFrame(render);
+      return;
+    }
+    var minDelta = 1000 / Math.max(10, effFps);
+    var delay = Math.max(0, Math.floor(minDelta - 4));
+    if (delay >= 8) {
+      frameTimer = setTimeout(function () {
+        frameTimer = 0;
+        if (!disposed && shouldRender() && !rafId) {
+          rafId = requestAnimationFrame(render);
+        }
+      }, delay);
+    } else {
+      rafId = requestAnimationFrame(render);
+    }
+  }
+
   function render(now) {
     rafId = 0;
     if (disposed || !shouldRender()) {
       releaseBgWillChange();
       return;
     }
-    rafId = requestAnimationFrame(render);
     var pointerSettled = Math.abs(runtime.targetX - runtime.pointerX) < 0.002
       && Math.abs(runtime.targetY - runtime.pointerY) < 0.002;
     var effFps = (hasArtwork && !cfg.sceneVideoUrl && !cfg.isBuiltinAurora && pointerSettled)
       ? Math.min(runtime.fps, 30)
       : runtime.fps;
     var minDelta = 1000 / Math.max(10, effFps);
-    if (now - runtime.lastFrameAt < minDelta * 0.92) return;
+    if (now - runtime.lastFrameAt < minDelta * 0.92) {
+      scheduleNextFrame(effFps);
+      return;
+    }
     runtime.lastFrameAt = now;
     runtime.frames += 1;
 
@@ -1926,11 +1985,15 @@ export function buildLiveSceneHtml(
     ctx.clearRect(0, 0, w, h);
 
     if (cfg.isBuiltinAurora || (!cfg.sceneVideoUrl && !hasArtwork)) {
-      var bgGrad = ctx.createLinearGradient(0, 0, w, h);
-      bgGrad.addColorStop(0, '#090b12');
-      bgGrad.addColorStop(0.52, '#101729');
-      bgGrad.addColorStop(1, '#0b0e18');
-      ctx.fillStyle = bgGrad;
+      if (!cachedBgGrad || cachedBgGradW !== w || cachedBgGradH !== h) {
+        cachedBgGrad = ctx.createLinearGradient(0, 0, w, h);
+        cachedBgGrad.addColorStop(0, '#090b12');
+        cachedBgGrad.addColorStop(0.52, '#101729');
+        cachedBgGrad.addColorStop(1, '#0b0e18');
+        cachedBgGradW = w;
+        cachedBgGradH = h;
+      }
+      ctx.fillStyle = cachedBgGrad;
       ctx.fillRect(0, 0, w, h);
 
       var ribbons = [
@@ -1959,17 +2022,21 @@ export function buildLiveSceneHtml(
         layersWrap.style.transform = 'translate3d(' + tx.toFixed(1) + 'px,' + ty.toFixed(1) + 'px,0) scale(' + kbScale.toFixed(4) + ')';
         for (var k = 1; k < layerEls.length; k++) {
           var lEl = layerEls[k];
-          var pxDiff = Number(lEl.dataset.px) || 0;
-          var pyDiff = Number(lEl.dataset.py) || 0;
+          if (lEl._px === undefined) {
+            lEl._px = Number(lEl.dataset.px) || 0;
+            lEl._py = Number(lEl.dataset.py) || 0;
+            lEl._sx = Number(lEl.dataset.sx) || 1;
+            lEl._sy = Number(lEl.dataset.sy) || 1;
+            lEl._rot = Number(lEl.dataset.rot) || 0;
+          }
+          var pxDiff = lEl._px;
+          var pyDiff = lEl._py;
           if (Math.abs(pxDiff) <= 0.001 && Math.abs(pyDiff) <= 0.001) continue;
-          var sx = Number(lEl.dataset.sx) || 1;
-          var sy = Number(lEl.dataset.sy) || 1;
-          var rotDeg = Number(lEl.dataset.rot) || 0;
           var ldx = (0.5 - runtime.pointerX) * (pxDiff * 18);
           var ldy = (0.5 - runtime.pointerY) * (pyDiff * 12);
           lEl.style.transform = 'translate3d(' + ldx.toFixed(1) + 'px,' + ldy.toFixed(1) + 'px,0)'
-            + (Math.abs(rotDeg) > 0.01 ? ' rotate(' + rotDeg.toFixed(3) + 'deg)' : '')
-            + ' scale(' + sx + ',' + sy + ')';
+            + (Math.abs(lEl._rot) > 0.01 ? ' rotate(' + lEl._rot.toFixed(3) + 'deg)' : '')
+            + ' scale(' + lEl._sx + ',' + lEl._sy + ')';
         }
       } else if (bgImg) {
         if (bgImg.style.willChange !== 'transform') bgImg.style.willChange = 'transform';
@@ -1992,6 +2059,7 @@ export function buildLiveSceneHtml(
       ctx.fill();
     }
     ctx.restore();
+    scheduleNextFrame(effFps);
   }
   startRenderLoop();
 })();

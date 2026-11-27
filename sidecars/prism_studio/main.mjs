@@ -3,7 +3,7 @@
 // Serves Sidecar Studio UI (0 Agent Tokens) + all /api/* routes + Passive CDP Host Controller.
 
 import { execFile } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, closeSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
@@ -63,6 +63,7 @@ const FALLBACK_REGION_IDS = Object.freeze([
   'composer',
   'rightPane',
   'popover',
+  'usageMonitor',
 ]);
 
 function getValidRegionIdSet() {
@@ -172,6 +173,9 @@ const PRELOAD_SHIM_JS = `window.__agyDomTranslatorInitialized = true;
   }
 })();`;
 
+const PRELOAD_SHIM_BUF = Buffer.from(PRELOAD_SHIM_JS, 'utf8');
+const PRELOAD_SHIM_ETAG = `"${createHash('sha1').update(PRELOAD_SHIM_BUF).digest('hex').slice(0, 16)}"`;
+
 function resolveDefaultDataDir(explicitDir = '') {
   return resolveDefaultPrismDataDir(explicitDir);
 }
@@ -191,6 +195,89 @@ function buildFallbackStaticCss(skinPayload = {}) {
     `body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background-image: ${safeImg}; background-size: cover; background-position: center; opacity: ${Number(cfg.mediaOpacity ?? 1)}; clip-path: var(--prism-hole-clip, none); }`,
     `body:not([data-has-browser-hole="true"]) { --background: rgba(${baseRgb}, ${sidebarAlpha}); --sidebar: rgba(${baseRgb}, ${sidebarAlpha}); --primary: ${tok.accent || '#669DF6'}; }`,
   ].join('\n');
+}
+
+function splitPreloadSrcSegments(str) {
+  const re = /src=(["'])\/preload\.js\1/g;
+  const staticBufs = [];
+  const quotes = [];
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    staticBufs.push(Buffer.from(str.slice(lastIdx, m.index), 'utf8'));
+    quotes.push(m[1]);
+    lastIdx = m.index + m[0].length;
+  }
+  staticBufs.push(Buffer.from(str.slice(lastIdx), 'utf8'));
+  return { staticBufs, quotes, rawBuf: Buffer.from(str, 'utf8') };
+}
+
+function compileHtmlBootTemplate(rawHtml) {
+  const preloadRe = /<script\b[^>]*\bsrc=(["'])\/preload\.js(?:\?[^"']*)?\1[^>]*>/i;
+  const headRe = /<head(?:\s[^>]*)?>/i;
+  let preBoot = '';
+  let bootPrefix = '';
+  let bootSuffix = '';
+  let postBoot = '';
+  const preloadMatch = preloadRe.exec(rawHtml);
+  if (preloadMatch) {
+    preBoot = rawHtml.slice(0, preloadMatch.index);
+    bootSuffix = '\n  ';
+    postBoot = rawHtml.slice(preloadMatch.index);
+  } else {
+    const headMatch = headRe.exec(rawHtml);
+    if (headMatch) {
+      preBoot = rawHtml.slice(0, headMatch.index + headMatch[0].length);
+      bootPrefix = '\n  ';
+      postBoot = rawHtml.slice(headMatch.index + headMatch[0].length);
+    } else if (rawHtml.includes('</head>')) {
+      const idx = rawHtml.indexOf('</head>');
+      preBoot = rawHtml.slice(0, idx);
+      bootSuffix = '\n';
+      postBoot = rawHtml.slice(idx);
+    } else {
+      bootSuffix = '\n';
+      postBoot = rawHtml;
+    }
+  }
+  return {
+    preSeg: splitPreloadSrcSegments(preBoot),
+    postSeg: splitPreloadSrcSegments(postBoot),
+    bootPrefixBuf: bootPrefix ? Buffer.from(bootPrefix, 'utf8') : null,
+    bootSuffixBuf: bootSuffix ? Buffer.from(bootSuffix, 'utf8') : null,
+  };
+}
+
+function renderCompiledHtmlBoot(tpl, token = '', conversationId = '', { omitPreloadQueryToken = false } = {}) {
+  const bootBuf = Buffer.from(
+    `<script>window.__SIDECAR_BOOT__=${JSON.stringify({ token, conversationId })};</script>`,
+    'utf8',
+  );
+  if (!token || omitPreloadQueryToken) {
+    const parts = [tpl.preSeg.rawBuf];
+    if (tpl.bootPrefixBuf) parts.push(tpl.bootPrefixBuf);
+    parts.push(bootBuf);
+    if (tpl.bootSuffixBuf) parts.push(tpl.bootSuffixBuf);
+    parts.push(tpl.postSeg.rawBuf);
+    return Buffer.concat(parts);
+  }
+  const encodedTok = encodeURIComponent(token);
+  const parts = [];
+  const pushSeg = (seg) => {
+    for (let i = 0; i < seg.staticBufs.length; i += 1) {
+      if (seg.staticBufs[i].length > 0) parts.push(seg.staticBufs[i]);
+      if (i < seg.quotes.length) {
+        const q = seg.quotes[i];
+        parts.push(Buffer.from(`src=${q}/preload.js?token=${encodedTok}${q}`, 'utf8'));
+      }
+    }
+  };
+  pushSeg(tpl.preSeg);
+  if (tpl.bootPrefixBuf) parts.push(tpl.bootPrefixBuf);
+  parts.push(bootBuf);
+  if (tpl.bootSuffixBuf) parts.push(tpl.bootSuffixBuf);
+  pushSeg(tpl.postSeg);
+  return Buffer.concat(parts);
 }
 
 export function injectBootIntoHtml(rawHtml, token = '', conversationId = '', { omitPreloadQueryToken = false } = {}) {
@@ -838,31 +925,50 @@ export async function createPrismStudioServer(options = {}) {
 
   const FALLBACK_INDEX_HTML =
     '<!doctype html><html><body><div id="app">Run node scripts/build.mjs first.</div></body></html>';
+  const FALLBACK_INDEX_TEMPLATE = compileHtmlBootTemplate(FALLBACK_INDEX_HTML);
   let cachedIndexHtml = null;
+  let cachedIndexTemplate = null;
+  let cachedIndexEtagPrefix = '';
   let cachedIndexMtimeMs = -1;
   let cachedIndexSize = -1;
-  const getCachedIndexHtml = () => {
+  const getCachedIndexEntry = () => {
     try {
-      if (!existsSync(INDEX_HTML_PATH)) {
-        cachedIndexHtml = null;
-        cachedIndexMtimeMs = -1;
-        cachedIndexSize = -1;
-        return FALLBACK_INDEX_HTML;
-      }
       const st = statSync(INDEX_HTML_PATH);
       if (
         cachedIndexHtml !== null &&
+        cachedIndexTemplate !== null &&
         st.mtimeMs === cachedIndexMtimeMs &&
         st.size === cachedIndexSize
       ) {
-        return cachedIndexHtml;
+        return {
+          html: cachedIndexHtml,
+          template: cachedIndexTemplate,
+          etagPrefix: cachedIndexEtagPrefix,
+        };
       }
-      cachedIndexHtml = readFileSync(INDEX_HTML_PATH, 'utf8');
+      const nextHtml = readFileSync(INDEX_HTML_PATH, 'utf8');
+      cachedIndexHtml = nextHtml;
+      cachedIndexTemplate = compileHtmlBootTemplate(nextHtml);
       cachedIndexMtimeMs = st.mtimeMs;
       cachedIndexSize = st.size;
-      return cachedIndexHtml;
-    } catch {
-      return cachedIndexHtml || FALLBACK_INDEX_HTML;
+      cachedIndexEtagPrefix = `${Math.trunc(st.mtimeMs)}-${st.size}`;
+      return {
+        html: cachedIndexHtml,
+        template: cachedIndexTemplate,
+        etagPrefix: cachedIndexEtagPrefix,
+      };
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        cachedIndexHtml = null;
+        cachedIndexTemplate = null;
+        cachedIndexEtagPrefix = '';
+        cachedIndexMtimeMs = -1;
+        cachedIndexSize = -1;
+        return { html: FALLBACK_INDEX_HTML, template: FALLBACK_INDEX_TEMPLATE, etagPrefix: 'fallback' };
+      }
+      return cachedIndexHtml !== null && cachedIndexTemplate !== null
+        ? { html: cachedIndexHtml, template: cachedIndexTemplate, etagPrefix: cachedIndexEtagPrefix }
+        : { html: FALLBACK_INDEX_HTML, template: FALLBACK_INDEX_TEMPLATE, etagPrefix: 'fallback' };
     }
   };
 
@@ -963,6 +1069,7 @@ export async function createPrismStudioServer(options = {}) {
   let updateApplyInFlight = false;
   let bootUpdateTimer = null;
   let retiredSweepTimer = null;
+  let reloadStudioTimer = null;
 
   const canaryController = createCanaryController({
     dataDir,
@@ -1213,10 +1320,9 @@ export async function createPrismStudioServer(options = {}) {
   const MEDIA_PROXY_RANGE_MAX_MS = 20_000;
   const mediaProxyAgent = new HttpAgent({
     keepAlive: true,
-    keepAliveMsecs: 1000,
-    maxSockets: 12,
-    maxFreeSockets: 4,
-    timeout: 4000,
+    keepAliveMsecs: 15_000,
+    maxSockets: 24,
+    maxFreeSockets: 24,
   });
   const activeMediaProxies = new Set();
   const activeStageProxies = new Set();
@@ -1232,13 +1338,24 @@ export async function createPrismStudioServer(options = {}) {
   const ensureMediaProxySweep = () => {
     if (mediaProxySweepTimer) return;
     mediaProxySweepTimer = setInterval(() => {
+      if (activeMediaProxies.size === 0) {
+        stopMediaProxySweepIfIdle();
+        return;
+      }
       const now = Date.now();
-      for (const handle of [...activeMediaProxies]) {
+      let expired = null;
+      for (const handle of activeMediaProxies) {
         const idleMs = now - handle.lastActivityAt;
         const ageMs = now - handle.startedAt;
         const maxAgeExceeded = handle.subRoute !== 'mse-fmp4' && ageMs > MEDIA_PROXY_RANGE_MAX_MS;
         if (idleMs > STREAM_BACKPRESSURE_STALL_MS || maxAgeExceeded) {
-          handle.abort(maxAgeExceeded ? 'max-age-timeout' : 'stall-timeout');
+          if (!expired) expired = [];
+          expired.push([handle, maxAgeExceeded ? 'max-age-timeout' : 'stall-timeout']);
+        }
+      }
+      if (expired) {
+        for (const [handle, reason] of expired) {
+          handle.abort(reason);
         }
       }
       stopMediaProxySweepIfIdle();
@@ -1270,17 +1387,73 @@ export async function createPrismStudioServer(options = {}) {
     stopMediaProxySweepIfIdle();
   };
 
+  let cachedStudioSseFrame = null;
+  const getStudioStateSseEntry = (st) => {
+    const hs = st.hostStatus || {};
+    const ins = st.inspectorStatus || {};
+    const rev = Number(st.stateRev) || 0;
+    if (
+      rev > 0 &&
+      cachedStudioSseFrame &&
+      cachedStudioSseFrame.stateRev === rev &&
+      cachedStudioSseFrame.skinEnabled === st.skinEnabled &&
+      cachedStudioSseFrame.hostPhase === hs.phase &&
+      cachedStudioSseFrame.hostAttached === hs.attachedCount &&
+      cachedStudioSseFrame.hostReachable === hs.cdpReachable &&
+      cachedStudioSseFrame.hostAwake === hs.sessionAwake &&
+      cachedStudioSseFrame.inspectorActive === ins.active &&
+      cachedStudioSseFrame.inspectorSessionId === ins.sessionId &&
+      cachedStudioSseFrame.inspectorPicked === ins.lastPickedRegion &&
+      cachedStudioSseFrame.inspectorCancelled === ins.lastCancelledReason &&
+      cachedStudioSseFrame.autostartAt === cachedAutostartAt &&
+      cachedStudioSseFrame.updateCheckedAt === (st.updateStatus?.checkedAt || '') &&
+      cachedStudioSseFrame.configRef === st.config &&
+      cachedStudioSseFrame.itemRef === st.activeItem &&
+      cachedStudioSseFrame.presetsRef === st.presets &&
+      cachedStudioSseFrame.statsRef === st.stats &&
+      cachedStudioSseFrame.mediaOrigin === st.mediaOrigin
+    ) {
+      return cachedStudioSseFrame;
+    }
+    const json = JSON.stringify(st);
+    const entry = {
+      stateRev: rev,
+      skinEnabled: st.skinEnabled,
+      hostPhase: hs.phase,
+      hostAttached: hs.attachedCount,
+      hostReachable: hs.cdpReachable,
+      hostAwake: hs.sessionAwake,
+      inspectorActive: ins.active,
+      inspectorSessionId: ins.sessionId,
+      inspectorPicked: ins.lastPickedRegion,
+      inspectorCancelled: ins.lastCancelledReason,
+      autostartAt: cachedAutostartAt,
+      updateCheckedAt: st.updateStatus?.checkedAt || '',
+      configRef: st.config,
+      itemRef: st.activeItem,
+      presetsRef: st.presets,
+      statsRef: st.stats,
+      mediaOrigin: st.mediaOrigin,
+      frameBuf: Buffer.from(`event: state\ndata: ${json}\n\n`, 'utf8'),
+      initialFrameBuf: Buffer.from(`retry: 2500\nevent: state\ndata: ${json}\n\n`, 'utf8'),
+    };
+    if (rev > 0) {
+      cachedStudioSseFrame = entry;
+    }
+    return entry;
+  };
+
   const broadcastStudioEvent = (eventName, payload = {}) => {
     if (studioSseClients.size === 0) return 0;
-    const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const frameBuf = Buffer.from(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`, 'utf8');
     let sent = 0;
-    for (const clientRes of [...studioSseClients.keys()]) {
+    for (const clientRes of studioSseClients.keys()) {
       if (clientRes.writableEnded || clientRes.destroyed) {
         studioSseClients.delete(clientRes);
         continue;
       }
       try {
-        clientRes.write(serialized);
+        clientRes.write(frameBuf);
         sent += 1;
       } catch {
         studioSseClients.delete(clientRes);
@@ -1327,15 +1500,15 @@ export async function createPrismStudioServer(options = {}) {
         if (studioSseClients.size === 0) break;
         const st = await buildCanonicalState();
         if (!doForce && st.stateRev === lastStudioBroadcastRev) continue;
-        const serialized = `event: state\ndata: ${JSON.stringify(st)}\n\n`;
+        const { frameBuf } = getStudioStateSseEntry(st);
         let wroteAny = false;
-        for (const clientRes of [...studioSseClients.keys()]) {
+        for (const clientRes of studioSseClients.keys()) {
           if (clientRes.writableEnded || clientRes.destroyed) {
             studioSseClients.delete(clientRes);
             continue;
           }
           try {
-            clientRes.write(serialized);
+            clientRes.write(frameBuf);
             wroteAny = true;
           } catch {
             studioSseClients.delete(clientRes);
@@ -1891,12 +2064,21 @@ export async function createPrismStudioServer(options = {}) {
       broadcastStudioEvent('inspector-status', getInspectorStatus());
       return { ok: true, cancelled: true, reason, inspectorStatus: getInspectorStatus() };
     },
+    'usageMonitor.sidecarDetected': async () => {
+      if (typeof cdpBridge?.syncUsageMonitorSidecar === 'function') {
+        void Promise.resolve()
+          .then(() => cdpBridge.syncUsageMonitorSidecar({ discover: true }))
+          .catch(() => {});
+      }
+      return { ok: true };
+    },
     'studio.open': async () => ({ ok: true, uri: SIDECAR_URI }),
   };
 
   if (options.startCdp !== false && process.env.AGY_PRISM_DISABLE_CDP !== '1') {
     cdpBridge = createPassiveCdpBridge({
       getEngineState: () => buildCanonicalState({ includeAutostart: false }),
+      getStateRev: () => stateRev,
       hostScripts: hostModule,
       rpcHandlers,
       getHostOrigin: () => boundOrigin,
@@ -1969,6 +2151,31 @@ export async function createPrismStudioServer(options = {}) {
   };
 
   let close = async () => {};
+  const hostScriptBufCache = new Map(); // kind -> { rawStr, rawBuf, buf, etag }
+  const getCachedHostScriptEntry = (kind, rawStr) => {
+    const str = String(rawStr || '');
+    const prev = hostScriptBufCache.get(kind);
+    if (prev && prev.rawStr === str) return prev;
+    const rawBuf = Buffer.from(str, 'utf8');
+    const buf = Buffer.from(`${str}\n`, 'utf8');
+    const etag = `"${createHash('sha1').update(rawBuf).digest('hex').slice(0, 16)}"`;
+    const next = { rawStr: str, rawBuf, buf, etag };
+    hostScriptBufCache.set(kind, next);
+    return next;
+  };
+  let cachedStageAsset = null;
+  let cachedStaticCssAsset = null;
+  const invalidateStaticStudioCaches = () => {
+    cachedIndexHtml = null;
+    cachedIndexTemplate = null;
+    cachedIndexEtagPrefix = '';
+    cachedIndexMtimeMs = -1;
+    cachedIndexSize = -1;
+    cachedStageAsset = null;
+    cachedStaticCssAsset = null;
+    cachedStudioSseFrame = null;
+    hostScriptBufCache.clear();
+  };
   const triggerManagedSelfRestart = (applyResult) => {
     if (typeof options.onSelfRestart === 'function') {
       try {
@@ -2080,19 +2287,76 @@ export async function createPrismStudioServer(options = {}) {
 
       if (req.method === 'GET' && asset === 'stage.js') {
         const st = await buildCanonicalState();
+        const pluginOrigin = getPluginOrigin();
+        const scriptEntry = getCachedHostScriptEntry('skin', hostModule.getHostSkinScript());
+        const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+        if (
+          st.stateRev > 0 &&
+          cachedStageAsset &&
+          cachedStageAsset.stateRev === st.stateRev &&
+          cachedStageAsset.skinEnabled === st.skinEnabled &&
+          cachedStageAsset.pluginOrigin === pluginOrigin &&
+          cachedStageAsset.mediaOrigin === st.mediaOrigin &&
+          cachedStageAsset.configRef === st.config &&
+          cachedStageAsset.itemRef === st.activeItem &&
+          cachedStageAsset.scriptEtag === scriptEntry.etag
+        ) {
+          if (ifNoneMatch === cachedStageAsset.etag) {
+            res.writeHead(304, { ...hostHeaders, ETag: cachedStageAsset.etag });
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            ...hostHeaders,
+            'Content-Type': 'text/javascript; charset=utf-8',
+            'Content-Length': String(cachedStageAsset.contentLength),
+            ETag: cachedStageAsset.etag,
+          });
+          res.write(cachedStageAsset.headBuf);
+          res.end(scriptEntry.buf);
+          return;
+        }
         const skinPayload = hostModule.buildClientSkinPayload(st.config, st.activeItem, st.mediaOrigin, {
           skinEnabled: st.skinEnabled,
           slides: st.activeItem?.slides,
-          pluginOrigin: getPluginOrigin(),
+          pluginOrigin,
           stateRev: st.stateRev,
           stateEpoch,
         });
         if (st.stateRev > 0 && skinPayload && typeof skinPayload === 'object' && !Number.isInteger(skinPayload.stateRev)) {
           skinPayload.stateRev = st.stateRev;
         }
-        const body = `window.__AGY_PRISM_BOOT_PAYLOAD__ = ${JSON.stringify(skinPayload)};\n${hostModule.getHostSkinScript()}\n`;
-        res.writeHead(200, { ...hostHeaders, 'Content-Type': 'text/javascript; charset=utf-8' });
-        res.end(body);
+        const headBuf = Buffer.from(`window.__AGY_PRISM_BOOT_PAYLOAD__ = ${JSON.stringify(skinPayload)};\n`, 'utf8');
+        const headHash = createHash('sha1').update(headBuf).digest('hex').slice(0, 12);
+        const etag = `"stage-${headHash}-${scriptEntry.etag.slice(1, -1)}"`;
+        const contentLength = headBuf.length + scriptEntry.buf.length;
+        if (st.stateRev > 0) {
+          cachedStageAsset = {
+            stateRev: st.stateRev,
+            skinEnabled: st.skinEnabled,
+            pluginOrigin,
+            mediaOrigin: st.mediaOrigin,
+            configRef: st.config,
+            itemRef: st.activeItem,
+            scriptEtag: scriptEntry.etag,
+            headBuf,
+            etag,
+            contentLength,
+          };
+        }
+        if (ifNoneMatch === etag) {
+          res.writeHead(304, { ...hostHeaders, ETag: etag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          ...hostHeaders,
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Content-Length': String(contentLength),
+          ETag: etag,
+        });
+        res.write(headBuf);
+        res.end(scriptEntry.buf);
         return;
       }
 
@@ -2104,9 +2368,17 @@ export async function createPrismStudioServer(options = {}) {
         const suffix = openNow
           ? '\nif (window.__agyPrismPanel && typeof window.__agyPrismPanel.open === "function") { window.__agyPrismPanel.open(); }\n'
           : '\n';
-        const body = `window.__AGY_PRISM_PANEL_BOOT__ = ${JSON.stringify(bootObj)};\n${hostModule.getHostPanelScript()}${suffix}`;
-        res.writeHead(200, { ...hostHeaders, 'Content-Type': 'text/javascript; charset=utf-8' });
-        res.end(body);
+        const headBuf = Buffer.from(`window.__AGY_PRISM_PANEL_BOOT__ = ${JSON.stringify(bootObj)};\n`, 'utf8');
+        const panelEntry = getCachedHostScriptEntry('panel', hostModule.getHostPanelScript());
+        const suffixBuf = Buffer.from(suffix, 'utf8');
+        res.writeHead(200, {
+          ...hostHeaders,
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Content-Length': String(headBuf.length + panelEntry.rawBuf.length + suffixBuf.length),
+        });
+        res.write(headBuf);
+        res.write(panelEntry.rawBuf);
+        res.end(suffixBuf);
         return;
       }
 
@@ -2135,18 +2407,58 @@ export async function createPrismStudioServer(options = {}) {
           skinEnabled: st.skinEnabled !== false,
           timeoutMs: inspectorState.timeoutMs || 45000,
         };
-        const body = `window.__AGY_PRISM_INSPECTOR_BOOT__ = ${safeJsonLiteral(boot)};\n${getInspectorScript()}\n`;
-        res.writeHead(200, { ...hostHeaders, 'Content-Type': 'application/javascript; charset=utf-8' });
-        res.end(body);
+        const inspectorEntry = getCachedHostScriptEntry('inspector', getInspectorScript());
+        const headBuf = Buffer.from(`window.__AGY_PRISM_INSPECTOR_BOOT__ = ${safeJsonLiteral(boot)};\n`, 'utf8');
+        const headHash = createHash('sha1').update(headBuf).digest('hex').slice(0, 12);
+        const etag = `"ins-${headHash}-${inspectorEntry.etag.slice(1, -1)}"`;
+        if (String(req.headers['if-none-match'] || '').trim() === etag) {
+          res.writeHead(304, { ...hostHeaders, ETag: etag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          ...hostHeaders,
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Content-Length': String(headBuf.length + inspectorEntry.buf.length),
+          ETag: etag,
+        });
+        res.write(headBuf);
+        res.end(inspectorEntry.buf);
         return;
       }
 
       if (req.method === 'GET' && asset === 'static.css') {
         const st = await buildCanonicalState();
+        const pluginOrigin = getPluginOrigin();
+        const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+        if (
+          st.stateRev > 0 &&
+          cachedStaticCssAsset &&
+          cachedStaticCssAsset.stateRev === st.stateRev &&
+          cachedStaticCssAsset.skinEnabled === st.skinEnabled &&
+          cachedStaticCssAsset.pluginOrigin === pluginOrigin &&
+          cachedStaticCssAsset.mediaOrigin === st.mediaOrigin &&
+          cachedStaticCssAsset.configRef === st.config &&
+          cachedStaticCssAsset.itemRef === st.activeItem
+        ) {
+          if (ifNoneMatch === cachedStaticCssAsset.etag) {
+            res.writeHead(304, { ...hostHeaders, ETag: cachedStaticCssAsset.etag });
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            ...hostHeaders,
+            'Content-Type': 'text/css; charset=utf-8',
+            'Content-Length': String(cachedStaticCssAsset.cssBuf.length),
+            ETag: cachedStaticCssAsset.etag,
+          });
+          res.end(cachedStaticCssAsset.cssBuf);
+          return;
+        }
         const skinPayload = hostModule.buildClientSkinPayload(st.config, st.activeItem, st.mediaOrigin, {
           skinEnabled: st.skinEnabled,
           slides: st.activeItem?.slides,
-          pluginOrigin: getPluginOrigin(),
+          pluginOrigin,
           stateRev: st.stateRev,
           stateEpoch,
         });
@@ -2154,8 +2466,32 @@ export async function createPrismStudioServer(options = {}) {
           typeof hostModule.buildStaticCssSheet === 'function'
             ? hostModule.buildStaticCssSheet(skinPayload)
             : buildFallbackStaticCss(skinPayload);
-        res.writeHead(200, { ...hostHeaders, 'Content-Type': 'text/css; charset=utf-8' });
-        res.end(css);
+        const cssBuf = Buffer.from(css, 'utf8');
+        const etag = `"css-${createHash('sha1').update(cssBuf).digest('hex').slice(0, 16)}"`;
+        if (st.stateRev > 0) {
+          cachedStaticCssAsset = {
+            stateRev: st.stateRev,
+            skinEnabled: st.skinEnabled,
+            pluginOrigin,
+            mediaOrigin: st.mediaOrigin,
+            configRef: st.config,
+            itemRef: st.activeItem,
+            cssBuf,
+            etag,
+          };
+        }
+        if (ifNoneMatch === etag) {
+          res.writeHead(304, { ...hostHeaders, ETag: etag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          ...hostHeaders,
+          'Content-Type': 'text/css; charset=utf-8',
+          'Content-Length': String(cssBuf.length),
+          ETag: etag,
+        });
+        res.end(cssBuf);
         return;
       }
 
@@ -2283,6 +2619,7 @@ export async function createPrismStudioServer(options = {}) {
           oldest.abort('concurrency-cap');
         }
       }
+      if (req.destroyed || res.writableEnded || res.destroyed) return;
       const targetUrl = new URL(`${mediaOrigin}${upstreamPath}`);
       await new Promise((resolveProxy) => {
         let settled = false;
@@ -2292,6 +2629,7 @@ export async function createPrismStudioServer(options = {}) {
         let backpressuredSince = 0;
         let stallTimer = null;
         let onResDrain = null;
+        let onPipeDrain = null;
         const clearStallTimer = () => {
           if (stallTimer) {
             clearInterval(stallTimer);
@@ -2302,6 +2640,11 @@ export async function createPrismStudioServer(options = {}) {
           clearStallTimer();
           if (onResDrain && typeof res.off === 'function') {
             try { res.off('drain', onResDrain); } catch { /* ignore */ }
+            onResDrain = null;
+          }
+          if (onPipeDrain && typeof res.off === 'function') {
+            try { res.off('drain', onPipeDrain); } catch { /* ignore */ }
+            onPipeDrain = null;
           }
           if (proxyHandle) {
             activeMediaProxies.delete(proxyHandle);
@@ -2359,7 +2702,7 @@ export async function createPrismStudioServer(options = {}) {
           },
           (upRes) => {
             activeUpRes = upRes;
-            if (settled || res.writableEnded || res.destroyed) {
+            if (settled || req.destroyed || res.writableEnded || res.destroyed) {
               try { upRes.destroy(); } catch { /* ignore */ }
               finish();
               return;
@@ -2383,15 +2726,32 @@ export async function createPrismStudioServer(options = {}) {
               finish();
               return;
             }
-            upRes.on('aborted', () => abortUpstream(true));
-            upRes.on('error', () => {
-              try { res.end(); } catch { /* ignore */ }
+            upRes.once('aborted', () => abortUpstream(true));
+            upRes.once('error', () => {
+              if (!res.writableEnded && !res.destroyed) {
+                try { res.end(); } catch { /* ignore */ }
+              }
               finish();
             });
-            res.on('finish', finish);
+            res.once('finish', finish);
             if (isStreamingRoute) {
+              const pollMs = Math.min(3000, Math.max(50, Math.floor(STREAM_BACKPRESSURE_STALL_MS / 3)));
+              const ensureStallTimer = () => {
+                if (stallTimer || settled) return;
+                stallTimer = setInterval(() => {
+                  if (settled || backpressuredSince === 0) {
+                    clearStallTimer();
+                    return;
+                  }
+                  if (Date.now() - backpressuredSince >= STREAM_BACKPRESSURE_STALL_MS) {
+                    abortUpstream(true);
+                  }
+                }, pollMs);
+                stallTimer.unref?.();
+              };
               onResDrain = () => {
                 backpressuredSince = 0;
+                clearStallTimer();
                 if (proxyHandle) proxyHandle.lastActivityAt = Date.now();
                 if (!settled && activeUpRes && !activeUpRes.destroyed) {
                   activeUpRes.resume();
@@ -2404,48 +2764,58 @@ export async function createPrismStudioServer(options = {}) {
                 if (!res.write(chunk)) {
                   if (!backpressuredSince) backpressuredSince = Date.now();
                   upRes.pause();
+                  ensureStallTimer();
                 }
               });
-              upRes.on('end', () => {
+              upRes.once('end', () => {
                 backpressuredSince = 0;
-                if (!res.writableEnded) {
+                clearStallTimer();
+                if (!res.writableEnded && !res.destroyed) {
                   try { res.end(); } catch { /* ignore */ }
                 }
                 finish();
               });
-              const pollMs = Math.min(3000, Math.max(50, Math.floor(STREAM_BACKPRESSURE_STALL_MS / 3)));
-              stallTimer = setInterval(() => {
-                if (!settled && backpressuredSince > 0 && Date.now() - backpressuredSince >= STREAM_BACKPRESSURE_STALL_MS) {
+              upRes.once('close', () => {
+                if (!settled && upRes.complete === false) {
                   abortUpstream(true);
                 }
-              }, pollMs);
-              stallTimer.unref?.();
+              });
             } else {
               if (proxyHandle) {
                 upRes.on('data', () => {
                   proxyHandle.lastActivityAt = Date.now();
                 });
-                res.on('drain', () => {
+                onPipeDrain = () => {
                   proxyHandle.lastActivityAt = Date.now();
-                });
+                };
+                res.on('drain', onPipeDrain);
               }
+              upRes.once('close', () => {
+                if (!settled && upRes.complete === false) {
+                  abortUpstream(true);
+                }
+              });
               upRes.pipe(res);
             }
           },
         );
-        req.on('aborted', () => abortUpstream(false));
-        res.on('error', () => abortUpstream(false));
-        req.on('close', () => {
+        req.once('aborted', () => abortUpstream(false));
+        res.once('error', () => abortUpstream(false));
+        req.once('close', () => {
           if (!res.writableEnded) abortUpstream(false);
         });
-        res.on('close', () => {
+        res.once('close', () => {
           if (!res.writableEnded) abortUpstream(false);
           else finish();
         });
-        upReq.on('error', (err) => {
-          if (!res.headersSent && !res.destroyed) {
+        upReq.once('error', (err) => {
+          if (settled) {
+            finish();
+            return;
+          }
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
             sendJson(res, 502, { ok: false, error: `Media proxy upstream error: ${err?.message || String(err)}` }, proxyCors);
-          } else if (!res.destroyed) {
+          } else if (!res.writableEnded && !res.destroyed) {
             try { res.end(); } catch { /* ignore */ }
           }
           finish();
@@ -2528,14 +2898,18 @@ export async function createPrismStudioServer(options = {}) {
 
     // Static UI & Preload
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      const indexHtml = getCachedIndexHtml();
+      const idxEntry = getCachedIndexEntry();
       const modeParam = (urlObj.searchParams.get('mode') || '').trim().toLowerCase();
       const isVisualEditorMode = modeParam === 'visual-editor';
       const tok = urlObj.searchParams.get('token') || effectiveAuthToken;
       const convId = urlObj.searchParams.get('conversationId') || '';
+      const bodyBuf = renderCompiledHtmlBoot(idxEntry.template, tok, convId, {
+        omitPreloadQueryToken: isVisualEditorMode,
+      });
       const htmlHeaders = {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
+        'Content-Length': String(bodyBuf.length),
       };
       if (isVisualEditorMode) {
         htmlHeaders['Content-Security-Policy'] = "frame-ancestors 'none'";
@@ -2543,13 +2917,26 @@ export async function createPrismStudioServer(options = {}) {
         htmlHeaders['Referrer-Policy'] = 'no-referrer';
       }
       res.writeHead(200, htmlHeaders);
-      res.end(injectBootIntoHtml(indexHtml, tok, convId, { omitPreloadQueryToken: isVisualEditorMode }));
+      res.end(bodyBuf);
       return;
     }
 
     if (req.method === 'GET' && pathname === '/preload.js') {
-      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(PRELOAD_SHIM_JS);
+      if (String(req.headers['if-none-match'] || '').trim() === PRELOAD_SHIM_ETAG) {
+        res.writeHead(304, {
+          'Cache-Control': 'no-store',
+          ETag: PRELOAD_SHIM_ETAG,
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Length': String(PRELOAD_SHIM_BUF.length),
+        ETag: PRELOAD_SHIM_ETAG,
+      });
+      res.end(PRELOAD_SHIM_BUF);
       return;
     }
 
@@ -2651,7 +3038,7 @@ export async function createPrismStudioServer(options = {}) {
           targetTag: typeof body.targetTag === 'string' ? body.targetTag : '',
         });
         if (!result.willRestart && result.updated) {
-          cachedIndexHtml = null;
+          invalidateStaticStudioCaches();
           hostModule.getHostSkinScript?.({ reload: true });
           hostModule.getHostPanelScript?.({ reload: true });
           hostModule.getHostInspectorScript?.({ reload: true });
@@ -3009,9 +3396,9 @@ export async function createPrismStudioServer(options = {}) {
         Connection: isInMemory ? 'close' : 'keep-alive',
       });
       const initial = await buildCanonicalState();
-      const initialFrame = `retry: 2500\nevent: state\ndata: ${JSON.stringify(initial)}\n\n`;
+      const { initialFrameBuf } = getStudioStateSseEntry(initial);
       if (isInMemory) {
-        res.write(initialFrame);
+        res.write(initialFrameBuf);
         res.end();
         return;
       }
@@ -3046,7 +3433,7 @@ export async function createPrismStudioServer(options = {}) {
         if (!evictOldest(null)) break;
       }
       studioSseClients.set(res, sseChannel);
-      res.write(initialFrame);
+      res.write(initialFrameBuf);
       const ka = setInterval(() => {
         try {
           res.write(': keepalive\n\n');
@@ -3434,7 +3821,7 @@ export async function createPrismStudioServer(options = {}) {
       }
 
       if (pathname === '/api/host/reload') {
-        cachedIndexHtml = null;
+        invalidateStaticStudioCaches();
         hostModule.getHostSkinScript?.({ reload: true });
         hostModule.getHostPanelScript?.({ reload: true });
         hostModule.getHostInspectorScript?.({ reload: true });
@@ -3563,7 +3950,8 @@ export async function createPrismStudioServer(options = {}) {
 
   // Post-update Studio iframe reload if `.just-updated.json` marker was consumed on boot
   if (justUpdatedMarker && options.startCdp !== false && process.env.AGY_PRISM_DISABLE_CDP !== '1') {
-    const reloadStudioTimer = setTimeout(async () => {
+    reloadStudioTimer = setTimeout(async () => {
+      reloadStudioTimer = null;
       if (closed) return;
       try {
         const pf = readDevToolsActivePort(options.profileDir || '');
@@ -3707,6 +4095,10 @@ export async function createPrismStudioServer(options = {}) {
         clearTimeout(retiredSweepTimer);
         retiredSweepTimer = null;
       }
+      if (reloadStudioTimer) {
+        clearTimeout(reloadStudioTimer);
+        reloadStudioTimer = null;
+      }
       if (mediaProxySweepTimer) {
         clearInterval(mediaProxySweepTimer);
         mediaProxySweepTimer = null;
@@ -3715,7 +4107,12 @@ export async function createPrismStudioServer(options = {}) {
         handle.abort('server-close');
       }
       activeMediaProxies.clear();
+      for (const handle of [...activeStageProxies]) {
+        handle.abort('server-close');
+      }
+      activeStageProxies.clear();
       try { mediaProxyAgent.destroy(); } catch { /* ignore */ }
+      invalidateStaticStudioCaches();
       for (const ka of studioSseKeepalives) clearInterval(ka);
       studioSseKeepalives.clear();
       for (const clientRes of studioSseClients.keys()) {

@@ -2,12 +2,13 @@
 // Zero writes to Antigravity's installation (never touches app.asar or ~/.gemini/config/config.json).
 
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { resolveDefaultPrismDataDir, writeFsyncJsonSync } from '../../src/engine/store.mjs';
+import * as hostModule from '../../src/host/index.mjs';
 import {
   DEFAULT_DEBUG_PORT,
   PLUGIN_ID,
@@ -854,6 +855,25 @@ export function selectHubTargets(targets = []) {
   return scored[0] && scored[0].score > 0 ? [scored[0].t] : [];
 }
 
+const UM_SIDECAR_STYLE_ID = 'agy-prism-usage-monitor-sidecar-css';
+
+/** Select Usage & Speed Monitor sidecar iframe/page/webview CDP targets (excludes devtools:// and prism_studio). */
+export function selectUsageMonitorSidecarTargets(targets = []) {
+  if (!Array.isArray(targets)) return [];
+  return targets.filter((t) => {
+    if (!t || typeof t !== 'object') return false;
+    if (typeof t.webSocketDebuggerUrl !== 'string' || !t.webSocketDebuggerUrl.trim()) return false;
+    const type = String(t.type || '').trim().toLowerCase();
+    if (type !== 'iframe' && type !== 'page' && type !== 'webview') return false;
+    const url = String(t.url || '').trim();
+    if (!url || /^devtools:\/\//i.test(url) || /prism_studio/i.test(url)) return false;
+    return (
+      /^(?:plugin|sidecar):\/\/usage-monitor(?:--[a-z0-9._-]+)?(?:[/?#]|$)/i.test(url) ||
+      /usage-monitor\/panel/i.test(url)
+    );
+  });
+}
+
 function encodeWsClientTextFrame(text) {
   const payload = Buffer.from(String(text), 'utf8');
   const len = payload.length;
@@ -1035,6 +1055,7 @@ export class CdpSession {
         try { req.destroy(); } catch { /* ignore */ }
         reject(new Error(`CDP WebSocket timeout: ${wsUrl}`));
       }, timeoutMs);
+      timer.unref?.();
 
       req.on('upgrade', (_res, socket, head) => {
         if (settled) {
@@ -1074,6 +1095,7 @@ export class CdpSession {
         this.pending.delete(id);
         reject(new Error(`CDP ${method} timed out`));
       }, timeoutMs);
+      timer.unref?.();
       this.pending.set(id, {
         resolve: (v) => {
           clearTimeout(timer);
@@ -1412,12 +1434,28 @@ function safeJsonLiteral(value) {
   return JSON.stringify(value).replace(/[\u2028\u2029<]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
+const REMOVE_UM_SHADOW_STYLE_SNIPPET = `['ag-usage-monitor-portal', 'ag-usage-monitor-capsule'].forEach(function(hid){
+      var host = document.getElementById(hid);
+      var sr = host && host.shadowRoot;
+      if (!sr) return;
+      var st = typeof sr.getElementById === 'function'
+        ? sr.getElementById('agy-prism-usage-monitor-css')
+        : typeof sr.querySelector === 'function'
+          ? sr.querySelector('#agy-prism-usage-monitor-css')
+          : null;
+      if (st) {
+        if (typeof st.remove === 'function') st.remove();
+        else if (st.parentNode) st.parentNode.removeChild(st);
+      }
+    });`;
+
 export const REMOVE_SKIN_EXPR = `(function(){
   try { if (window.${PRISM_DOM.skinGlobal} && typeof window.${PRISM_DOM.skinGlobal}.destroy === 'function') window.${PRISM_DOM.skinGlobal}.destroy(); } catch (_) {}
   try {
     ['agy-prism-css', 'agy-prism-static-css', 'agy-prism-caret-css', 'agy-prism-stage', 'agy-prism-fx-canvas', 'agy-prism-wco-pill', 'agy-prism-topbar-pills', 'agy-prism-stage-loader'].forEach(function(id){
       var n = document.getElementById(id); if (n) n.remove();
     });
+    ${REMOVE_UM_SHADOW_STYLE_SNIPPET}
     document.querySelectorAll('[data-agy-prism-topbar-anc],[data-agy-prism-topbar-host],[data-agy-prism-welcome-logo],[data-agy-prism-welcome-logo-pseudo]').forEach(function(el){
       el.removeAttribute('data-agy-prism-topbar-anc');
       el.removeAttribute('data-agy-prism-topbar-host');
@@ -1491,6 +1529,7 @@ export function buildSoftDisableSkinExpr(stateRev = 0) {
     if (loader) loader.remove();
     var staticEl = document.getElementById('agy-prism-static-css');
     if (staticEl) staticEl.remove();
+    ${REMOVE_UM_SHADOW_STYLE_SNIPPET}
     if (!softOk) {
       ['agy-prism-css', 'agy-prism-caret-css', 'agy-prism-stage', 'agy-prism-fx-canvas', 'agy-prism-wco-pill', 'agy-prism-topbar-pills'].forEach(function(id){
         var n = document.getElementById(id); if (n) n.remove();
@@ -1542,6 +1581,52 @@ export function buildSoftDisableSkinExpr(stateRev = 0) {
 }
 
 export const SOFT_DISABLE_SKIN_EXPR = buildSoftDisableSkinExpr(0);
+
+/** Ephemeral 1-shot expression removing Prism's injected `<style>` from a Usage Monitor sidecar iframe. */
+export const REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR = `(function(){
+  try {
+    var el = typeof document !== 'undefined' ? document.getElementById(${JSON.stringify(UM_SIDECAR_STYLE_ID)}) : null;
+    if (el) {
+      if (typeof el.remove === 'function') el.remove();
+      else if (el.parentNode) el.parentNode.removeChild(el);
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+})()`;
+
+/**
+ * Ephemeral 1-shot expression creating/updating `<style id="agy-prism-usage-monitor-sidecar-css">`
+ * inside a Usage Monitor sidecar iframe (or removing it when `cssText` is empty).
+ */
+export function buildUsageMonitorSidecarApplyExpr(cssText = '') {
+  const nextCss = String(cssText || '');
+  if (!nextCss.trim()) {
+    return REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR;
+  }
+  return `(function(){
+  try {
+    if (typeof document === 'undefined') return false;
+    var id = ${JSON.stringify(UM_SIDECAR_STYLE_ID)};
+    var css = ${safeJsonLiteral(nextCss)};
+    var el = document.getElementById(id);
+    if (!el) {
+      var root = document.head || document.documentElement;
+      if (!root) return false;
+      el = document.createElement('style');
+      el.id = id;
+      el.textContent = css;
+      root.appendChild(el);
+    } else if (el.textContent !== css) {
+      el.textContent = css;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+})()`;
+}
 
 export const REMOVE_PANEL_EXPR = `(function(){
   try { window.__agyPrismBootstrapped = false; } catch (_) {}
@@ -1775,6 +1860,7 @@ return{ready:b.width>=200&&b.height>=150,w:Math.round(b.width),h:Math.round(b.he
 
 export function createPassiveCdpBridge({
   getEngineState, // async () => { config, activeItem, skinEnabled, presets, stats, mediaOrigin }
+  getStateRev = null,
   hostScripts, // { getHostSkinScript(), getHostPanelScript(), buildClientSkinPayload(), buildStaticCssSheet?() }
   rpcHandlers,
   getHostOrigin = () => '',
@@ -1802,6 +1888,12 @@ export function createPassiveCdpBridge({
     });
 
   const activeTargets = new Map(); // targetId -> { target, browserSessionId, mode, mountedAt }
+  const activeUmSidecarTargets = new Map(); // targetId -> target (Usage & Speed Monitor sidecar iframes)
+  const lastUmSidecarCssByTarget = new Map(); // targetId -> { cssSig }
+  let lastCdpEndpoint = { host: '127.0.0.1', port: Number(cdpPort) || 0 };
+  let umSyncChain = Promise.resolve();
+  let umCleanupEpoch = 0;
+  let lastUmCssCache = null;
   const lastInspectorTargets = new Map(); // targetId -> target (tracks inspector targets across manual/static-css modes)
   const firstReadyAt = new Map(); // targetId -> timestamp ms
   const settleTimers = new Map(); // targetId -> Timeout
@@ -1822,6 +1914,8 @@ export function createPassiveCdpBridge({
   let inOwnershipLostCallback = false;
   let lastBroadcastRev = 0;
   let lastBroadcastLiveSse = 0;
+  let lastUmBroadcastRev = 0;
+  let cachedEnvEntry = null;
 
   const isSseResponseAlive = (res) =>
     Boolean(
@@ -1859,6 +1953,8 @@ export function createPassiveCdpBridge({
     sseClients.clear();
     lastBroadcastRev = 0;
     lastBroadcastLiveSse = 0;
+    lastUmBroadcastRev = 0;
+    cachedEnvEntry = null;
   };
 
   let lastStatus = {
@@ -1904,6 +2000,9 @@ export function createPassiveCdpBridge({
     rebindStateByTarget.clear();
     closeAllSseClients();
     activeTargets.clear();
+    umCleanupEpoch += 1;
+    activeUmSidecarTargets.clear();
+    lastUmSidecarCssByTarget.clear();
     lastInspectorTargets.clear();
     firstReadyAt.clear();
     lastStatus = {
@@ -1935,13 +2034,46 @@ export function createPassiveCdpBridge({
     }
     return true;
   };
-  const buildEnvelopePayload = async () => {
-    const st = await getEngineState();
+  const getEnvelopeEntry = async (preloadedState = null) => {
+    const st = preloadedState || (await getEngineState());
     const stateRev = Number.isInteger(Number(st?.stateRev)) && Number(st.stateRev) > 0 ? Number(st.stateRev) : 0;
     const resolvedEpoch = String(st?.stateEpoch || stateEpoch || '').trim();
     const startupMode = st.config?.startupMode || 'gentle-auto';
-    const skinEnabled = st.skinEnabled !== false && canary.getStatus().state !== 'tripped';
+    const hostStatus = getStatus();
+    const canaryStatus = hostStatus.canary;
+    const skinEnabled = st.skinEnabled !== false && canaryStatus.state !== 'tripped';
     const pluginOrigin = String(getPluginOrigin() || st.pluginOrigin || '').trim();
+    const awakeNow = isSessionAwake(startupMode);
+    const mediaOrigin = st.mediaOrigin || '';
+    const presets = st.presets || [];
+    const stats = st.stats || {};
+    const updateStatus = st.updateStatus || null;
+    const updateSummary = st.updateSummary || null;
+    if (
+      stateRev > 0 &&
+      cachedEnvEntry &&
+      cachedEnvEntry.stateRev === stateRev &&
+      cachedEnvEntry.resolvedEpoch === resolvedEpoch &&
+      cachedEnvEntry.startupMode === startupMode &&
+      cachedEnvEntry.skinEnabled === skinEnabled &&
+      cachedEnvEntry.pluginOrigin === pluginOrigin &&
+      cachedEnvEntry.awakeNow === awakeNow &&
+      cachedEnvEntry.lastStatusRef === lastStatus &&
+      cachedEnvEntry.attachedCount === hostStatus.attachedCount &&
+      cachedEnvEntry.canaryState === canaryStatus.state &&
+      cachedEnvEntry.canaryTrippedAt === canaryStatus.trippedAt &&
+      cachedEnvEntry.canaryTargetId === canaryStatus.windowTargetId &&
+      cachedEnvEntry.configRef === st.config &&
+      cachedEnvEntry.itemRef === st.activeItem &&
+      cachedEnvEntry.presetsRef === st.presets &&
+      cachedEnvEntry.statsRef === st.stats &&
+      cachedEnvEntry.mediaOrigin === mediaOrigin &&
+      cachedEnvEntry.updateStatusRef === st.updateStatus &&
+      cachedEnvEntry.updateSummaryRef === st.updateSummary
+    ) {
+      return cachedEnvEntry;
+    }
+
     const skinPayload = hostScripts?.buildClientSkinPayload
       ? hostScripts.buildClientSkinPayload(st.config, st.activeItem, st.mediaOrigin, {
           skinEnabled,
@@ -1964,7 +2096,7 @@ export function createPassiveCdpBridge({
     if (resolvedEpoch && skinPayload && typeof skinPayload === 'object' && !skinPayload.stateEpoch) {
       skinPayload.stateEpoch = resolvedEpoch;
     }
-    return {
+    const envelope = {
       event: 'state',
       stateRev,
       ...(resolvedEpoch ? { stateEpoch: resolvedEpoch } : {}),
@@ -1978,18 +2110,51 @@ export function createPassiveCdpBridge({
         config: st.config,
         activeItem: st.activeItem,
         skinEnabled,
-        presets: st.presets || [],
-        stats: st.stats || {},
-        mediaOrigin: st.mediaOrigin || '',
+        presets,
+        stats,
+        mediaOrigin,
         pluginOrigin,
-        hostStatus: getStatus(),
-        canary: canary.getStatus(),
-        sessionAwake: isSessionAwake(startupMode),
+        hostStatus,
+        canary: canaryStatus,
+        sessionAwake: awakeNow,
         studioUri: SIDECAR_URI,
-        updateStatus: st.updateStatus || null,
-        updateSummary: st.updateSummary || null,
+        updateStatus,
+        updateSummary,
       },
     };
+    const json = JSON.stringify(envelope);
+    const entry = {
+      stateRev,
+      resolvedEpoch,
+      startupMode,
+      skinEnabled,
+      pluginOrigin,
+      awakeNow,
+      lastStatusRef: lastStatus,
+      attachedCount: hostStatus.attachedCount,
+      canaryState: canaryStatus.state,
+      canaryTrippedAt: canaryStatus.trippedAt,
+      canaryTargetId: canaryStatus.windowTargetId,
+      configRef: st.config,
+      itemRef: st.activeItem,
+      presetsRef: st.presets,
+      statsRef: st.stats,
+      mediaOrigin,
+      updateStatusRef: st.updateStatus,
+      updateSummaryRef: st.updateSummary,
+      envelope,
+      sseBuf: Buffer.from(`data: ${json}\n\n`, 'utf8'),
+      initialSseBuf: Buffer.from(`retry: 2500\ndata: ${json}\n\n`, 'utf8'),
+    };
+    if (stateRev > 0) {
+      cachedEnvEntry = entry;
+    }
+    return entry;
+  };
+
+  const buildEnvelopePayload = async (preloadedState = null) => {
+    const entry = await getEnvelopeEntry(preloadedState);
+    return entry.envelope;
   };
 
   function isSessionAwake(startupMode = 'gentle-auto') {
@@ -1998,9 +2163,9 @@ export function createPassiveCdpBridge({
   }
 
   const registerSseClient = async (req, res, isInMemoryProbe = false) => {
-    const initial = await buildEnvelopePayload();
+    const initialEntry = await getEnvelopeEntry();
     if (isInMemoryProbe) {
-      res.write(`retry: 2500\ndata: ${JSON.stringify(initial)}\n\n`);
+      res.write(initialEntry.initialSseBuf);
       res.end();
       return;
     }
@@ -2015,7 +2180,7 @@ export function createPassiveCdpBridge({
     }
     sseClients.add(res);
     lastBroadcastLiveSse = 0;
-    res.write(`retry: 2500\ndata: ${JSON.stringify(initial)}\n\n`);
+    res.write(initialEntry.initialSseBuf);
     let cleaned = false;
     let ka = null;
     const cleanup = ({ skipRecovery = false } = {}) => {
@@ -2075,6 +2240,199 @@ export function createPassiveCdpBridge({
       set.add(pf.port);
     }
     return [...set].filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
+  };
+
+  const resolveSidecarCssBuilder = () => {
+    if (typeof hostScripts?.buildUsageMonitorSidecarCss === 'function') {
+      return hostScripts.buildUsageMonitorSidecarCss;
+    }
+    if (typeof hostModule?.buildUsageMonitorSidecarCss === 'function') {
+      return hostModule.buildUsageMonitorSidecarCss;
+    }
+    return null;
+  };
+
+  const hashCssSig = (cssText) => {
+    const raw = String(cssText || '');
+    if (!raw.trim()) return '';
+    return createHash('sha1').update(raw, 'utf8').digest('hex');
+  };
+
+  const reconcileUmTargets = (rawTargets) => {
+    const matched = selectUsageMonitorSidecarTargets(rawTargets);
+    const liveIds = new Set();
+    for (const t of matched) {
+      const tid = String(t.id || t.webSocketDebuggerUrl);
+      const prev = activeUmSidecarTargets.get(tid);
+      if (prev && prev.webSocketDebuggerUrl !== t.webSocketDebuggerUrl) {
+        lastUmSidecarCssByTarget.delete(tid);
+      }
+      liveIds.add(tid);
+      activeUmSidecarTargets.set(tid, t);
+    }
+    for (const oldId of [...activeUmSidecarTargets.keys()]) {
+      if (!liveIds.has(oldId)) {
+        activeUmSidecarTargets.delete(oldId);
+        lastUmSidecarCssByTarget.delete(oldId);
+      }
+    }
+  };
+
+  const discoverUmCdpTargets = async (preloadedState = null) => {
+    if (lastCdpEndpoint && Number(lastCdpEndpoint.port) > 0) {
+      try {
+        return await listCdpTargets(lastCdpEndpoint.port, lastCdpEndpoint.host || '127.0.0.1');
+      } catch {
+        /* fall through to candidate port probe */
+      }
+    }
+    const st = preloadedState || (await Promise.resolve().then(() => getEngineState()).catch(() => null));
+    const ports = await candidatePorts(st, { allowAnyActivePort: true });
+    for (const p of ports) {
+      const pr = await probeCdpPort(p).catch(() => null);
+      if (pr && pr.ok) {
+        lastCdpEndpoint = { host: pr.host || '127.0.0.1', port: pr.port };
+        return await listCdpTargets(lastCdpEndpoint.port, lastCdpEndpoint.host).catch(() => null);
+      }
+    }
+    return null;
+  };
+
+  const runSyncUsageMonitorSidecar = async ({
+    targets = null,
+    envelope = null,
+    discover = false,
+    st = null,
+  } = {}) => {
+    const epoch = umCleanupEpoch;
+    if (stopped) {
+      return { ok: false, targetCount: 0, updatedCount: 0, skipped: 'stopped' };
+    }
+    if (!isPluginEnabledInHostConfig(configPath, pluginRoot)) {
+      return { ok: false, targetCount: 0, updatedCount: 0, skipped: 'plugin_disabled' };
+    }
+    if (canary.getStatus().state === 'tripped') {
+      return { ok: false, targetCount: 0, updatedCount: 0, skipped: 'canary_tripped' };
+    }
+
+    if (Array.isArray(targets)) {
+      reconcileUmTargets(targets);
+    } else if (discover) {
+      const fetched = await discoverUmCdpTargets(st);
+      if (stopped || epoch !== umCleanupEpoch) {
+        return { ok: false, targetCount: 0, updatedCount: 0, skipped: 'aborted' };
+      }
+      if (Array.isArray(fetched)) {
+        reconcileUmTargets(fetched);
+      }
+    }
+
+    if (activeUmSidecarTargets.size === 0) {
+      return { ok: true, targetCount: 0, updatedCount: 0 };
+    }
+
+    const resolvedEnvelope = envelope || (await buildEnvelopePayload(st));
+    if (stopped || epoch !== umCleanupEpoch) {
+      return { ok: false, targetCount: 0, updatedCount: 0, skipped: 'aborted' };
+    }
+
+    if (resolvedEnvelope?.skinEnabled === false) {
+      let removedCount = 0;
+      for (const target of [...activeUmSidecarTargets.values()]) {
+        const wsUrl = target?.webSocketDebuggerUrl;
+        if (!wsUrl) continue;
+        const ok = await evaluateTargetEphemeral(wsUrl, REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR)
+          .then((v) => v !== false)
+          .catch(() => false);
+        if (ok) removedCount += 1;
+      }
+      activeUmSidecarTargets.clear();
+      lastUmSidecarCssByTarget.clear();
+      lastUmCssCache = null;
+      return { ok: true, targetCount: 0, updatedCount: removedCount, removed: true };
+    }
+
+    const buildCss = resolveSidecarCssBuilder();
+    if (!buildCss) {
+      return { ok: false, targetCount: activeUmSidecarTargets.size, updatedCount: 0, skipped: 'missing_builder' };
+    }
+
+    const skinPayload = resolvedEnvelope?.skinPayload || {};
+    const rev = Number(resolvedEnvelope?.stateRev) || 0;
+    const themeHint = String(skinPayload?.effectiveTheme || skinPayload?.hostTheme || skinPayload?.theme || '');
+    let cssText;
+    let cssSig;
+    let applyExpr = null;
+    if (
+      rev > 0 &&
+      lastUmCssCache &&
+      lastUmCssCache.stateRev === rev &&
+      lastUmCssCache.buildCss === buildCss &&
+      lastUmCssCache.themeHint === themeHint &&
+      lastUmCssCache.configRef === skinPayload.config &&
+      lastUmCssCache.itemRef === skinPayload.activeItem &&
+      lastUmCssCache.tokensPreviewRef === skinPayload.tokensPreview
+    ) {
+      cssText = lastUmCssCache.cssText;
+      cssSig = lastUmCssCache.cssSig;
+      applyExpr = lastUmCssCache.applyExpr;
+    } else {
+      cssText = String(buildCss(skinPayload) || '');
+      cssSig = hashCssSig(cssText);
+      if (lastUmCssCache && lastUmCssCache.cssSig === cssSig) {
+        applyExpr = lastUmCssCache.applyExpr;
+      }
+      lastUmCssCache = {
+        stateRev: rev,
+        buildCss,
+        themeHint,
+        configRef: skinPayload.config,
+        itemRef: skinPayload.activeItem,
+        tokensPreviewRef: skinPayload.tokensPreview,
+        cssText,
+        cssSig,
+        applyExpr,
+      };
+    }
+
+    let updatedCount = 0;
+
+    for (const [tid, target] of [...activeUmSidecarTargets.entries()]) {
+      if (stopped || epoch !== umCleanupEpoch) break;
+      const wsUrl = target?.webSocketDebuggerUrl;
+      if (!wsUrl) continue;
+      const prev = lastUmSidecarCssByTarget.get(tid);
+      if (!cssSig) {
+        if (prev && prev.cssSig) {
+          await evaluateTargetEphemeral(wsUrl, REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR).catch(() => {});
+          lastUmSidecarCssByTarget.delete(tid);
+          updatedCount += 1;
+        }
+        continue;
+      }
+      if (prev && prev.cssSig === cssSig) continue;
+      if (applyExpr === null) {
+        applyExpr = buildUsageMonitorSidecarApplyExpr(cssText);
+        if (lastUmCssCache && lastUmCssCache.cssSig === cssSig) {
+          lastUmCssCache.applyExpr = applyExpr;
+        }
+      }
+      const ok = await evaluateTargetEphemeral(wsUrl, applyExpr)
+        .then((v) => v !== false)
+        .catch(() => false);
+      if (ok && epoch === umCleanupEpoch && !stopped) {
+        lastUmSidecarCssByTarget.set(tid, { cssSig });
+        updatedCount += 1;
+      }
+    }
+
+    return { ok: true, targetCount: activeUmSidecarTargets.size, updatedCount };
+  };
+
+  const syncUsageMonitorSidecar = (opts = {}) => {
+    const next = umSyncChain.then(() => runSyncUsageMonitorSidecar(opts));
+    umSyncChain = next.catch(() => {});
+    return next;
   };
 
   const injectTargetOnce = async (target, browserSessionId, st, immediateWake = false) => {
@@ -2240,8 +2598,14 @@ export function createPassiveCdpBridge({
 
   const cleanupTargetsEphemeral = async ({ removeSkin = true, removePanel = true } = {}) => {
     const entries = [...activeTargets.values()];
+    const umTargets = removeSkin ? [...activeUmSidecarTargets.values()] : [];
     const extraInspectorTargets = [...lastInspectorTargets.values()];
     activeTargets.clear();
+    if (removeSkin) {
+      umCleanupEpoch += 1;
+      activeUmSidecarTargets.clear();
+      lastUmSidecarCssByTarget.clear();
+    }
     firstReadyAt.clear();
     clearSettleTimers();
     if (removePanel) lastInspectorTargets.clear();
@@ -2257,6 +2621,15 @@ export function createPassiveCdpBridge({
         await evaluateTargetEphemeral(wsUrl, exprs.join(';')).catch(() => {});
       }
     }
+    if (removeSkin && umTargets.length > 0) {
+      const seenUmUrls = new Set();
+      for (const umTarget of umTargets) {
+        const wsUrl = umTarget?.webSocketDebuggerUrl;
+        if (!wsUrl || seenUmUrls.has(wsUrl)) continue;
+        seenUmUrls.add(wsUrl);
+        await evaluateTargetEphemeral(wsUrl, REMOVE_USAGE_MONITOR_SIDECAR_CSS_EXPR).catch(() => {});
+      }
+    }
     if (removePanel && extraInspectorTargets.length > 0) {
       const cancelExpr = buildInspectorCancelExpr({ reason: 'teardown' });
       for (const t of extraInspectorTargets) {
@@ -2270,18 +2643,33 @@ export function createPassiveCdpBridge({
 
   const broadcastState = async ({ force = false, sseOnly = false } = {}) => {
     if (!checkOwnership('owner_changed_on_broadcast')) return { sseDeliveredCount: 0 };
-    const envelope = await buildEnvelopePayload();
     const liveSseBefore = countLiveSseClients();
+    if (!force && typeof getStateRev === 'function') {
+      const curRev = Number(getStateRev()) || 0;
+      if (
+        curRev > 0 &&
+        curRev === lastBroadcastRev &&
+        liveSseBefore === lastBroadcastLiveSse &&
+        liveSseBefore > 0 &&
+        (sseOnly || activeUmSidecarTargets.size === 0 || curRev === lastUmBroadcastRev)
+      ) {
+        return { sseDeliveredCount: liveSseBefore, skippedDuplicate: true };
+      }
+    }
+    const entry = await getEnvelopeEntry();
+    const envelope = entry.envelope;
+    const liveSseNow = typeof getStateRev === 'function' ? liveSseBefore : countLiveSseClients();
     if (
       !force &&
       envelope.stateRev > 0 &&
       envelope.stateRev === lastBroadcastRev &&
-      liveSseBefore === lastBroadcastLiveSse &&
-      liveSseBefore > 0
+      liveSseNow === lastBroadcastLiveSse &&
+      liveSseNow > 0 &&
+      (sseOnly || activeUmSidecarTargets.size === 0 || envelope.stateRev === lastUmBroadcastRev)
     ) {
-      return { sseDeliveredCount: liveSseBefore, skippedDuplicate: true };
+      return { sseDeliveredCount: liveSseNow, skippedDuplicate: true };
     }
-    const serialized = `data: ${JSON.stringify(envelope)}\n\n`;
+    const frameBuf = entry.sseBuf;
     let sseDeliveredCount = 0;
     for (const res of [...sseClients]) {
       if (!isSseResponseAlive(res)) {
@@ -2291,7 +2679,7 @@ export function createPassiveCdpBridge({
         continue;
       }
       try {
-        res.write(serialized);
+        res.write(frameBuf);
         sseDeliveredCount += 1;
       } catch {
         const fn = sseCleanups.get(res);
@@ -2306,12 +2694,21 @@ export function createPassiveCdpBridge({
 
     // Fallback ephemeral push when SSE has no open socket (e.g. immediately after Restore or before EventSource opens)
     if (!sseOnly && sseDeliveredCount === 0 && activeTargets.size > 0) {
-      for (const [, entry] of [...activeTargets.entries()]) {
-        if (!entry.target?.webSocketDebuggerUrl) continue;
+      let fallbackExpr = null;
+      if (!envelope.skinEnabled) {
+        fallbackExpr = buildSoftDisableSkinExpr(envelope.stateRev);
+      } else if (envelope.startupMode === 'static-css') {
+        const hostOrigin = String(getHostOrigin() || '').replace(/\/+$/, '');
+        fallbackExpr = `(function(){if(window.__agyPrism&&window.__agyPrism.destroy)window.__agyPrism.destroy();var l=document.getElementById('agy-prism-static-css');if(!l){l=document.createElement('link');l.id='agy-prism-static-css';l.rel='stylesheet';(document.head||document.documentElement).appendChild(l);}l.href=${safeJsonLiteral(`${hostOrigin}/host/${capToken}/static.css?t=${Date.now()}`)};})()`;
+      } else {
+        fallbackExpr = `(function(){if(window.__agyPrism&&window.__agyPrism.applyPayload){window.__agyPrism.applyPayload(${safeJsonLiteral(envelope.skinPayload)});return true;}return false;})()`;
+      }
+      for (const [, targetEntry] of [...activeTargets.entries()]) {
+        if (!targetEntry.target?.webSocketDebuggerUrl) continue;
         if (!envelope.skinEnabled) {
           const ok = await evaluateTargetEphemeral(
-            entry.target.webSocketDebuggerUrl,
-            buildSoftDisableSkinExpr(envelope.stateRev),
+            targetEntry.target.webSocketDebuggerUrl,
+            fallbackExpr,
           ).catch(() => null);
           if (!ok && !stopped) {
             // Never silently drop target from activeTargets on transient timeout; schedule tick() to verify & recover SSE
@@ -2321,16 +2718,19 @@ export function createPassiveCdpBridge({
             retryTimer.unref?.();
           }
         } else if (envelope.startupMode === 'static-css') {
-          const hostOrigin = String(getHostOrigin() || '').replace(/\/+$/, '');
-          const expr = `(function(){if(window.__agyPrism&&window.__agyPrism.destroy)window.__agyPrism.destroy();var l=document.getElementById('agy-prism-static-css');if(!l){l=document.createElement('link');l.id='agy-prism-static-css';l.rel='stylesheet';(document.head||document.documentElement).appendChild(l);}l.href=${safeJsonLiteral(`${hostOrigin}/host/${capToken}/static.css?t=${Date.now()}`)};})()`;
-          await evaluateTargetEphemeral(entry.target.webSocketDebuggerUrl, expr).catch(() => {});
+          await evaluateTargetEphemeral(targetEntry.target.webSocketDebuggerUrl, fallbackExpr).catch(() => {});
         } else {
-          const expr = `(function(){if(window.__agyPrism&&window.__agyPrism.applyPayload){window.__agyPrism.applyPayload(${safeJsonLiteral(envelope.skinPayload)});return true;}return false;})()`;
-          const applied = await evaluateTargetEphemeral(entry.target.webSocketDebuggerUrl, expr).catch(() => null);
+          const applied = await evaluateTargetEphemeral(targetEntry.target.webSocketDebuggerUrl, fallbackExpr).catch(() => null);
           if (applied === false) {
-            await injectTargetOnce(entry.target, entry.browserSessionId, envelope.data, true).catch(() => {});
+            await injectTargetOnce(targetEntry.target, targetEntry.browserSessionId, envelope.data, true).catch(() => {});
           }
         }
+      }
+    }
+    if (!sseOnly && activeUmSidecarTargets.size > 0) {
+      await syncUsageMonitorSidecar({ envelope, discover: false }).catch(() => {});
+      if (envelope.stateRev > 0) {
+        lastUmBroadcastRev = envelope.stateRev;
       }
     }
     return { sseDeliveredCount };
@@ -2351,7 +2751,9 @@ export function createPassiveCdpBridge({
     const pluginEnabled = isPluginEnabledInHostConfig(configPath, pluginRoot);
     if (!pluginEnabled) {
       closeAllSseClients();
-      if (activeTargets.size > 0) await cleanupTargetsEphemeral({ removeSkin: true, removePanel: true });
+      if (activeTargets.size > 0 || activeUmSidecarTargets.size > 0) {
+        await cleanupTargetsEphemeral({ removeSkin: true, removePanel: true });
+      }
       lastStatus = {
         ...lastStatus,
         phase: 'disabled',
@@ -2426,6 +2828,9 @@ export function createPassiveCdpBridge({
 
     if (!activeProbe) {
       activeTargets.clear();
+      umCleanupEpoch += 1;
+      activeUmSidecarTargets.clear();
+      lastUmSidecarCssByTarget.clear();
       firstReadyAt.clear();
       lastStatus = {
         ...lastStatus,
@@ -2442,6 +2847,7 @@ export function createPassiveCdpBridge({
       return getStatus();
     }
 
+    lastCdpEndpoint = { host: activeProbe.host || '127.0.0.1', port: activeProbe.port };
     const browserSessionId = String(activeProbe.webSocketDebuggerUrl || `cdp:${activeProbe.port}`);
     const canaryAfterProbe = await canary.evaluateBoot(browserSessionId);
     if (canaryAfterProbe.state === 'tripped') {
@@ -2478,6 +2884,10 @@ export function createPassiveCdpBridge({
       if (stopped) return getStatus();
 
       if (activeTargets.size > 0) sessionAwake = true;
+      if (st?.skinEnabled !== false || activeUmSidecarTargets.size > 0) {
+        await syncUsageMonitorSidecar({ targets, discover: true, st }).catch(() => {});
+      }
+      if (stopped) return getStatus();
 
       lastStatus = {
         phase: activeTargets.size > 0 ? 'attached' : 'standby',
@@ -2572,6 +2982,7 @@ export function createPassiveCdpBridge({
         error: 'Antigravity CDP bridge is unavailable — enable Normal Shortcut Auto-Load or launch with --remote-debugging-port=9339',
       };
     }
+    lastCdpEndpoint = { host: activeProbe.host || '127.0.0.1', port: activeProbe.port };
     const targets = await listCdpTargets(activeProbe.port, activeProbe.host || '127.0.0.1').catch(() => []);
     const hubs = selectHubTargets(targets);
     if (hubs.length === 0) {
@@ -2724,6 +3135,7 @@ export function createPassiveCdpBridge({
 
   async function stop({ removeSkin = true, removePanel = true, preserveHostDom = false, skipTickWait = false } = {}) {
     stopped = true;
+    umCleanupEpoch += 1;
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -2737,6 +3149,8 @@ export function createPassiveCdpBridge({
     }
     if (preserveHostDom) {
       activeTargets.clear();
+      activeUmSidecarTargets.clear();
+      lastUmSidecarCssByTarget.clear();
       firstReadyAt.clear();
       lastInspectorTargets.clear();
     } else {
@@ -2797,8 +3211,12 @@ export function createPassiveCdpBridge({
       clearRebindTimers();
       rebindStateByTarget.clear();
       activeTargets.clear();
+      lastUmSidecarCssByTarget.clear();
       lastBroadcastRev = 0;
       lastBroadcastLiveSse = 0;
+      lastUmBroadcastRev = 0;
+      cachedEnvEntry = null;
+      lastUmCssCache = null;
       sessionAwake = true;
       sessionForcedWake = true;
       await runSerializedTick({ immediateWake: true });
@@ -2807,6 +3225,7 @@ export function createPassiveCdpBridge({
     },
     startInspectorPick,
     cancelInspectorPick,
+    syncUsageMonitorSidecar: (opts) => syncUsageMonitorSidecar({ discover: true, ...opts }),
     registerSseClient,
     async start() {
       stopped = false;

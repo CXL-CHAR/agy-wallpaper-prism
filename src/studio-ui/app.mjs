@@ -14,7 +14,6 @@ import {
   DEFAULT_CONFIG,
   PER_WALLPAPER_OVERRIDE_KEYS,
   resolveRegionEffectiveStyle,
-  resolveSchemeTokens,
   sanitizeConfig,
   sanitizeFontFamily,
 } from '../shared/schema.mjs';
@@ -34,6 +33,7 @@ import {
   esc,
   formatBytes,
   withStaticPreviewParam,
+  isStudioDormantOrHidden,
   isStudioViewportActive,
   getActiveId,
   getEffectiveConfig,
@@ -66,6 +66,7 @@ import {
 import {
   weColorToHex,
   hexToWeColor,
+  resolveSchemeTokens,
   shouldPlayStudioPreviewVideo,
   evaluateRegionFgContrast,
   syncOpticalCssVars,
@@ -91,6 +92,7 @@ import {
 import {
   computeVirtualSlice,
   renderLibraryGridHtml,
+  patchLibraryGridDom,
   renderLibraryTab,
   patchActiveCardsInPlace,
   attachLibraryThumbHoverController,
@@ -137,6 +139,8 @@ function bootPrismStudioApp() {
   ]);
 
   let delegationBound = false;
+  let pendingSliderOptical = null;
+  let leadingSliderKey = '';
 
   // ==========================================================================
   // Helpers: Visible Presets, Snapshot Payload & Surgical UI Refresh
@@ -199,10 +203,22 @@ function bootPrismStudioApp() {
     updateLeftRailPanels();
   }
 
+  function setHtmlIfChanged(el, nextHtml) {
+    if (!el) return;
+    if (!nextHtml) {
+      if (el.firstChild) el.innerHTML = '';
+      el.__prismLastHtml = '';
+      return;
+    }
+    if (el.__prismLastHtml === nextHtml && el.childElementCount > 0) return;
+    el.__prismLastHtml = nextHtml;
+    el.innerHTML = nextHtml;
+  }
+
   function renderToastStack() {
     const host = document.getElementById('prism-toast-host');
     if (!host) return;
-    host.innerHTML = store.toasts
+    const html = store.toasts
       .map(
         (item) => `
       <div class="prism-toast" data-tone="${esc(item.tone)}">
@@ -212,12 +228,13 @@ function bootPrismStudioApp() {
     `,
       )
       .join('');
+    setHtmlIfChanged(host, html);
   }
 
   function syncMediaHealthHost() {
     const host = document.getElementById('prism-media-health-host');
     if (host) {
-      host.innerHTML = renderMediaHealthAlertsHtml();
+      setHtmlIfChanged(host, renderMediaHealthAlertsHtml());
     }
   }
 
@@ -272,7 +289,7 @@ function bootPrismStudioApp() {
 
     const bannerHost = document.getElementById('prism-autostart-banner-host');
     if (bannerHost) {
-      bannerHost.innerHTML = renderAutostartBannerHtml();
+      setHtmlIfChanged(bannerHost, renderAutostartBannerHtml());
     }
     const railCdp = document.getElementById('rail-cdp-chip');
     if (railCdp) {
@@ -1034,17 +1051,20 @@ function bootPrismStudioApp() {
         { id: 'playback', glyph: '▶', label: tr('tab.playback') },
         { id: 'system', glyph: '⚙', label: tr('tab.system') },
       ];
-      tabsHost.innerHTML = tabs
-        .map(
-          (tb) => `
+      setHtmlIfChanged(
+        tabsHost,
+        tabs
+          .map(
+            (tb) => `
         <button type="button" class="prism-tab-btn ${store.activeTab === tb.id ? 'is-active' : ''}"
                 data-action="switch-tab" data-tab="${tb.id}">
           <span class="tab-glyph">${tb.glyph}</span>
           <span>${esc(tb.label)}</span>
         </button>
       `,
-        )
-        .join('');
+          )
+          .join(''),
+      );
     }
 
     const ws = document.querySelector('.prism-workspace');
@@ -1130,6 +1150,10 @@ function bootPrismStudioApp() {
                   <div class="mini-topbar-pill" data-jump-region="topbar" data-action="jump-to-region" data-region="topbar" title="${esc(tr('region.topbar'))}">
                     <span class="mini-bar" style="width:45%"></span>
                     <span class="mini-bar" style="width:28%"></span>
+                  </div>
+                  <div class="mini-um-pill" data-jump-region="usageMonitor" data-action="jump-to-region" data-region="usageMonitor" title="${esc(tr('region.usageMonitor'))}">
+                    <span class="mini-um-dot" aria-hidden="true"></span>
+                    <span class="mini-um-txt">⚡ 184t/s</span>
                   </div>
                   <div class="mini-wco-pill" data-jump-region="wco" data-action="jump-to-region" data-region="wco" title="${esc(tr('region.wco'))}">
                     <span></span><span></span><span></span>
@@ -1260,16 +1284,21 @@ function bootPrismStudioApp() {
     const ws = document.querySelector('.prism-workspace');
     let vScrollTicking = false;
     const scheduleLibraryVirtualRefresh = () => {
-      if (store.activeTab !== 'library' || vScrollTicking) return;
+      if (store.activeTab !== 'library' || vScrollTicking || isStudioDormantOrHidden()) return;
       vScrollTicking = true;
       requestAnimationFrame(() => {
         vScrollTicking = false;
+        if (store.activeTab !== 'library' || isStudioDormantOrHidden()) return;
         const model = computeLibraryModel();
         if (model.visibleItems.length > VIRTUAL_SCROLL_THRESHOLD) {
           const nextWin = computeVirtualSlice(model.visibleItems.length);
-          if (nextWin.start !== store.virtualWindow.start || nextWin.end !== store.virtualWindow.end) {
+          if (
+            nextWin.start !== store.virtualWindow.start ||
+            nextWin.end !== store.virtualWindow.end ||
+            nextWin.cols !== store.virtualWindow.cols
+          ) {
             const gridHost = document.getElementById('prism-lib-grid-host');
-            if (gridHost) gridHost.innerHTML = renderLibraryGridHtml(model);
+            if (gridHost) patchLibraryGridDom(gridHost, model);
           }
         }
       });
@@ -2175,6 +2204,178 @@ function bootPrismStudioApp() {
       }
     });
 
+    const syncSearchClearButtonInPlace = (searchEl) => {
+      const box = searchEl?.closest?.('.prism-search-box');
+      if (!box) return;
+      const hasQuery = Boolean(store.searchQuery);
+      const existingBtn = box.querySelector('.prism-search-clear');
+      if (hasQuery && !existingBtn) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'prism-search-clear';
+        btn.dataset.action = 'clear-search';
+        btn.textContent = '✕';
+        box.appendChild(btn);
+      } else if (!hasQuery && existingBtn) {
+        existingBtn.remove();
+      }
+    };
+
+    const refreshLibraryGridSearchNow = () => {
+      const rt = store.runtime;
+      if (rt.searchDebounceTimer) {
+        clearTimeout(rt.searchDebounceTimer);
+        rt.searchDebounceTimer = null;
+      }
+      const gridHost = document.getElementById('prism-lib-grid-host');
+      if (gridHost) patchLibraryGridDom(gridHost);
+    };
+
+    const runSliderOpticalBatch = (batch) => {
+      if (!batch) return;
+      syncOpticalCssVars();
+      if (batch.pairedKeys) {
+        for (const [pk, pInfo] of batch.pairedKeys.entries()) {
+          syncPairedSlidersInDom(pk, pInfo.rawVal, pInfo.sourceEl);
+        }
+      }
+      if (batch.styleSyncRegions) {
+        for (const rid of batch.styleSyncRegions) {
+          syncRegionStyleControlsInDom(rid);
+        }
+      }
+      if (batch.changedRegions && batch.changedRegions.size > 0) {
+        const effNow = getEffectiveConfig();
+        const regionList = batch.changedRegions.has('*') ? null : Array.from(batch.changedRegions);
+        syncRegionBadgesInDom(effNow, regionList);
+      }
+      if (batch.needsWcag) {
+        syncWcagBlocksInDom();
+      }
+      if (batch.nullableFollow) {
+        for (const [fk, fVal] of batch.nullableFollow.entries()) {
+          syncNullableFollowersInDom(fk, fVal);
+        }
+      }
+      if (batch.blurChipPx !== null && batch.blurChipPx !== undefined) {
+        document.querySelectorAll('.prism-blur-stop-chip').forEach((chip) => {
+          if (chip instanceof HTMLElement && chip.dataset.action === 'set-num') {
+            const shouldActive = Number(chip.dataset.val) === batch.blurChipPx;
+            if (chip.classList.contains('is-active') !== shouldActive) {
+              chip.classList.toggle('is-active', shouldActive);
+            }
+          }
+        });
+      }
+    };
+
+    const cancelSliderOpticalRaf = () => {
+      const rt = store.runtime;
+      if (rt.opticalSyncRafId) {
+        cancelAnimationFrame(rt.opticalSyncRafId);
+        rt.opticalSyncRafId = 0;
+      }
+      pendingSliderOptical = null;
+      leadingSliderKey = '';
+    };
+
+    const flushPendingSliderOpticalSync = ({ cancelRaf = true } = {}) => {
+      const rt = store.runtime;
+      if (cancelRaf && rt.opticalSyncRafId) {
+        cancelAnimationFrame(rt.opticalSyncRafId);
+        rt.opticalSyncRafId = 0;
+      }
+      leadingSliderKey = '';
+      const batch = pendingSliderOptical;
+      pendingSliderOptical = null;
+      if (batch) {
+        runSliderOpticalBatch(batch);
+      }
+    };
+
+    const mergeIntoPendingOptical = (target, sliderKey, rawVal, sourceEl, patch) => {
+      if (!target.pairedKeys) target.pairedKeys = new Map();
+      target.pairedKeys.set(sliderKey, { rawVal, sourceEl });
+      if (!target.styleSyncRegions) target.styleSyncRegions = new Set();
+      if (!target.changedRegions) target.changedRegions = new Set();
+      if (patch?.regions) {
+        for (const [changedRid, changedEntry] of Object.entries(patch.regions)) {
+          target.changedRegions.add(changedRid);
+          if (changedRid === 'sidebar') target.changedRegions.add('sidebar');
+          if (changedRid === 'card') target.changedRegions.add('workspace');
+          if (changedEntry && typeof changedEntry === 'object' && 'style' in changedEntry) {
+            target.styleSyncRegions.add(changedRid);
+          }
+        }
+      } else if (sliderKey === 'sidebarOpacity' || sliderKey === 'sidebarBlur' || sliderKey === 'sidebarFontSize') {
+        target.changedRegions.add('sidebar');
+      } else if (
+        sliderKey === 'glassOpacity' ||
+        sliderKey === 'glassBlur' ||
+        sliderKey === 'glassFidelity' ||
+        sliderKey === 'chatGlassFidelity' ||
+        sliderKey === 'wallTintMix' ||
+        sliderKey === 'islandGap' ||
+        sliderKey === 'workspacePad' ||
+        sliderKey === 'globalFontSize'
+      ) {
+        target.changedRegions.add('*');
+      }
+      if (
+        sliderKey === 'sidebarOpacity' ||
+        sliderKey === 'glassOpacity' ||
+        sliderKey === 'glassFidelity' ||
+        sliderKey === 'chatGlassFidelity' ||
+        sliderKey.endsWith('.opacity') ||
+        sliderKey.endsWith('.tone')
+      ) {
+        target.needsWcag = true;
+      }
+      if (sliderKey === 'glassOpacity' || sliderKey === 'glassBlur') {
+        if (!target.nullableFollow) target.nullableFollow = new Map();
+        target.nullableFollow.set(sliderKey, rawVal);
+        if (sliderKey === 'glassBlur') {
+          target.blurChipPx = Math.round(rawVal);
+        }
+      }
+      return target;
+    };
+
+    const scheduleSliderOpticalRefresh = (sliderKey, rawVal, sourceEl, patch) => {
+      const rt = store.runtime;
+      const canRaf = typeof requestAnimationFrame === 'function';
+      if (!canRaf) {
+        const batch = mergeIntoPendingOptical({}, sliderKey, rawVal, sourceEl, patch);
+        runSliderOpticalBatch(batch);
+        return;
+      }
+      if (!rt.opticalSyncRafId || leadingSliderKey !== sliderKey) {
+        if (rt.opticalSyncRafId) {
+          flushPendingSliderOpticalSync({ cancelRaf: true });
+        }
+        const immediateBatch = mergeIntoPendingOptical({}, sliderKey, rawVal, sourceEl, patch);
+        runSliderOpticalBatch(immediateBatch);
+        leadingSliderKey = sliderKey;
+        rt.opticalSyncRafId = requestAnimationFrame(() => {
+          rt.opticalSyncRafId = 0;
+          leadingSliderKey = '';
+          const deferred = pendingSliderOptical;
+          pendingSliderOptical = null;
+          if (deferred && !isStudioDormantOrHidden()) {
+            runSliderOpticalBatch(deferred);
+          }
+        });
+        return;
+      }
+      pendingSliderOptical = mergeIntoPendingOptical(
+        pendingSliderOptical || {},
+        sliderKey,
+        rawVal,
+        sourceEl,
+        patch,
+      );
+    };
+
     // 1. Live <16ms Input / Slider Dragging
     app.addEventListener('input', (e) => {
       const tEl = e.target;
@@ -2182,8 +2383,20 @@ function bootPrismStudioApp() {
 
       if (tEl.id === 'prism-lib-search' && tEl instanceof HTMLInputElement) {
         store.searchQuery = tEl.value;
-        const gridHost = document.getElementById('prism-lib-grid-host');
-        if (gridHost) gridHost.innerHTML = renderLibraryGridHtml();
+        syncSearchClearButtonInPlace(tEl);
+        if (e.isTrusted) {
+          const rt = store.runtime;
+          if (rt.searchDebounceTimer) clearTimeout(rt.searchDebounceTimer);
+          rt.searchDebounceTimer = setTimeout(() => {
+            rt.searchDebounceTimer = null;
+            if (!isStudioDormantOrHidden()) {
+              const gridHost = document.getElementById('prism-lib-grid-host');
+              if (gridHost) patchLibraryGridDom(gridHost);
+            }
+          }, 120);
+        } else {
+          refreshLibraryGridSearchNow();
+        }
         return;
       }
       if (tEl.id === 'prism-preset-name-in' && tEl instanceof HTMLInputElement) {
@@ -2214,7 +2427,11 @@ function bootPrismStudioApp() {
         const max = Number(tEl.max);
         const uiVal = Number(tEl.value);
         const pct = max > min ? ((uiVal - min) / (max - min)) * 100 : 0;
-        tEl.style.setProperty('--prism-pct', `${pct.toFixed(1)}%`);
+        const pctStr = `${pct.toFixed(1)}%`;
+        if (tEl.dataset.prismPct !== pctStr) {
+          tEl.dataset.prismPct = pctStr;
+          tEl.style.setProperty('--prism-pct', pctStr);
+        }
 
         if (tEl.dataset.inlineVol === 'true') {
           const vNorm = Math.round(uiVal) / 100;
@@ -2223,7 +2440,7 @@ function bootPrismStudioApp() {
               ? { volume: vNorm, muted: false, audioEnabled: true }
               : { volume: vNorm };
           syncPairedSlidersInDom('volume', vNorm, tEl);
-          queueConfigPatch(patch, false);
+          queueConfigPatch(patch, false, true, { deferOpticalSync: true });
           return;
         }
 
@@ -2236,52 +2453,25 @@ function bootPrismStudioApp() {
 
         if (row) {
           const valSpan = row.querySelector('.prism-slider-val');
-          if (valSpan) {
-            valSpan.textContent = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+          const nextTxt = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+          if (valSpan && valSpan.textContent !== nextTxt) {
+            valSpan.textContent = nextTxt;
           }
-          row.dataset.dirty =
+          const nextDirty =
             row.dataset.nullable === 'true' ? 'true' : Math.abs(rawVal - defRaw) > 0.001 ? 'true' : 'false';
+          if (row.dataset.dirty !== nextDirty) row.dataset.dirty = nextDirty;
         }
         if (sliderKey === 'liveBootDelay') {
           const delayHint = document.getElementById('prism-boot-delay-hint');
           if (delayHint) {
-            delayHint.textContent = tr('host.liveBootDelayHint', { sec: rawVal.toFixed(1) });
+            const nextHint = tr('host.liveBootDelayHint', { sec: rawVal.toFixed(1) });
+            if (delayHint.textContent !== nextHint) delayHint.textContent = nextHint;
           }
         }
 
-        syncPairedSlidersInDom(sliderKey, rawVal, tEl);
         const patch = buildPatchForSliderKey(sliderKey, rawVal);
-        queueConfigPatch(patch, false, sliderKey !== 'liveBootDelay');
-        if (patch?.regions) {
-          for (const [changedRid, changedEntry] of Object.entries(patch.regions)) {
-            if (changedEntry && typeof changedEntry === 'object' && 'style' in changedEntry) {
-              syncRegionStyleControlsInDom(changedRid);
-            }
-          }
-        }
-        syncRegionBadgesInDom();
-        if (
-          sliderKey === 'sidebarOpacity' ||
-          sliderKey === 'glassOpacity' ||
-          sliderKey === 'glassFidelity' ||
-          sliderKey === 'chatGlassFidelity' ||
-          sliderKey.endsWith('.opacity') ||
-          sliderKey.endsWith('.tone')
-        ) {
-          syncWcagBlocksInDom();
-        }
-
-        if (sliderKey === 'glassOpacity' || sliderKey === 'glassBlur') {
-          syncNullableFollowersInDom(sliderKey, rawVal);
-          if (sliderKey === 'glassBlur') {
-            const roundedPx = Math.round(rawVal);
-            document.querySelectorAll('.prism-blur-stop-chip').forEach((chip) => {
-              if (chip instanceof HTMLElement && chip.dataset.action === 'set-num') {
-                chip.classList.toggle('is-active', Number(chip.dataset.val) === roundedPx);
-              }
-            });
-          }
-        }
+        queueConfigPatch(patch, false, sliderKey !== 'liveBootDelay', { deferOpticalSync: true });
+        scheduleSliderOpticalRefresh(sliderKey, rawVal, tEl, patch);
         return;
       }
 
@@ -2291,10 +2481,15 @@ function bootPrismStudioApp() {
         const max = Number(tEl.max);
         const v = Number(tEl.value);
         const pct = max > min ? ((v - min) / (max - min)) * 100 : 0;
-        tEl.style.setProperty('--prism-pct', `${pct.toFixed(1)}%`);
+        const pctStr = `${pct.toFixed(1)}%`;
+        if (tEl.dataset.prismPct !== pctStr) {
+          tEl.dataset.prismPct = pctStr;
+          tEl.style.setProperty('--prism-pct', pctStr);
+        }
         const row = tEl.closest('.prism-slider-row');
         const valSpan = row?.querySelector('.prism-slider-val');
-        if (valSpan) valSpan.textContent = Number(tEl.step) < 1 ? v.toFixed(2) : String(Math.round(v));
+        const nextWeTxt = Number(tEl.step) < 1 ? v.toFixed(2) : String(Math.round(v));
+        if (valSpan && valSpan.textContent !== nextWeTxt) valSpan.textContent = nextWeTxt;
       }
     });
 
@@ -2303,12 +2498,20 @@ function bootPrismStudioApp() {
       const tEl = e.target;
       if (!(tEl instanceof HTMLElement)) return;
 
+      if (tEl.id === 'prism-lib-search' && tEl instanceof HTMLInputElement) {
+        store.searchQuery = tEl.value;
+        syncSearchClearButtonInPlace(tEl);
+        refreshLibraryGridSearchNow();
+        return;
+      }
+
       if (tEl.id === 'prism-preset-include-wall' && tEl instanceof HTMLInputElement) {
         store.presetDraft.includeWallpaper = tEl.checked;
         return;
       }
 
       if (tEl.dataset.configSlider) {
+        flushPendingSliderOpticalSync({ cancelRaf: true });
         const sk = tEl.dataset.configSlider;
         const affectsWcag =
           sk === 'sidebarOpacity' ||
@@ -2584,6 +2787,15 @@ function bootPrismStudioApp() {
         }
         case 've-toggle-popover': {
           store.canvasShowPopover = !store.canvasShowPopover;
+          if (store.isPopoutMode) renderActiveSurface();
+          else {
+            renderVisualEditorHost();
+            syncOpticalCssVars();
+          }
+          break;
+        }
+        case 've-toggle-usage-monitor': {
+          store.canvasShowUsageMonitor = !store.canvasShowUsageMonitor;
           if (store.isPopoutMode) renderActiveSurface();
           else {
             renderVisualEditorHost();
@@ -3004,7 +3216,16 @@ function bootPrismStudioApp() {
         // Library Actions
         case 'clear-search': {
           store.searchQuery = '';
-          renderActiveSurface();
+          const searchIn = document.getElementById('prism-lib-search');
+          if (searchIn instanceof HTMLInputElement) {
+            searchIn.value = '';
+            syncSearchClearButtonInPlace(searchIn);
+          }
+          if (store.activeTab === 'library' && !store.isPopoutMode) {
+            refreshLibraryGridSearchNow();
+          } else {
+            renderActiveSurface();
+          }
           break;
         }
         case 'set-lib-scope': {
@@ -3091,9 +3312,16 @@ function bootPrismStudioApp() {
           const id = actEl.dataset.id;
           if (!id) return;
           if (store.batchMode) {
-            if (store.batchSelected.has(id)) store.batchSelected.delete(id);
-            else store.batchSelected.add(id);
-            renderActiveSurface();
+            const picked = !store.batchSelected.has(id);
+            if (picked) store.batchSelected.add(id);
+            else store.batchSelected.delete(id);
+            actEl.classList.toggle('is-batch-selected', picked);
+            const tl = actEl.querySelector('.prism-card-top-left');
+            const boxTag = tl?.querySelector('.prism-fmt-tag');
+            if (boxTag) boxTag.textContent = picked ? '☑' : '☐';
+            delete actEl.dataset.cardStateSig;
+            const hideBtn = document.querySelector('[data-action="batch-hide"]');
+            if (hideBtn) hideBtn.textContent = `${tx('batchHide')} (${store.batchSelected.size})`;
           } else {
             await applyWallpaperById(id);
           }
@@ -3111,10 +3339,30 @@ function bootPrismStudioApp() {
           const id = actEl.dataset.id;
           if (!id) return;
           const favs = new Set(store.config.favorites || []);
-          if (favs.has(id)) favs.delete(id);
-          else favs.add(id);
+          const nextFav = !favs.has(id);
+          if (nextFav) favs.add(id);
+          else favs.delete(id);
           queueConfigPatch({ favorites: Array.from(favs) }, true, false);
-          renderActiveSurface();
+          if (store.activeTab === 'library' && !store.drawer && !store.editorModalOpen && !store.isPopoutMode) {
+            const model = computeLibraryModel();
+            const favCountEl = document.querySelector('[data-action="set-lib-scope"][data-scope="favorites"] .prism-chip-count');
+            if (favCountEl) favCountEl.textContent = String(model.favCount);
+            if (store.libScope === 'favorites') {
+              const gridHost = document.getElementById('prism-lib-grid-host');
+              if (gridHost) patchLibraryGridDom(gridHost, model);
+            } else {
+              const card = actEl.closest('.prism-wall-card');
+              if (card instanceof HTMLElement) {
+                actEl.classList.toggle('is-fav', nextFav);
+                const trBox = card.querySelector('.prism-card-top-right');
+                if (trBox) trBox.classList.toggle('has-pinned', nextFav || hasPerWallpaperPin(id));
+                delete card.dataset.cardStateSig;
+              }
+            }
+            updateLeftRailPanels();
+          } else {
+            renderActiveSurface();
+          }
           break;
         }
         case 'hide-item': {
@@ -3827,13 +4075,25 @@ function bootPrismStudioApp() {
       if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMq);
     }
 
+    let libResizeRaf = 0;
     window.addEventListener(
       'resize',
       () => {
-        if (!store.isPopoutMode && store.activeTab === 'library' && store.items.length > VIRTUAL_SCROLL_THRESHOLD) {
-          const gridHost = document.getElementById('prism-lib-grid-host');
-          if (gridHost) gridHost.innerHTML = renderLibraryGridHtml();
+        if (
+          libResizeRaf ||
+          isStudioDormantOrHidden() ||
+          store.isPopoutMode ||
+          store.activeTab !== 'library' ||
+          store.items.length <= VIRTUAL_SCROLL_THRESHOLD
+        ) {
+          return;
         }
+        libResizeRaf = requestAnimationFrame(() => {
+          libResizeRaf = 0;
+          if (isStudioDormantOrHidden() || store.activeTab !== 'library') return;
+          const gridHost = document.getElementById('prism-lib-grid-host');
+          if (gridHost) patchLibraryGridDom(gridHost);
+        });
       },
       { passive: true },
     );
@@ -4013,7 +4273,7 @@ function bootPrismStudioApp() {
     let lastPreviewVidT = -1;
     let previewStallTicks = 0;
     rt.previewWatchdogTimer = setInterval(() => {
-      if (!shouldPlayStudioPreviewVideo()) {
+      if (isStudioDormantOrHidden() || !shouldPlayStudioPreviewVideo()) {
         lastPreviewVidT = -1;
         previewStallTicks = 0;
         return;
@@ -4054,7 +4314,7 @@ function bootPrismStudioApp() {
     const rt = store.runtime;
     if (rt.studioSyncPollTimer) return;
     rt.studioSyncPollTimer = setInterval(() => {
-      if (!isStudioViewportActive() || rt.isDormant || !store.ready) return;
+      if (isStudioDormantOrHidden() || !isStudioViewportActive() || !store.ready) return;
       const sseFresh =
         rt.studioEventSource &&
         rt.studioEventSource.readyState === 1 &&
@@ -4076,7 +4336,7 @@ function bootPrismStudioApp() {
         rt.statusPollTimer = null;
         return;
       }
-      if (!isStudioViewportActive() || rt.isDormant) return;
+      if (isStudioDormantOrHidden() || !isStudioViewportActive()) return;
       try {
         const st = await apiJson('/api/status');
         applyExternalStateSnapshot(st);
@@ -4117,6 +4377,7 @@ function bootPrismStudioApp() {
     const rt = store.runtime;
     if (rt.isDormant) return;
     rt.isDormant = true;
+    store.dormant = true;
 
     // 1. Flush unsent edits via <2KB fetch keepalive with X-Sidecar-Token
     flushConfigPatchKeepalive();
@@ -4124,7 +4385,7 @@ function bootPrismStudioApp() {
     // 2. Disconnect SSE immediately to free Chromium 6-socket origin pool
     disconnectStudioEvents();
 
-    // 3. Pause all videos & cancel short timers
+    // 3. Pause all videos & cancel ALL background timers/debounces immediately (0 wakeups while dormant!)
     try {
       for (const vid of document.querySelectorAll('video')) {
         if (!vid.paused) vid.pause();
@@ -4132,9 +4393,20 @@ function bootPrismStudioApp() {
     } catch {
       // ignore video pause errors
     }
-    if (rt.slideshowTimer) {
-      clearInterval(rt.slideshowTimer);
-      rt.slideshowTimer = null;
+    clearAllFourBackgroundTimers();
+    if (rt.searchDebounceTimer) {
+      clearTimeout(rt.searchDebounceTimer);
+      rt.searchDebounceTimer = null;
+    }
+    if (rt.opticalSyncRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rt.opticalSyncRafId);
+      rt.opticalSyncRafId = 0;
+    }
+    pendingSliderOptical = null;
+    leadingSliderKey = '';
+    if (rt.accentExtractTimer) {
+      clearTimeout(rt.accentExtractTimer);
+      rt.accentExtractTimer = null;
     }
     if (rt.updateBootCheckTimer) {
       clearTimeout(rt.updateBootCheckTimer);
@@ -4227,6 +4499,7 @@ function bootPrismStudioApp() {
     }
     delete document.documentElement.dataset.prismDormant;
     rt.isDormant = false;
+    store.dormant = false;
 
     if (!rt.booted) {
       void bootHydrateStudioOnce();
@@ -4247,12 +4520,12 @@ function bootPrismStudioApp() {
         const rail = document.querySelector('.prism-left-rail');
         if (rail) rail.scrollTop = snap.railScrollTop || 0;
       }
-      ensurePreviewWatchdog();
     } else {
       syncMiniPreviewMedia();
       syncOpticalCssVars();
     }
 
+    ensurePreviewWatchdog();
     connectStudioEvents();
     ensureLiveSyncPoll();
     ensureStandbyStatusPoll();
@@ -4264,10 +4537,18 @@ function bootPrismStudioApp() {
     let wasActive = isStudioViewportActive();
     if (!wasActive) {
       store.runtime.isDormant = true;
+      store.dormant = true;
       document.documentElement.dataset.prismDormant = '1';
     }
 
+    let roRafId = 0;
+    const lastSizeByTarget = new WeakMap();
+
     const reconcile = () => {
+      if (roRafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(roRafId);
+        roRafId = 0;
+      }
       const active = isStudioViewportActive();
       if (active === wasActive) {
         if (active && !store.runtime.booted) {
@@ -4281,6 +4562,7 @@ function bootPrismStudioApp() {
           enterSoftSleep();
         } else {
           store.runtime.isDormant = true;
+          store.dormant = true;
           document.documentElement.dataset.prismDormant = '1';
         }
       } else {
@@ -4298,7 +4580,36 @@ function bootPrismStudioApp() {
 
     if (typeof window.ResizeObserver === 'function' && document.documentElement) {
       try {
-        const ro = new window.ResizeObserver(reconcile);
+        const ro = new window.ResizeObserver((entries) => {
+          let dimsChanged = false;
+          if (Array.isArray(entries) && entries.length > 0) {
+            for (const entry of entries) {
+              const target = entry?.target;
+              const rect = entry?.contentRect;
+              if (!target || !rect) continue;
+              const w = Math.round(rect.width);
+              const h = Math.round(rect.height);
+              const prev = lastSizeByTarget.get(target);
+              if (!prev || prev.w !== w || prev.h !== h) {
+                lastSizeByTarget.set(target, { w, h });
+                dimsChanged = true;
+              }
+            }
+          } else {
+            dimsChanged = true;
+          }
+          if (!dimsChanged) return;
+          if (typeof requestAnimationFrame === 'function') {
+            if (!roRafId) {
+              roRafId = requestAnimationFrame(() => {
+                roRafId = 0;
+                reconcile();
+              });
+            }
+          } else {
+            reconcile();
+          }
+        });
         ro.observe(document.documentElement);
         const appEl = document.getElementById('app');
         if (appEl) ro.observe(appEl);
@@ -4317,6 +4628,7 @@ function bootPrismStudioApp() {
     if (rt.booted) return;
     rt.booted = true;
     rt.isDormant = false;
+    store.dormant = false;
     delete document.documentElement.dataset.prismDormant;
 
     if (store.isPopoutMode) {

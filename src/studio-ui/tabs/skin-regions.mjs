@@ -21,7 +21,6 @@ import {
   DEFAULT_SIDEBAR_REGION_ENTRY,
   FACTORY_PRESETS,
   DEFAULT_CONFIG,
-  resolveSchemeTokens,
 } from '../../shared/schema.mjs';
 
 import {
@@ -40,6 +39,7 @@ import {
 } from '../state.mjs';
 
 import {
+  resolveSchemeTokens,
   resolveSimRegionSurface,
   renderExtractedSwatchesHtml,
 } from '../optics.mjs';
@@ -593,13 +593,20 @@ function renderStandardRegionBody(rid, eff, tokens, isLight) {
   const surf = resolveSimRegionSurface(rid, eff, tokens, isLight);
   const isSidebar = rid === 'sidebar';
   const isRightPane = rid === 'rightPane';
-  const radiusFallback = eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
+  const radiusFallback =
+    rid === 'usageMonitor'
+      ? eff.cornerStyle === 'sharp' ? 8 : eff.cornerStyle === 'soft' ? 16 : 12
+      : eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
 
   const fsKey = isSidebar ? 'sidebarFontSize' : `regions.${rid}.fontSize`;
   const fsVal = isSidebar ? (eff.sidebarFontSize ?? entry.fontSize ?? null) : (entry.fontSize ?? null);
   const fsFallback = eff.globalFontSize ?? (isSidebar ? 13 : 14);
 
   const parts = [];
+
+  if (rid === 'usageMonitor') {
+    parts.push(`<div class="prism-region-notice">ℹ ${esc(tr('region.usageMonitor.hint'))}</div>`);
+  }
 
   if (rid === 'topbar') {
     parts.push(
@@ -1239,8 +1246,8 @@ export function renderRegionGroupHtml(regionId, eff = getEffectiveConfig(), pola
       : countRegionCustomProps(regionId, eff);
 
   // DEF-SE-2 CRITICAL CONTRACT:
-  // Groups 1–11 strictly use `data-action="reset-region" data-region="<id>"`.
-  // Group 12 (`global`) EXCLUSIVELY uses `data-action="reset-module" data-keys="...islandGap..."`
+  // Groups 1–12 strictly use `data-action="reset-region" data-region="<id>"`.
+  // Group 13 (`global`) EXCLUSIVELY uses `data-action="reset-module" data-keys="...islandGap..."`
   // to protect `verify-all.mjs:L7278` (`summary [data-action="reset-module"]`).
   return renderRegionAccordionShell({
     regionId,
@@ -1259,6 +1266,7 @@ const CATEGORY_DIVIDER_BEFORE = Object.freeze({
   topbar: 'region.cat.chrome',
   userBubble: 'region.cat.chat',
   controls: 'region.cat.controls',
+  usageMonitor: 'region.cat.plugins',
   global: 'region.global',
 });
 

@@ -40,6 +40,52 @@ let cachedSkinScript = null;
 let cachedPanelScript = null;
 let cachedInspectorScript = null;
 
+const MAX_HOST_LRU = 24;
+const tokensPreviewCache = new Map();
+const staticCssSheetCache = new Map();
+const umSidecarCssCache = new Map();
+
+function hostLruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function hostLruSet(map, key, val) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= MAX_HOST_LRU) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+  return val;
+}
+
+function resolveCachedTokensPreview(effective) {
+  const ext = effective.extractedAccent;
+  const key = [
+    effective.colorScheme || '',
+    effective.accentMode || '',
+    effective.customAccent || '',
+    effective.themeMode || '',
+    ext ? `${ext.wallpaperId || ''}|${ext.darkHex || ''}|${ext.lightHex || ''}|${ext.tintRgb || ''}` : '',
+  ].join('\x1f');
+  let cached = hostLruGet(tokensPreviewCache, key);
+  if (!cached) {
+    cached = {
+      dark: resolveSchemeTokens(effective, 'dark'),
+      light: resolveSchemeTokens(effective, 'light'),
+    };
+    hostLruSet(tokensPreviewCache, key, cached);
+  }
+  return {
+    dark: { ...cached.dark },
+    light: { ...cached.light },
+  };
+}
+
 /** Return the raw ES2020 IIFE source of `wallpaper-inject.js` (`window.__agyPrism`). */
 export function getHostSkinScript({ reload = false } = {}) {
   if (!cachedSkinScript || reload) {
@@ -195,10 +241,7 @@ export function buildClientSkinPayload(config = DEFAULT_CONFIG, activeItem = nul
     ...(pluginOrigin ? { pluginOrigin } : {}),
     ...(slides ? { slides } : {}),
     ...(pluginSlides ? { pluginSlides } : {}),
-    tokensPreview: {
-      dark: resolveSchemeTokens(effective, 'dark'),
-      light: resolveSchemeTokens(effective, 'light'),
-    },
+    tokensPreview: resolveCachedTokensPreview(effective),
   };
 }
 
@@ -289,6 +332,60 @@ const DOM_TYPO_REGION_ORDER = Object.freeze([
   'rightPane',
   'popover',
 ]);
+
+const STATIC_NOT_HOLE = ':not([data-has-browser-hole="true"]):not([data-browser-hole])';
+const STATIC_LEFT_SB_SCOPE =
+  ':is([data-testid="sidebar-split"] > div:first-child, .agy-sidebar, aside[data-side-panel-body]:not(.agy-sheet *):not([data-testid="aux-pane-split"] *))';
+const STATIC_TB_CARRIERS = Object.freeze(['[data-testid="title-menu-bar"]', '.monaco-workbench .part.titlebar']);
+const STATIC_TB_HOST_CSS = STATIC_TB_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}`).join(',\n');
+const STATIC_TB_BEFORE_CSS = STATIC_TB_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}::before`).join(',\n');
+const STATIC_SB_CARRIERS = Object.freeze([
+  '[data-testid="sidebar-split"] > div:first-child',
+  '.agy-sidebar:not([data-testid="sidebar-split"] > div:first-child *)',
+  'aside[data-side-panel-body]:not(.agy-sheet *):not([data-testid="aux-pane-split"] *):not(.agy-sidebar *):not([data-testid="sidebar-split"] > div:first-child *)',
+  '.monaco-workbench .part.activitybar',
+  '.monaco-workbench .part.sidebar',
+]);
+const STATIC_SB_HOST_CSS = STATIC_SB_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}`).join(',\n');
+const STATIC_SB_BEFORE_CSS = STATIC_SB_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}::before`).join(',\n');
+const STATIC_CHAT_CARRIERS = Object.freeze([
+  '[data-testid="aux-pane-split"] > :is(div, main, section):first-child',
+  '.agy-shell > main',
+]);
+const STATIC_RIGHT_PANE_CARRIERS = Object.freeze([
+  '[data-testid="aux-pane-split"] > :is(div, aside, section):last-child:not(:first-child):not([hidden]):not([aria-hidden="true"])',
+  '.monaco-workbench .part.auxiliarybar',
+]);
+const STATIC_WORKSPACE_HOST_CSS = [...STATIC_CHAT_CARRIERS, ...STATIC_RIGHT_PANE_CARRIERS]
+  .map((s) => `${s}${STATIC_NOT_HOLE}`)
+  .join(',\n');
+const STATIC_CHAT_BEFORE_CSS = STATIC_CHAT_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}::before`).join(',\n');
+const STATIC_RIGHT_PANE_BEFORE_CSS = STATIC_RIGHT_PANE_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}::before`).join(',\n');
+const STATIC_MAIN_PAGE_CARRIERS = Object.freeze([
+  'div.bg-background:not(.agy-shell):not(.sticky):not([style*="sticky"]):not(.agy-dialog):not(.settings-modal-container):has([data-testid="customizations-search"], [data-testid="customizations-marketplace"], [data-testid="customizations-installed"])',
+  '[data-testid="plugin-detail"]',
+]);
+const STATIC_MAIN_PAGE_HOST_CSS = STATIC_MAIN_PAGE_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}`).join(',\n');
+const STATIC_MAIN_PAGE_BEFORE_CSS = STATIC_MAIN_PAGE_CARRIERS.map((s) => `${s}${STATIC_NOT_HOLE}::before`).join(',\n');
+const STATIC_COMPOSER_CARRIERS = Object.freeze([
+  '#antigravity\\.agentSidePanelInputBox',
+  '[data-testid="agent-input-box"]:not(#antigravity\\.agentSidePanelInputBox):not(#antigravity\\.agentSidePanelInputBox *):not(:has(#antigravity\\.agentSidePanelInputBox)):not([data-testid="agent-input-box"] *)',
+  '.surface-composer-card:not(#antigravity\\.agentSidePanelInputBox *):not([data-testid="agent-input-box"] *):not([data-testid="agent-input-box"]):not(:has([data-testid="agent-input-box"]))',
+  '.agy-composer:not(#antigravity\\.agentSidePanelInputBox *):not([data-testid="agent-input-box"] *):not(.surface-composer-card *):not([data-testid="agent-input-box"]):not(.surface-composer-card):not(:has([data-testid="agent-input-box"])):not(:has(.surface-composer-card))',
+]);
+const STATIC_COMP_HOST_CSS = STATIC_COMPOSER_CARRIERS.join(',\n');
+const STATIC_COMP_BEFORE_CSS = STATIC_COMPOSER_CARRIERS.map((s) => `${s}::before`).join(',\n');
+const STATIC_MULTI_CLUSTER_CHILD_SEL =
+  ':is(header[data-testid="title-menu-bar"], [data-testid="title-menu-bar"][class*="justify-between"], .monaco-workbench .part.titlebar)' +
+  STATIC_NOT_HOLE +
+  ' > :is(.hub-title-left, .hub-title-center, .hub-title-right, .titlebar-left, .titlebar-center, .titlebar-right, div):not(:empty):not([data-browser-occluder="true"]):not([style*="position:fixed"]):not([style*="position: fixed"]):not(.window-controls-container)';
+const STATIC_SOLID_POPOVERS_LIST = SOLID_POPOVERS.join(', ');
+const STATIC_WELCOME_EXPLICIT_LIST = WELCOME_LOGO_EXPLICIT_SELECTORS.join(', ');
+const STATIC_WELCOME_LOGO_NOT_GUARDS =
+  ':not(button):not(button *):not(a):not(a *):not([role="button"]):not([role="button"] *)' +
+  ':not([data-testid="agent-input-box"] *):not(.surface-composer-card *)' +
+  ':not(pre *):not(code *):not(.md-code-block *)' +
+  ':not([role="dialog"] *):not([role="menu"] *):not([data-testid="plugin-detail"] *)';
 
 function clampNum(v, lo, hi) {
   const n = Number(v);
@@ -782,6 +879,11 @@ function buildRegionEdgeTokens({
     }
   }
 
+  const boxShadowParts = [];
+  if (bf > 0.001 && specularScale > 0) boxShadowParts.push(`inset 0 1px 0 ${specular}`);
+  if (sf > 0.001) boxShadowParts.push(shadow);
+  const boxShadow = boxShadowParts.length ? boxShadowParts.join(', ') : 'none';
+
   const bw =
     borderStyle === 'none'
       ? { top: '0px', right: '0px', bottom: '0px', left: '0px' }
@@ -789,7 +891,7 @@ function buildRegionEdgeTokens({
         ? { top: '0px', right: '0px', bottom: '1px', left: '0px' }
         : { top: '1px', right: '1px', bottom: '1px', left: '1px' };
 
-  return { bf, sf, border, specular, sheen, shadow, bw };
+  return { bf, sf, border, specular, sheen, shadow, boxShadow, bw };
 }
 
 function computeRadiiLocal(cfg) {
@@ -832,7 +934,7 @@ function resolveIslandCornerRadius(entryRad, legacyRaw, defaultIslandPx) {
   return `${defaultIslandPx}px`;
 }
 
-function buildPolarityTokenVarsCss(cfg, tok, isLight) {
+function buildPolarityTokenVarsCss(cfg, tok, isLight, regionsOpt) {
   const glassOp = clampNum(cfg.glassOpacity ?? 0.76, 0.15, 0.98);
   const fidelity = clampNum(Number(cfg.glassFidelity ?? 92) / 100, 0, 1);
   const globalGlassOn = cfg.glassSurfaces !== false;
@@ -854,7 +956,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     ? parseRgbTriplet(cfg.extractedAccent.tintRgb)
     : accentRgb;
 
-  const regions = sanitizeRegionsLocal(cfg);
+  const regions = regionsOpt || sanitizeRegionsLocal(cfg);
   const cfgEff = { ...cfg, regions };
   const sbBaseRgb = !isLight && rgbSum(tok.shadeRgb) > rgbSum(tok.baseRgb) ? baseRgb : shadeRgb;
   const sbEntry = regions.sidebar;
@@ -1092,6 +1194,23 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     solidChrome: false,
   });
 
+  const umEntry = regions.usageMonitor;
+  const umRes = resolveComponentSurfaceLocal({
+    entry: umEntry,
+    effStyle: effStyles.usageMonitor,
+    defaultRgb: popRgb,
+    fgRgb,
+    wallTintRgb,
+    accentRgb,
+    rawWallTintMix: wallTintMix,
+    wallMixWeight: wallTintMix * 0.5,
+    defaultAlpha: defAlphas.usageMonitor,
+    bounds: SURFACE_TINT_BOUNDS.usageMonitor,
+    isLight,
+    contrastFloor,
+    solidChrome: regionSolidChrome(umEntry),
+  });
+
   const turnCardAlpha =
     regionSolidChrome(regions.assistantBubble)
       ? 1
@@ -1188,6 +1307,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
   const codeBlurPx = resolveRegionBlurPx(regions.codeBlock, codeDefaultBlur, globalGlassOn, mediaBlurPx, effStyles.codeBlock);
   const controlsBlurPx = resolveRegionBlurPx(regions.controls, 0, globalGlassOn, mediaBlurPx, effStyles.controls);
   const popBlurPx = resolveRegionBlurPx(regions.popover, popDefaultBlur, globalGlassOn, mediaBlurPx, effStyles.popover);
+  const umBlurPx = resolveRegionBlurPx(umEntry, blurBase, globalGlassOn, mediaBlurPx, effStyles.usageMonitor);
 
   const blurLg = !solidChrome && blurMd > 0 ? Math.min(64, blurMd + 4) : 0;
   const blurXl = !solidChrome && blurMd > 0 ? Math.min(64, blurMd + 6) : 0;
@@ -1206,6 +1326,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
   const controlsBackdropCss = resolveRegionBackdropCss({ id: 'controls', entry: regions.controls, effStyle: effStyles.controls, blurPx: controlsBlurPx, alpha: controlsRes.alpha, isLight, isNested: true });
   const popBackdropCss = resolveRegionBackdropCss({ id: 'popover', entry: regions.popover, effStyle: effStyles.popover, blurPx: popBlurPx, alpha: popRes.alpha, isLight, isNested: false });
   const quickPanelBackdropCss = resolveRegionBackdropCss({ id: 'popover', entry: regions.popover, effStyle: effStyles.popover, blurPx: popBlurPx, alpha: quickPanelRes.alpha, isLight, isNested: false });
+  const umBackdropCss = resolveRegionBackdropCss({ id: 'usageMonitor', entry: umEntry, effStyle: effStyles.usageMonitor, blurPx: umBlurPx, alpha: umRes.alpha, isLight, isNested: false });
   const stickyBackdropCss = stickySbAlpha >= 0.88 || sbListStyle !== 'capsule' ? 'none' : sbBackdropCss;
   const projectBackdropCss = 'none';
 
@@ -1411,6 +1532,20 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     effStyle: effStyles.popover,
     elevation: regions.popover.elevation,
   });
+  const umEdge = buildRegionEdgeTokens({
+    alpha: umRes.alpha,
+    bScale,
+    shadowsOn,
+    isLight,
+    ptRgb,
+    baseBorderA: basePopA,
+    overrideBorderOp: umEntry.borderOpacity,
+    borderStyle: umEntry.borderStyle,
+    isPopover: true,
+    layoutMode,
+    effStyle: effStyles.usageMonitor,
+    elevation: umEntry.elevation,
+  });
 
   const stickyBf = sbEntry.borderStyle === 'none' ? 0 : computeBorderFactor(stickySbAlpha, bScale, sbEntry.borderOpacity);
   const stickySf = computeShadowFactor(stickySbAlpha, shadowsOn, sbEntry.elevation);
@@ -1475,6 +1610,33 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
         : '9999px';
   const rComposer = resolveRegionRadiusToken(regions.composer.radius, `${R.card}px`);
   const rPopover = resolveRegionRadiusToken(regions.popover.radius, `${R.card}px`);
+  const defaultUmRadPx = cfg.cornerStyle === 'sharp' ? 8 : cfg.cornerStyle === 'soft' ? 16 : 12;
+  const rUsageMonitor = resolveRegionRadiusToken(umEntry.radius, `${defaultUmRadPx}px`);
+
+  const umCardRgb = isLight ? mixRgb(umRes.rgb, [255, 255, 255], 0.45) : mixRgb(umRes.rgb, ptRgb, 0.05);
+  const umCardAlpha = umRes.alpha <= 0.01 ? 0 : clampNum(umRes.alpha * 0.62, 0.08, 0.92);
+  const umCardBg = rgbaStr(umCardRgb, umCardAlpha);
+  const umSubtleBg = rgbaStr(ptRgb, isLight ? 0.045 : 0.055);
+  const umHoverBg = rgbaStr(accentRgb, isLight ? 0.10 : 0.14);
+  const umPopoverBg = rgbaStr(umRes.rgb, Math.max(umRes.alpha, isLight ? 0.92 : 0.90));
+  const umOpticalCustomized = Boolean(
+    umEntry.style !== null ||
+    umEntry.glassEnabled !== null ||
+    umEntry.blur !== null ||
+    umEntry.saturation !== null ||
+    umEntry.opacity !== null ||
+    Number(umEntry.tone || 0) !== 0 ||
+    Boolean(umEntry.tint) ||
+    umEntry.borderOpacity !== null ||
+    umEntry.elevation !== null ||
+    umEntry.borderStyle !== null ||
+    umEntry.radius !== null
+  );
+  const umCapsuleBg = umOpticalCustomized ? umRes.rgba : 'transparent';
+  const umCapsuleBorder = umOpticalCustomized ? umEdge.border : 'transparent';
+  const umCapsuleBackdrop = umOpticalCustomized ? umBackdropCss : 'none';
+  const umCapsuleShadow = umOpticalCustomized ? umEdge.boxShadow : 'none';
+  const umCapsuleRadius = umEntry.radius !== null && umEntry.radius !== undefined ? `${umEntry.radius}px` : 'var(--radius-sm, 6px)';
 
   // #9 Balanced Sidebar Typography CSS Variables (11..15px)
   const sbFsRaw = sbEntry.fontSize !== null && sbEntry.fontSize !== undefined ? sbEntry.fontSize : nullableNum(cfg.sidebarFontSize, 11, 15, 0);
@@ -1487,7 +1649,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
       : Math.max(11, Math.min(14.5, sbBaseFs - 0.5));
   const sbSectionLh = sbSecFs >= 15 ? '1.2' : '1.25';
 
-  // #14 Per-Region Typography + D7 Opposite-Anchor Foreground Readability Guardrail (camelCase per F-06 across all 12 REGION_IDS)
+  // #14 Per-Region Typography + D7 Opposite-Anchor Foreground Readability Guardrail (camelCase per F-06 across all 13 REGION_IDS)
   const regionSurfaceMap = {
     topbar: topbarRes,
     wco: wcoRes,
@@ -1501,10 +1663,17 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     composer: compRes,
     rightPane: rightPaneRes,
     popover: popRes,
+    usageMonitor: umRes,
   };
   const globalFgHex = cleanTintHexLocal(cfg.globalFontColor);
   const globalFf = sanitizeFontFamily(cfg.globalFontFamily);
   const globalFs = nullableNum(cfg.globalFontSize, 10, 24, 0);
+  const umFsBounds = REGION_FONT_SIZE_BOUNDS.usageMonitor || { min: 10, max: 24 };
+  const umFsVal =
+    umEntry.fontSize !== null && umEntry.fontSize !== undefined
+      ? umEntry.fontSize
+      : nullableNum(globalFs, umFsBounds.min, umFsBounds.max, 0);
+  const umFontScaleLine = umFsVal !== null ? [`  --prism-um-font-scale: ${(umFsVal / 13).toFixed(4)};`] : [];
   const regionTypoVars = [];
 
   for (const id of REGION_IDS) {
@@ -1580,6 +1749,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     `  --prism-surface-selected: ${surfSelected};`,
     `  --prism-surface-popover: ${popRes.rgba};`,
     `  --prism-surface-quick-panel: ${quickPanelRes.rgba};`,
+    `  --prism-surface-usage-monitor: ${umRes.rgba};`,
     `  --prism-secondary-bg: ${rgbaStr(tint2Rgb, isLight ? 0.78 : 0.72)};`,
     `  --prism-muted-bg: ${rgbaStr(tint1Rgb, isLight ? 0.65 : 0.55)};`,
     `  --prism-sidebar-muted: rgba(${tok.ptRgb}, ${isLight ? '0.075' : '0.078'});`,
@@ -1701,6 +1871,14 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     `  --prism-bw-popover-right: ${popEdge.bw.right};`,
     `  --prism-bw-popover-bottom: ${popEdge.bw.bottom};`,
     `  --prism-bw-popover-left: ${popEdge.bw.left};`,
+    `  --prism-border-usage-monitor: ${umEdge.border};`,
+    `  --prism-specular-usage-monitor: ${umEdge.specular};`,
+    `  --prism-sheen-usage-monitor: ${umEdge.sheen};`,
+    `  --prism-shadow-usage-monitor: ${umEdge.shadow};`,
+    `  --prism-bw-usage-monitor-top: ${umEdge.bw.top};`,
+    `  --prism-bw-usage-monitor-right: ${umEdge.bw.right};`,
+    `  --prism-bw-usage-monitor-bottom: ${umEdge.bw.bottom};`,
+    `  --prism-bw-usage-monitor-left: ${umEdge.bw.left};`,
     `  --prism-border-sash: ${borderSashCss};`,
     `  --prism-border-island: var(--prism-border-sidebar);`,
     `  --prism-border-hairline: var(--prism-border-sash);`,
@@ -1721,6 +1899,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     `  --prism-sidebar-backdrop: ${sbBackdropCss};`,
     `  --prism-popover-backdrop: ${popBackdropCss};`,
     `  --prism-quick-panel-backdrop: ${quickPanelBackdropCss};`,
+    `  --prism-usage-monitor-backdrop: ${umBackdropCss};`,
     `  --prism-sticky-backdrop: ${stickyBackdropCss};`,
     `  --prism-project-backdrop: ${projectBackdropCss};`,
     `  --prism-composer-backdrop: ${compBackdropCss};`,
@@ -1745,6 +1924,16 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     `  --prism-r-control-pill: ${rControlPill};`,
     `  --prism-r-composer: ${rComposer};`,
     `  --prism-r-popover: ${rPopover};`,
+    `  --prism-r-usage-monitor: ${rUsageMonitor};`,
+    `  --prism-um-card-bg: ${umCardBg};`,
+    `  --prism-um-subtle-bg: ${umSubtleBg};`,
+    `  --prism-um-hover-bg: ${umHoverBg};`,
+    `  --prism-um-popover-bg: ${umPopoverBg};`,
+    `  --prism-um-capsule-bg: ${umCapsuleBg};`,
+    `  --prism-um-capsule-border: ${umCapsuleBorder};`,
+    `  --prism-um-capsule-backdrop: ${umCapsuleBackdrop};`,
+    `  --prism-um-capsule-shadow: ${umCapsuleShadow};`,
+    `  --prism-um-capsule-radius: ${umCapsuleRadius};`,
     `  --prism-r-sheet: ${R.sheet}px;`,
     `  --prism-r-ctl: ${R.ctl}px;`,
     `  --prism-r-xs: ${R.xs}px;`,
@@ -1754,6 +1943,7 @@ function buildPolarityTokenVarsCss(cfg, tok, isLight) {
     `  --prism-sb-project-fs: ${sbProjFs}px;`,
     `  --prism-sb-item-fs: ${sbItemFs}px;`,
     `  --prism-sb-section-lh: ${sbSectionLh};`,
+    ...umFontScaleLine,
     ...regionTypoVars,
   ].join('\n');
 }
@@ -2073,11 +2263,6 @@ export function buildStaticCssSheet(payload = {}) {
   const rawCfg = payload?.config && typeof payload.config === 'object' ? payload.config : payload || DEFAULT_CONFIG;
   const activeItem = payload?.activeItem && typeof payload.activeItem === 'object' ? payload.activeItem : null;
   const wid = String(activeItem?.id || rawCfg.activeWallpaperId || rawCfg.wallpaperId || '');
-  const cfg = resolveEffectiveConfig(sanitizeConfig(rawCfg), wid);
-  const regions = sanitizeRegionsLocal(cfg);
-  const darkTok = payload?.tokensPreview?.dark || resolveSchemeTokens(cfg, 'dark');
-  const lightTok = payload?.tokensPreview?.light || resolveSchemeTokens(cfg, 'light');
-
   const rawImg =
     (activeItem &&
       (activeItem.kind === 'image' || activeItem.kind === 'slideshow'
@@ -2085,6 +2270,23 @@ export function buildStaticCssSheet(payload = {}) {
         : activeItem.thumbUrl || (activeItem.kind !== 'video' && activeItem.kind !== 'web' ? activeItem.mediaUrl : ''))) ||
     (Array.isArray(payload?.slides) && payload.slides[0]) ||
     '';
+
+  let cacheKey = '';
+  try {
+    cacheKey = JSON.stringify([wid, rawImg, rawCfg, payload?.tokensPreview || null]);
+  } catch {
+    cacheKey = '';
+  }
+  if (cacheKey) {
+    const cachedSheet = hostLruGet(staticCssSheetCache, cacheKey);
+    if (cachedSheet !== undefined) return cachedSheet;
+  }
+
+  const cfg = resolveEffectiveConfig(sanitizeConfig(rawCfg), wid);
+  const regions = sanitizeRegionsLocal(cfg);
+  const darkTok = payload?.tokensPreview?.dark || resolveSchemeTokens(cfg, 'dark');
+  const lightTok = payload?.tokensPreview?.light || resolveSchemeTokens(cfg, 'light');
+
   const safeImg = escapeCssUrl(rawImg);
   const scrimOp = Math.min(0.92, Math.max(0, Number(cfg.scrimOpacity ?? 0.22)));
   const fitCss =
@@ -2099,52 +2301,22 @@ export function buildStaticCssSheet(payload = {}) {
 
   const sibEx = SIBLING_EXCLUDE;
   const dlgDescEx = DIALOG_DESCENDANT_EXCLUDE;
-  const notHole = ':not([data-has-browser-hole="true"]):not([data-browser-hole])';
-  const leftSbScope =
-    ':is([data-testid="sidebar-split"] > div:first-child, .agy-sidebar, aside[data-side-panel-body]:not(.agy-sheet *):not([data-testid="aux-pane-split"] *))';
-
-  const tbCarriers = ['[data-testid="title-menu-bar"]', '.monaco-workbench .part.titlebar'];
-  const tbHostCss = tbCarriers.map((s) => `${s}${notHole}`).join(',\n');
-  const tbBeforeCss = tbCarriers.map((s) => `${s}${notHole}::before`).join(',\n');
-
-  const sbCarriers = [
-    '[data-testid="sidebar-split"] > div:first-child',
-    '.agy-sidebar:not([data-testid="sidebar-split"] > div:first-child *)',
-    'aside[data-side-panel-body]:not(.agy-sheet *):not([data-testid="aux-pane-split"] *):not(.agy-sidebar *):not([data-testid="sidebar-split"] > div:first-child *)',
-    '.monaco-workbench .part.activitybar',
-    '.monaco-workbench .part.sidebar',
-  ];
-  const sbHostCss = sbCarriers.map((s) => `${s}${notHole}`).join(',\n');
-  const sbBeforeCss = sbCarriers.map((s) => `${s}${notHole}::before`).join(',\n');
-
-  const chatCarriers = [
-    '[data-testid="aux-pane-split"] > :is(div, main, section):first-child',
-    '.agy-shell > main',
-  ];
-  const rightPaneCarriers = [
-    '[data-testid="aux-pane-split"] > :is(div, aside, section):last-child:not(:first-child):not([hidden]):not([aria-hidden="true"])',
-    '.monaco-workbench .part.auxiliarybar',
-  ];
-  const workspaceHostCss = [...chatCarriers, ...rightPaneCarriers].map((s) => `${s}${notHole}`).join(',\n');
-  const chatBeforeCss = chatCarriers.map((s) => `${s}${notHole}::before`).join(',\n');
-  const rightPaneBeforeCss = rightPaneCarriers.map((s) => `${s}${notHole}::before`).join(',\n');
-
-  const mainPageCarriers = [
-    'div.bg-background:not(.agy-shell):not(.sticky):not([style*="sticky"]):not(.agy-dialog):not(.settings-modal-container):has([data-testid="customizations-search"], [data-testid="customizations-marketplace"], [data-testid="customizations-installed"])',
-    '[data-testid="plugin-detail"]',
-  ];
-  const mainPageHostCss = mainPageCarriers.map((s) => `${s}${notHole}`).join(',\n');
-  const mainPageBeforeCss = mainPageCarriers.map((s) => `${s}${notHole}::before`).join(',\n');
-
-  // #7 Composer 4-Layer Single-Carrier Selectors (calibrated with 2.35.1 Day-0 probe SLOT_L1-SLOT_L4)
-  const composerCarriers = [
-    '#antigravity\\.agentSidePanelInputBox',
-    '[data-testid="agent-input-box"]:not(#antigravity\\.agentSidePanelInputBox):not(#antigravity\\.agentSidePanelInputBox *):not(:has(#antigravity\\.agentSidePanelInputBox)):not([data-testid="agent-input-box"] *)',
-    '.surface-composer-card:not(#antigravity\\.agentSidePanelInputBox *):not([data-testid="agent-input-box"] *):not([data-testid="agent-input-box"]):not(:has([data-testid="agent-input-box"]))',
-    '.agy-composer:not(#antigravity\\.agentSidePanelInputBox *):not([data-testid="agent-input-box"] *):not(.surface-composer-card *):not([data-testid="agent-input-box"]):not(.surface-composer-card):not(:has([data-testid="agent-input-box"])):not(:has(.surface-composer-card))',
-  ];
-  const compHostCss = composerCarriers.join(',\n');
-  const compBeforeCss = composerCarriers.map((s) => `${s}::before`).join(',\n');
+  const notHole = STATIC_NOT_HOLE;
+  const leftSbScope = STATIC_LEFT_SB_SCOPE;
+  const tbCarriers = STATIC_TB_CARRIERS;
+  const tbHostCss = STATIC_TB_HOST_CSS;
+  const tbBeforeCss = STATIC_TB_BEFORE_CSS;
+  const sbHostCss = STATIC_SB_HOST_CSS;
+  const sbBeforeCss = STATIC_SB_BEFORE_CSS;
+  const rightPaneCarriers = STATIC_RIGHT_PANE_CARRIERS;
+  const workspaceHostCss = STATIC_WORKSPACE_HOST_CSS;
+  const chatBeforeCss = STATIC_CHAT_BEFORE_CSS;
+  const rightPaneBeforeCss = STATIC_RIGHT_PANE_BEFORE_CSS;
+  const mainPageHostCss = STATIC_MAIN_PAGE_HOST_CSS;
+  const mainPageBeforeCss = STATIC_MAIN_PAGE_BEFORE_CSS;
+  const composerCarriers = STATIC_COMPOSER_CARRIERS;
+  const compHostCss = STATIC_COMP_HOST_CSS;
+  const compBeforeCss = STATIC_COMP_BEFORE_CSS;
 
   const isIslands = cfg.layoutMode === 'islands';
   const topbarPillRadiusCss = isIslands
@@ -2153,10 +2325,7 @@ export function buildStaticCssSheet(payload = {}) {
   const topbarPillBorderCss = isIslands
     ? 'border-style: solid !important;\n  border-top-width: var(--prism-bw-topbar-top, 1px) !important;\n  border-right-width: var(--prism-bw-topbar-right, 1px) !important;\n  border-bottom-width: var(--prism-bw-topbar-bottom, 1px) !important;\n  border-left-width: var(--prism-bw-topbar-left, 1px) !important;\n  border-color: var(--prism-border-topbar) !important;\n  box-shadow: var(--prism-shadow-topbar) !important;'
     : 'border-style: solid !important;\n  border-top-width: 0px !important;\n  border-right-width: var(--prism-bw-topbar-right, 1px) !important;\n  border-bottom-width: var(--prism-bw-topbar-bottom, 1px) !important;\n  border-left-width: var(--prism-bw-topbar-left, 1px) !important;\n  border-color: var(--prism-border-topbar) !important;\n  box-shadow: none !important;';
-  const multiClusterChildSel =
-    ':is(header[data-testid="title-menu-bar"], [data-testid="title-menu-bar"][class*="justify-between"], .monaco-workbench .part.titlebar)' +
-    notHole +
-    ' > :is(.hub-title-left, .hub-title-center, .hub-title-right, .titlebar-left, .titlebar-center, .titlebar-right, div):not(:empty):not([data-browser-occluder="true"]):not([style*="position:fixed"]):not([style*="position: fixed"]):not(.window-controls-container)';
+  const multiClusterChildSel = STATIC_MULTI_CLUSTER_CHILD_SEL;
 
   const topbarCssBlock =
     cfg.topbarStyle === 'bar'
@@ -2251,14 +2420,9 @@ ${multiClusterChildSel}::before {
     composerCarriers,
   });
 
-  const welcomeLogoNotGuards =
-    ':not(button):not(button *):not(a):not(a *):not([role="button"]):not([role="button"] *)' +
-    ':not([data-testid="agent-input-box"] *):not(.surface-composer-card *)' +
-    ':not(pre *):not(code *):not(.md-code-block *)' +
-    ':not([role="dialog"] *):not([role="menu"] *):not([data-testid="plugin-detail"] *)';
   const welcomeLogoCssBlock = cfg.hideWelcomeLogo
     ? `
-:is([data-main-content-body], [data-testid="conversation-view"]) :is(${WELCOME_LOGO_EXPLICIT_SELECTORS.join(', ')})${welcomeLogoNotGuards} {
+:is([data-main-content-body], [data-testid="conversation-view"]) :is(${STATIC_WELCOME_EXPLICIT_LIST})${STATIC_WELCOME_LOGO_NOT_GUARDS} {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
@@ -2294,15 +2458,15 @@ ${scopePfx}[data-testid="planner-response-text"] :is(pre, pre > div.rounded-xl.b
       : '';
 
   const caretColorCss = cfg.caretColor || 'var(--prism-accent)';
-  const solidPopoversList = SOLID_POPOVERS.join(', ');
+  const solidPopoversList = STATIC_SOLID_POPOVERS_LIST;
 
-  return `/* agy-wallpaper-prism v${VERSION} zero-JS static-css sheet */
+  const sheetCss = `/* agy-wallpaper-prism v${VERSION} zero-JS static-css sheet */
 :root, body.dark, html.dark body {
-${buildPolarityTokenVarsCss(cfg, darkTok, false)}
+${buildPolarityTokenVarsCss(cfg, darkTok, false, regions)}
   --prism-static-wall: ${wallBgDark};
 }
 body.light, html.light body {
-${buildPolarityTokenVarsCss(cfg, lightTok, true)}
+${buildPolarityTokenVarsCss(cfg, lightTok, true, regions)}
   --prism-static-wall: ${wallBgLight};
 }
 
@@ -3200,6 +3364,25 @@ ${
 }`
 }
 
+[data-testid="aux-pane-split"] > :is(div, aside, section):last-child:not(:first-child):not([hidden]):not([aria-hidden="true"])${notHole}:has(iframe[src*="usage-monitor"]) {
+  border-style: solid !important;
+  border-color: var(--prism-border-usage-monitor) !important;
+  border-width: var(--prism-bw-usage-monitor-top, 1px) var(--prism-bw-usage-monitor-right, 1px) var(--prism-bw-usage-monitor-bottom, 1px) var(--prism-bw-usage-monitor-left, 1px) !important;
+  border-radius: var(--prism-r-usage-monitor) !important;
+  box-shadow: var(--prism-shadow-usage-monitor) !important;
+}
+[data-testid="aux-pane-split"] > :is(div, aside, section):last-child:not(:first-child):not([hidden]):not([aria-hidden="true"])${notHole}:has(iframe[src*="usage-monitor"])::before {
+  background-color: var(--prism-surface-usage-monitor) !important;
+  background-image: var(--prism-sheen-usage-monitor) !important;
+  backdrop-filter: var(--prism-usage-monitor-backdrop) !important;
+  -webkit-backdrop-filter: var(--prism-usage-monitor-backdrop) !important;
+  box-shadow: inset 0 1px 0 var(--prism-specular-usage-monitor) !important;
+}
+iframe[src*="usage-monitor"] {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 .settings-modal-backdrop {
   background-color: rgba(0, 0, 0, 0.45) !important;
   backdrop-filter: blur(12px) saturate(120%) !important;
@@ -3277,8 +3460,287 @@ ${
   border-color: ${caretColorCss} !important;
 }${regionTypoCssBlock}${welcomeLogoCssBlock}
 `;
+  if (cacheKey) hostLruSet(staticCssSheetCache, cacheKey, sheetCss);
+  return sheetCss;
 }
 
 export const buildStaticPrismCss = buildStaticCssSheet;
+
+/**
+ * Build pure CSS for CDP injection into `plugin://usage-monitor/...` / `sidecar://usage-monitor/...`
+ * sidecar iframes (`<style id="agy-prism-usage-monitor-sidecar-css">`).
+ * Returns `''` when `skinEnabled === false`.
+ * Embedded sidecars render transparent canvas + matched `color-scheme` so the parent aux pane `::before`
+ * provides true wallpaper backdrop blur without double-glass; standalone browser pages fall back to `umRes.rgba`.
+ */
+export function buildUsageMonitorSidecarCss(payload = {}) {
+  if (
+    payload &&
+    (payload.skinEnabled === false ||
+      payload.skinEnabled === 0 ||
+      (payload.config && (payload.config.skinEnabled === false || payload.config.skinEnabled === 0)))
+  ) {
+    return '';
+  }
+
+  const rawCfg = payload?.config && typeof payload.config === 'object' ? payload.config : payload || DEFAULT_CONFIG;
+  const activeItem = payload?.activeItem && typeof payload.activeItem === 'object' ? payload.activeItem : null;
+  const wid = String(activeItem?.id || rawCfg.activeWallpaperId || rawCfg.wallpaperId || '');
+  const rawThemeHint = String(payload?.effectiveTheme || payload?.hostTheme || payload?.theme || '').trim().toLowerCase();
+
+  let umCacheKey = '';
+  try {
+    umCacheKey = JSON.stringify([wid, rawThemeHint, rawCfg, payload?.tokensPreview || null]);
+  } catch {
+    umCacheKey = '';
+  }
+  if (umCacheKey) {
+    const cachedUmCss = hostLruGet(umSidecarCssCache, umCacheKey);
+    if (cachedUmCss !== undefined) return cachedUmCss;
+  }
+
+  const cfg = resolveEffectiveConfig(sanitizeConfig(rawCfg), wid);
+  const regions = sanitizeRegionsLocal(cfg);
+  const cfgEff = { ...cfg, regions };
+  const umEntry = regions.usageMonitor;
+
+  const polarity =
+    cfg.themeMode === 'light'
+      ? 'light'
+      : cfg.themeMode === 'dark'
+        ? 'dark'
+        : rawThemeHint === 'light'
+          ? 'light'
+          : 'dark';
+  const isLight = polarity === 'light';
+  const tok =
+    (isLight ? payload?.tokensPreview?.light : payload?.tokensPreview?.dark) ||
+    resolveSchemeTokens(cfg, polarity);
+
+  const globalGlassOn = cfg.glassSurfaces !== false;
+  const solidChrome = umEntry.glassEnabled === true ? false : !globalGlassOn;
+  const contrastFloor = cfg.contrastFloor !== false;
+  const wallTintMix = clampNum(cfg.wallTintMix ?? 0.06, 0, 0.22);
+  const shadowsOn = cfg.shadows !== false;
+  const layoutMode = cfg.layoutMode === 'flush' ? 'flush' : 'islands';
+
+  const ptRgb = parseRgbTriplet(tok.ptRgb);
+  const popRgb = parseRgbTriplet(tok.popoverRgb);
+  const accentRgb = parseRgbTriplet(tok.accentRgb);
+  const fgRgb = hexToRgb(tok.fg) || (isLight ? [15, 23, 42] : [242, 242, 245]);
+  const wallTintRgb = cfg.extractedAccent?.tintRgb
+    ? parseRgbTriplet(cfg.extractedAccent.tintRgb)
+    : accentRgb;
+
+  const effUmStyle = resolveRegionEffectiveStyle('usageMonitor', umEntry, cfgEff);
+  const defUmAlpha = resolveComponentDefaultAlpha('usageMonitor', cfgEff, isLight);
+  const umRes = resolveComponentSurfaceLocal({
+    entry: umEntry,
+    effStyle: effUmStyle,
+    defaultRgb: popRgb,
+    fgRgb,
+    wallTintRgb,
+    accentRgb,
+    rawWallTintMix: wallTintMix,
+    wallMixWeight: wallTintMix * 0.5,
+    defaultAlpha: defUmAlpha,
+    bounds: SURFACE_TINT_BOUNDS.usageMonitor,
+    isLight,
+    contrastFloor,
+    solidChrome,
+  });
+
+  const blurBase = clampNum(Math.round(Number(cfg.glassBlur ?? 16)), 0, 64);
+  const mediaBlurPx = Math.max(0, Number(cfg.mediaBlur ?? 0));
+  const umBlurPx = resolveRegionBlurPx(umEntry, blurBase, globalGlassOn, mediaBlurPx, effUmStyle);
+  const umBackdropCss = resolveRegionBackdropCss({
+    id: 'usageMonitor',
+    entry: umEntry,
+    effStyle: effUmStyle,
+    blurPx: umBlurPx,
+    alpha: umRes.alpha,
+    isLight,
+    isNested: false,
+  });
+
+  const bScale = cfg.borders === 'off' ? 0 : cfg.borders === 'subtle' ? 0.5 : 1;
+  const basePopA = isLight ? 0.160 : 0.145;
+  const umEdge = buildRegionEdgeTokens({
+    alpha: umRes.alpha,
+    bScale,
+    shadowsOn,
+    isLight,
+    ptRgb,
+    baseBorderA: basePopA,
+    overrideBorderOp: umEntry.borderOpacity,
+    borderStyle: umEntry.borderStyle,
+    isPopover: true,
+    layoutMode,
+    effStyle: effUmStyle,
+    elevation: umEntry.elevation,
+  });
+
+  const umCardRgb = isLight ? mixRgb(umRes.rgb, [255, 255, 255], 0.45) : mixRgb(umRes.rgb, ptRgb, 0.05);
+  const umCardAlpha = umRes.alpha <= 0.01 ? 0 : clampNum(umRes.alpha * 0.62, 0.08, 0.92);
+  const umCardBg = rgbaStr(umCardRgb, umCardAlpha);
+  const umSubtleBg = rgbaStr(ptRgb, isLight ? 0.045 : 0.055);
+  const umHoverBg = rgbaStr(accentRgb, isLight ? 0.10 : 0.14);
+  const umPopoverBg = rgbaStr(umRes.rgb, Math.max(umRes.alpha, isLight ? 0.92 : 0.90));
+
+  const globalFgHex = cleanTintHexLocal(cfg.globalFontColor);
+  const globalFf = sanitizeFontFamily(cfg.globalFontFamily);
+  const globalFs = nullableNum(cfg.globalFontSize, 10, 24, 0);
+  const rawFgHex = umEntry.fontColor || globalFgHex;
+  let umFg = '';
+  if (rawFgHex) {
+    const fgEval = resolveRegionFgColor({
+      fgHex: rawFgHex,
+      bgRgb: umRes.rgb,
+      bgAlpha: umRes.alpha,
+      isLight,
+      allowRawFontColor: Boolean(umEntry.allowRawFontColor),
+      minRatio: 4.5,
+    });
+    umFg = fgEval.color || '';
+  }
+  const umFf = sanitizeFontFamily(umEntry.fontFamily || globalFf);
+  const umFsBounds = REGION_FONT_SIZE_BOUNDS.usageMonitor || { min: 10, max: 24 };
+  const umFsVal =
+    umEntry.fontSize !== null && umEntry.fontSize !== undefined
+      ? umEntry.fontSize
+      : nullableNum(globalFs, umFsBounds.min, umFsBounds.max, 0);
+  const umFontScale = umFsVal !== null ? (umFsVal / 13).toFixed(4) : '';
+
+  const parts = [
+    `/* agy-wallpaper-prism v${VERSION} usage-monitor sidecar sheet (${polarity}) */`,
+    `html:not([data-standalone="true"]) {`,
+    `  color-scheme: ${polarity} !important;`,
+    `  background: transparent !important;`,
+    `  background-color: transparent !important;`,
+    `}`,
+    `html:not([data-standalone="true"]) body,`,
+    `html:not([data-standalone="true"]) #app-root,`,
+    `html:not([data-standalone="true"]) .app-shell,`,
+    `html:not([data-standalone="true"])[data-modern-ui="true"] .app-shell,`,
+    `html:not([data-standalone="true"]) [data-modern-ui="true"] .app-shell {`,
+    `  background: transparent !important;`,
+    `  background-color: transparent !important;`,
+    `}`,
+    `:root,`,
+    `:root[data-modern-ui="true"],`,
+    `:root[data-modern-ui="true"][data-color-scheme="light"],`,
+    `:root[data-modern-ui="true"][data-color-scheme="dark"],`,
+    `[data-modern-ui="true"],`,
+    `[data-modern-ui="true"][data-color-scheme="light"],`,
+    `[data-modern-ui="true"][data-color-scheme="dark"] {`,
+    `  --surface-bg: transparent !important;`,
+    `  --surface-panel: ${umCardBg} !important;`,
+    `  --surface-subtle: ${umSubtleBg} !important;`,
+    `  --surface-hover: ${umHoverBg} !important;`,
+    `  --modern-canvas-bg: transparent !important;`,
+    `  --modern-surface-card: ${umCardBg} !important;`,
+    `  --modern-surface-subtle: ${umSubtleBg} !important;`,
+    `  --modern-surface-hover: ${umHoverBg} !important;`,
+    `  --modern-nav-track-bg: ${umSubtleBg} !important;`,
+    `  --border-hairline: ${umEdge.border} !important;`,
+    `  --accent-primary: var(--user-accent-primary, ${tok.accent});`,
+    ...(umFg ? [`  --text-primary: ${umFg} !important;`] : []),
+    ...(umFf ? [`  --font-sans: ${umFf} !important;`] : []),
+    `}`,
+    `html[data-standalone="true"],`,
+    `html[data-standalone="true"][data-modern-ui="true"],`,
+    `html[data-standalone="true"][data-modern-ui="true"][data-color-scheme="light"],`,
+    `html[data-standalone="true"][data-modern-ui="true"][data-color-scheme="dark"] {`,
+    `  color-scheme: ${polarity} !important;`,
+    `  --surface-bg: ${umRes.rgba} !important;`,
+    `  --modern-canvas-bg: ${umRes.rgba} !important;`,
+    `  background: ${umRes.rgba} !important;`,
+    `  background-color: ${umRes.rgba} !important;`,
+    `}`,
+    `html[data-standalone="true"] body,`,
+    `html[data-standalone="true"] #app-root,`,
+    `html[data-standalone="true"] .app-shell,`,
+    `html[data-standalone="true"][data-modern-ui="true"] #app-root,`,
+    `html[data-standalone="true"][data-modern-ui="true"] .app-shell {`,
+    `  background: ${umRes.rgba} !important;`,
+    `  background-color: ${umRes.rgba} !important;`,
+    `}`,
+    `.panel,`,
+    `.session-header,`,
+    `.matrix-cell,`,
+    `.live-task-card,`,
+    `[data-modern-ui="true"] .panel,`,
+    `[data-modern-ui="true"] .session-header,`,
+    `[data-modern-ui="true"] .matrix-cell,`,
+    `[data-modern-ui="true"] .live-task-card {`,
+    `  background: ${umCardBg} !important;`,
+    `}`,
+    `.panel .panel,`,
+    `[data-modern-ui="true"] .panel .panel {`,
+    `  background: ${umSubtleBg} !important;`,
+    `}`,
+    `.dual-grid > .matrix-cell,`,
+    `[data-modern-ui="true"] .dual-grid > .matrix-cell {`,
+    `  background: transparent !important;`,
+    `}`,
+    `.table-viewport,`,
+    `.data-table th,`,
+    `[data-modern-ui="true"] .table-viewport,`,
+    `[data-modern-ui="true"] .data-table th {`,
+    `  background: ${umCardBg} !important;`,
+    `}`,
+    `.select-menu,`,
+    `.action-menu-popover,`,
+    `.app-toast,`,
+    `.dt-popover,`,
+    `.sstep-tooltip,`,
+    `.trend-tooltip,`,
+    `.cons-breakdown-popover,`,
+    `.turn-prompt-tip,`,
+    `.step-anomaly-tip,`,
+    `.quota-rate-popover,`,
+    `[data-modern-ui="true"] .select-menu,`,
+    `[data-modern-ui="true"] .action-menu-popover,`,
+    `[data-modern-ui="true"] .app-toast,`,
+    `[data-modern-ui="true"] .dt-popover,`,
+    `[data-modern-ui="true"] .sstep-tooltip,`,
+    `[data-modern-ui="true"] .trend-tooltip,`,
+    `[data-modern-ui="true"] .cons-breakdown-popover,`,
+    `[data-modern-ui="true"] .turn-prompt-tip,`,
+    `[data-modern-ui="true"] .step-anomaly-tip,`,
+    `[data-modern-ui="true"] .quota-rate-popover {`,
+    `  background: ${umPopoverBg} !important;`,
+    `  border: 1px solid ${umEdge.border} !important;`,
+    `  backdrop-filter: ${umBackdropCss} !important;`,
+    `  -webkit-backdrop-filter: ${umBackdropCss} !important;`,
+    `}`,
+  ];
+
+  if (umFg) {
+    parts.push(
+      `body, .app-shell {`,
+      `  color: ${umFg} !important;`,
+      `}`
+    );
+  }
+  if (umFf) {
+    parts.push(
+      `html, body, .app-shell {`,
+      `  font-family: ${umFf} !important;`,
+      `}`
+    );
+  }
+  if (umFontScale) {
+    parts.push(
+      `:root, :root[data-font-scale], [data-font-scale] {`,
+      `  --ui-font-scale: ${umFontScale} !important;`,
+      `}`
+    );
+  }
+
+  const outCss = `${parts.join('\n')}\n`;
+  if (umCacheKey) hostLruSet(umSidecarCssCache, umCacheKey, outCss);
+  return outCss;
+}
 
 export { PRISM_DOM, enforceFgContrastRgb, resolveRegionFgColor, sanitizeFontFamily };

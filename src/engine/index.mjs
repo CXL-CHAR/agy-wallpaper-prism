@@ -116,6 +116,13 @@ export async function createWallpaperPrismEngine(opts = {}) {
 
   let rawLibraryItems = [];
   let publicLibraryItems = [];
+  let publicLibraryById = new Map();
+  let libraryRev = 0;
+  let stateRev = 0;
+  let cachedPayloadRev = -1;
+  let cachedPayloadCfgRef = null;
+  let cachedPayloadPresetsRef = null;
+  let cachedPayloadValue = null;
   let lastScanStats = {
     total: 0,
     byKind: { image: 0, video: 0, slideshow: 0, web: 0, scene: 0 },
@@ -205,7 +212,26 @@ export async function createWallpaperPrismEngine(opts = {}) {
     });
     rawLibraryItems = updatedRaw;
     publicLibraryItems = mediaServer.syncLibrary(rawLibraryItems);
+    const nextById = new Map();
+    for (let i = 0; i < publicLibraryItems.length; i += 1) {
+      const it = publicLibraryItems[i];
+      if (it && it.id) nextById.set(it.id, it);
+    }
+    publicLibraryById = nextById;
+    libraryRev += 1;
+    stateRev += 1;
+    cachedPayloadRev = -1;
     return publicLibraryItems;
+  }
+
+  function stringArrayEqual(a, b) {
+    const la = Array.isArray(a) ? a : [];
+    const lb = Array.isArray(b) ? b : [];
+    if (la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i += 1) {
+      if (la[i] !== lb[i]) return false;
+    }
+    return true;
   }
 
   function getStats() {
@@ -228,11 +254,21 @@ export async function createWallpaperPrismEngine(opts = {}) {
     const cfg = store.getConfig();
     const activeId = cfg.activeWallpaperId || cfg.wallpaperId || '';
     if (!activeId) return null;
-    const found = publicLibraryItems.find((it) => it.id === activeId);
+    const found = publicLibraryById.get(activeId) || null;
     return found ? recomputeItemPropsWithOverrides(found, cfg) : null;
   }
 
   function getActivePayload() {
+    const snapKeys = typeof store.getSnapshotKeys === 'function' ? store.getSnapshotKeys() : null;
+    if (
+      cachedPayloadValue
+      && cachedPayloadRev === stateRev
+      && snapKeys
+      && cachedPayloadCfgRef === snapKeys.config
+      && cachedPayloadPresetsRef === snapKeys.presets
+    ) {
+      return { ...cachedPayloadValue };
+    }
     const cfg = store.getConfig();
     const activeItem = getActiveItem();
     const effCfg = store.getEffectiveConfig(activeItem?.id || cfg.activeWallpaperId);
@@ -240,7 +276,7 @@ export async function createWallpaperPrismEngine(opts = {}) {
       ? effCfg.pictureSlideSeconds * 1000
       : (activeItem?.slideIntervalMs || 30_000);
 
-    return {
+    const payload = {
       ok: true,
       version: PLUGIN_VERSION,
       pid: process.pid,
@@ -265,9 +301,17 @@ export async function createWallpaperPrismEngine(opts = {}) {
       properties: activeItem?.properties || [],
       wireProps: activeItem?.wireProps || {},
     };
+    const afterKeys = typeof store.getSnapshotKeys === 'function' ? store.getSnapshotKeys() : null;
+    cachedPayloadRev = stateRev;
+    cachedPayloadCfgRef = afterKeys ? afterKeys.config : null;
+    cachedPayloadPresetsRef = afterKeys ? afterKeys.presets : null;
+    cachedPayloadValue = payload;
+    return { ...payload };
   }
 
   function emitStateChange(includeSkin = true) {
+    stateRev += 1;
+    cachedPayloadRev = -1;
     const payload = getActivePayload();
     events.emit('change', payload);
     if (includeSkin) events.emit('skin', payload);
@@ -488,12 +532,23 @@ export async function createWallpaperPrismEngine(opts = {}) {
 
     if (
       prevCfg.sceneLive !== nextCfg.sceneLive
-      || JSON.stringify(prevCfg.sceneLiveFailures) !== JSON.stringify(nextCfg.sceneLiveFailures)
+      || !stringArrayEqual(prevCfg.sceneLiveFailures, nextCfg.sceneLiveFailures)
     ) {
       syncPublicLibrary();
     }
 
-    playlist.syncTimer();
+    if (
+      prevCfg.rotationEnabled !== nextCfg.rotationEnabled
+      || prevCfg.rotationGroupId !== nextCfg.rotationGroupId
+      || prevCfg.rotationInterval !== nextCfg.rotationInterval
+      || prevCfg.rotationOrder !== nextCfg.rotationOrder
+      || prevCfg.rotationTrigger !== nextCfg.rotationTrigger
+      || prevCfg.skinEnabled !== nextCfg.skinEnabled
+      || prevCfg.paused !== nextCfg.paused
+      || prevCfg.rotationGroups !== nextCfg.rotationGroups
+    ) {
+      playlist.syncTimer();
+    }
 
     if (nextCfg.desktopSync && lastDiscovery.weInstallDir) {
       if (prevCfg.paused !== nextCfg.paused) {

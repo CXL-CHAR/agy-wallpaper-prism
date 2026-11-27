@@ -12,20 +12,41 @@
  */
 
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import {
+  lstat as lstatAsync,
+  readdir,
+  realpath as realpathAsync,
+  stat as statAsync,
+} from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const WE_ASSETS_SOURCE_ID = 'local';
 const INDEX_CACHE_TTL_MS = 60_000;
+const ROOT_VALIDATE_TTL_MS = 3_000;
+const ROOT_VALIDATE_MAX_ENTRIES = 32;
+const REALPATH_CACHE_MAX_ENTRIES = 256;
 
-const indexCache = new Map(); // normRoot -> { names, expiresAt }
-const indexInflight = new Map(); // normRoot -> Promise<string[]>
+const indexCache = new Map(); // normRoot -> { names, etag, body, expiresAt }
+const indexInflight = new Map(); // normRoot -> Promise<{ names, etag, body }>
+const validatedRootCache = new Map(); // rawKey -> { realRoot, expiresAt }
+const assetRealpathCache = new Map(); // candKey -> realCand
 
 function safeRealpath(targetPath) {
   try {
     return typeof realpathSync.native === 'function'
       ? realpathSync.native(targetPath)
       : realpathSync(targetPath);
+  } catch {
+    return '';
+  }
+}
+
+async function safeRealpathAsync(targetPath) {
+  try {
+    return typeof realpathAsync.native === 'function'
+      ? await realpathAsync.native(targetPath)
+      : await realpathAsync(targetPath);
   } catch {
     return '';
   }
@@ -107,24 +128,49 @@ export function resolveWeAssetsDir({ explicitDir = '', weInstallDir = '', weInst
   return '';
 }
 
-/**
- * Recursively collects relative POSIX paths of `*.tex` files under `<rootDir>/materials`
- * (with `.tex` stripped), cached for 60 seconds per validated `rootDir`.
- */
-export async function listWeAssetNames(rootDir) {
-  const validRoot = validateWeAssetsDir(rootDir);
-  if (!validRoot) return [];
+async function validateWeAssetsDirAsync(dirPath) {
+  const raw = typeof dirPath === 'string' ? dirPath.trim() : '';
+  if (!raw) return '';
+  const key = process.platform === 'win32' ? raw.toLowerCase() : raw;
+  const now = Date.now();
+  const cached = validatedRootCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.realRoot;
+  }
+  try {
+    const abs = resolve(raw);
+    const rootSt = await statAsync(abs);
+    if (!rootSt.isDirectory()) return '';
+    const realRoot = (await safeRealpathAsync(abs)) || abs;
+    const matDir = join(realRoot, 'materials');
+    const matLst = await lstatAsync(matDir);
+    if (matLst.isSymbolicLink() || !matLst.isDirectory()) return '';
+    const matReal = await safeRealpathAsync(matDir);
+    if (!isWithinRoot(realRoot, matReal)) return '';
+    validatedRootCache.delete(key);
+    validatedRootCache.set(key, { realRoot, expiresAt: now + ROOT_VALIDATE_TTL_MS });
+    while (validatedRootCache.size > ROOT_VALIDATE_MAX_ENTRIES) {
+      const oldest = validatedRootCache.keys().next().value;
+      validatedRootCache.delete(oldest);
+    }
+    return realRoot;
+  } catch {
+    return '';
+  }
+}
+
+async function listWeAssetNamesEntryAsync(validRoot) {
   const cacheKey = process.platform === 'win32' ? validRoot.toLowerCase() : validRoot;
   const now = Date.now();
   const cached = indexCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
-    return cached.names;
+    return cached;
   }
   const flying = indexInflight.get(cacheKey);
   if (flying) return flying;
 
   const job = (async () => {
-    const matRoot = safeRealpath(join(validRoot, 'materials')) || join(validRoot, 'materials');
+    const matRoot = (await safeRealpathAsync(join(validRoot, 'materials'))) || join(validRoot, 'materials');
     const names = [];
 
     const walk = async (dirAbs, prefixPosix, depth) => {
@@ -139,7 +185,7 @@ export async function listWeAssetNames(rootDir) {
         if (ent.name.startsWith('.')) continue;
         if (ent.isSymbolicLink()) continue;
         const full = join(dirAbs, ent.name);
-        const real = safeRealpath(full);
+        const real = await safeRealpathAsync(full);
         if (!isWithinRoot(matRoot, real)) continue;
         if (ent.isDirectory()) {
           const nextPrefix = prefixPosix ? `${prefixPosix}/${ent.name}` : ent.name;
@@ -155,8 +201,11 @@ export async function listWeAssetNames(rootDir) {
 
     await walk(matRoot, '', 0);
     names.sort();
-    indexCache.set(cacheKey, { names, expiresAt: Date.now() + INDEX_CACHE_TTL_MS });
-    return names;
+    const body = Buffer.from(JSON.stringify({ names }), 'utf8');
+    const etag = `"weidx-${createHash('sha1').update(body).digest('hex').slice(0, 16)}"`;
+    const entry = { names, body, etag, expiresAt: Date.now() + INDEX_CACHE_TTL_MS };
+    indexCache.set(cacheKey, entry);
+    return entry;
   })();
 
   indexInflight.set(cacheKey, job);
@@ -165,6 +214,17 @@ export async function listWeAssetNames(rootDir) {
   } finally {
     indexInflight.delete(cacheKey);
   }
+}
+
+/**
+ * Recursively collects relative POSIX paths of `*.tex` files under `<rootDir>/materials`
+ * (with `.tex` stripped), cached for 60 seconds per validated `rootDir`.
+ */
+export async function listWeAssetNames(rootDir) {
+  const validRoot = await validateWeAssetsDirAsync(rootDir);
+  if (!validRoot) return [];
+  const entry = await listWeAssetNamesEntryAsync(validRoot);
+  return entry.names;
 }
 
 /**
@@ -230,6 +290,79 @@ export function resolveWeAssetFile(rootDir, relSegments) {
   };
 }
 
+async function resolveWeAssetFileAsync(realRoot, relSegments) {
+  if (!realRoot || !Array.isArray(relSegments) || relSegments.length === 0) {
+    return { status: 404, absPath: null };
+  }
+
+  const decodedSegs = [];
+  for (const rawSeg of relSegments) {
+    if (typeof rawSeg !== 'string') return { status: 403, absPath: null };
+    let seg = '';
+    try {
+      seg = decodeURIComponent(rawSeg);
+    } catch {
+      return { status: 403, absPath: null };
+    }
+    if (!seg) continue;
+    if (seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0')) {
+      return { status: 403, absPath: null };
+    }
+    decodedSegs.push(seg);
+  }
+  if (decodedSegs.length === 0) {
+    return { status: 404, absPath: null };
+  }
+
+  const candidate = resolve(realRoot, ...decodedSegs);
+  const relCheck = relative(
+    process.platform === 'win32' ? realRoot.toLowerCase() : realRoot,
+    process.platform === 'win32' ? candidate.toLowerCase() : candidate,
+  );
+  if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck) || relCheck.includes(`..${sep}`)) {
+    return { status: 403, absPath: null };
+  }
+
+  let lst;
+  try {
+    lst = await lstatAsync(candidate);
+  } catch {
+    return { status: 404, absPath: null };
+  }
+  if (lst.isSymbolicLink()) {
+    return { status: 403, absPath: null };
+  }
+  if (!lst.isFile()) {
+    return { status: 404, absPath: null };
+  }
+
+  const rpKey = `${candidate}|${lst.dev}:${lst.ino}:${Math.trunc(lst.mtimeMs)}`;
+  let realCand = assetRealpathCache.get(rpKey);
+  if (realCand) {
+    assetRealpathCache.delete(rpKey);
+    assetRealpathCache.set(rpKey, realCand);
+  } else {
+    realCand = await safeRealpathAsync(candidate);
+    if (realCand) {
+      assetRealpathCache.set(rpKey, realCand);
+      while (assetRealpathCache.size > REALPATH_CACHE_MAX_ENTRIES) {
+        const oldest = assetRealpathCache.keys().next().value;
+        assetRealpathCache.delete(oldest);
+      }
+    }
+  }
+  if (!isWithinRoot(realRoot, realCand)) {
+    return { status: 403, absPath: null };
+  }
+
+  return {
+    status: 200,
+    absPath: realCand,
+    stat: lst,
+    relPosix: decodedSegs.join('/'),
+  };
+}
+
 /**
  * Handles `GET`/`HEAD` requests for `/api/local-assets` and `/api/local-assets/*`.
  */
@@ -271,7 +404,7 @@ export async function handleLocalAssetsRequest(
   }
 
   const rest = pathname.slice(prefix.length);
-  const rootDir = validateWeAssetsDir(typeof getAssetsDir === 'function' ? getAssetsDir() : '');
+  const rootDir = await validateWeAssetsDirAsync(typeof getAssetsDir === 'function' ? getAssetsDir() : '');
 
   if (rest === '' || rest === '/') {
     sendJson(req, res, 200, {
@@ -320,19 +453,27 @@ export async function handleLocalAssetsRequest(
     }
   }
   if (decodedForIndex.join('/') === 'materials/index.json') {
-    const names = await listWeAssetNames(rootDir);
-    const body = Buffer.from(JSON.stringify({ names }), 'utf8');
-    res.writeHead(200, {
+    const idxEntry = await listWeAssetNamesEntryAsync(rootDir);
+    const headers = {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': body.length,
       'Cache-Control': 'private, max-age=60',
+      ETag: idxEntry.etag,
+    };
+    if (req.headers?.['if-none-match'] === idxEntry.etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      ...headers,
+      'Content-Length': idxEntry.body.length,
     });
     if (method === 'HEAD') res.end();
-    else res.end(body);
+    else res.end(idxEntry.body);
     return;
   }
 
-  const resolved = resolveWeAssetFile(rootDir, assetSegs);
+  const resolved = await resolveWeAssetFileAsync(rootDir, assetSegs);
   if (resolved.status === 403) {
     sendJson(req, res, 403, { error: 'Forbidden: path outside WE local assets directory' });
     return;
@@ -342,9 +483,10 @@ export async function handleLocalAssetsRequest(
     return;
   }
 
-  serveFileWithRange(req, res, resolved.absPath, {
+  await serveFileWithRange(req, res, resolved.absPath, {
     useMp4Vfs: false,
     cacheControl: 'public, max-age=3600',
     extraHeaders: corsHeaders,
+    knownStat: resolved.stat,
   });
 }

@@ -316,7 +316,17 @@ export function computePlaylistPickerSlice(totalCount, pickerEl = null) {
   };
 }
 
-export function renderWallpaperCardHtml(item, activeId, favSet) {
+function computeCardStateSig(item, activeId, favSet) {
+  const isActive = item.id === activeId ? 1 : 0;
+  const isFav = favSet.has(item.id) ? 1 : 0;
+  const isPicked = store.batchMode && store.batchSelected.has(item.id) ? 1 : 0;
+  const hasPin = hasPerWallpaperPin(item.id) ? 1 : 0;
+  const animMode = store.config.libraryAnimatedThumbs || 'hover';
+  const rawThumb = item.thumbUrl || (item.kind === 'image' ? item.mediaUrl : '');
+  return `${isActive}|${isFav}|${isPicked}|${hasPin}|${store.batchMode ? 1 : 0}|${animMode}|${curLocale()}|${rawThumb}`;
+}
+
+export function renderWallpaperCardHtml(item, activeId, favSet, stateSig = null) {
   const isActive = item.id === activeId;
   const isFav = favSet.has(item.id);
   const isPicked = store.batchMode && store.batchSelected.has(item.id);
@@ -329,10 +339,11 @@ export function renderWallpaperCardHtml(item, activeId, favSet) {
   const displaySrc = animMode === 'always' ? liveUrl : cachedFrozen || staticUrl;
   const mayBeAnimated = Boolean(rawThumb && staticUrl !== liveUrl);
   const bgFallback = weColorToHex(item.schemeColor) || '#1a2236';
+  const sig = stateSig || computeCardStateSig(item, activeId, favSet);
 
   return `
     <article class="prism-wall-card ${isActive ? 'is-active' : ''} ${isPicked ? 'is-batch-selected' : ''}"
-             tabindex="0" data-action="card-click" data-id="${esc(item.id)}">
+             tabindex="0" data-action="card-click" data-id="${esc(item.id)}" data-card-state-sig="${esc(sig)}">
       <div class="prism-wall-thumb" style="background:linear-gradient(135deg, ${esc(bgFallback)}66, rgba(12,14,22,0.95))">
         ${
           displaySrc
@@ -371,9 +382,74 @@ export function renderWallpaperCardHtml(item, activeId, favSet) {
   `;
 }
 
-export function renderLibraryGridHtml(model = computeLibraryModel()) {
+function syncCardStateInPlace(card, item, activeId, favSet, nextSig) {
+  const isActive = item.id === activeId;
+  const isFav = favSet.has(item.id);
+  const isPicked = store.batchMode && store.batchSelected.has(item.id);
+  const hasPin = hasPerWallpaperPin(item.id);
+
+  card.classList.toggle('is-active', isActive);
+  card.classList.toggle('is-batch-selected', isPicked);
+
+  const tl = card.querySelector('.prism-card-top-left');
+  if (tl) {
+    const activePill = tl.querySelector('.prism-active-pill');
+    if (isActive) {
+      const activeTxt = `✓ ${curLocale() === 'zh' ? '当前' : 'Active'}`;
+      if (activePill) {
+        if (activePill.textContent !== activeTxt) activePill.textContent = activeTxt;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'prism-active-pill';
+        badge.textContent = activeTxt;
+        tl.prepend(badge);
+      }
+    } else if (activePill) {
+      activePill.remove();
+    }
+
+    const batchTag = tl.querySelector('.prism-fmt-tag');
+    if (store.batchMode) {
+      const boxChar = isPicked ? '☑' : '☐';
+      if (batchTag) {
+        if (batchTag.textContent !== boxChar) batchTag.textContent = boxChar;
+      } else {
+        const tag = document.createElement('span');
+        tag.className = 'prism-fmt-tag';
+        tag.textContent = boxChar;
+        tl.appendChild(tag);
+      }
+    } else if (batchTag) {
+      batchTag.remove();
+    }
+  }
+
+  const trBox = card.querySelector('.prism-card-top-right');
+  if (trBox) {
+    trBox.classList.toggle('has-pinned', isFav || hasPin);
+    const favBtn = trBox.querySelector('[data-action="toggle-fav"]');
+    if (favBtn) favBtn.classList.toggle('is-fav', isFav);
+  }
+
+  const animMode = store.config.libraryAnimatedThumbs || 'hover';
+  const img = card.querySelector('img.prism-wall-thumb-img');
+  if (img instanceof HTMLImageElement && img.dataset.hoverLive !== '1') {
+    const liveUrl = img.dataset.liveSrc || '';
+    const staticUrl = img.dataset.staticSrc || '';
+    const cachedFrozen = staticUrl ? getCachedFrozenThumb(staticUrl) : '';
+    const wantSrc = animMode === 'always' ? liveUrl : cachedFrozen || staticUrl;
+    if (wantSrc && img.getAttribute('src') !== wantSrc && img.src !== wantSrc) {
+      img.src = wantSrc;
+    }
+  }
+
+  card.dataset.cardStateSig = nextSig;
+}
+
+export function renderLibraryGridHtml(model = computeLibraryModel(), precomputedSlice = null) {
   const activeId = getActiveId();
   if (model.visibleItems.length === 0) {
+    store.virtualWindow = { start: 0, end: 0, padTop: 0, padBottom: 0, cols: 3 };
     return `
       <div class="prism-empty-state">
         <div style="font-size:22px;opacity:0.65">❖</div>
@@ -386,7 +462,7 @@ export function renderLibraryGridHtml(model = computeLibraryModel()) {
     `;
   }
 
-  const vSlice = computeVirtualSlice(model.visibleItems.length);
+  const vSlice = precomputedSlice || computeVirtualSlice(model.visibleItems.length);
   store.virtualWindow = vSlice;
   const slice = model.visibleItems.slice(vSlice.start, vSlice.end);
   const density = store.config.pickerLayout === 'fixed' ? 'compact' : 'gallery';
@@ -398,6 +474,80 @@ export function renderLibraryGridHtml(model = computeLibraryModel()) {
       </div>
     </div>
   `;
+}
+
+export function patchLibraryGridDom(gridHost, model = computeLibraryModel()) {
+  if (!gridHost) return;
+  if (model.visibleItems.length === 0) {
+    store.virtualWindow = { start: 0, end: 0, padTop: 0, padBottom: 0, cols: 3 };
+    if (!gridHost.querySelector('.prism-empty-state')) {
+      resetLibraryHoverThumb();
+      gridHost.innerHTML = renderLibraryGridHtml(model);
+    }
+    return;
+  }
+
+  const vSlice = computeVirtualSlice(model.visibleItems.length);
+  store.virtualWindow = vSlice;
+  const slice = model.visibleItems.slice(vSlice.start, vSlice.end);
+  const density = store.config.pickerLayout === 'fixed' ? 'compact' : 'gallery';
+  const viewport = gridHost.firstElementChild;
+  const gridEl = viewport?.classList?.contains('prism-grid-viewport') ? viewport.firstElementChild : null;
+
+  if (!gridEl || !gridEl.classList.contains('prism-wall-grid')) {
+    gridHost.innerHTML = renderLibraryGridHtml(model, vSlice);
+    return;
+  }
+
+  const nextPadTop = `${vSlice.padTop}px`;
+  const nextPadBottom = `${vSlice.padBottom}px`;
+  if (viewport.style.paddingTop !== nextPadTop) viewport.style.paddingTop = nextPadTop;
+  if (viewport.style.paddingBottom !== nextPadBottom) viewport.style.paddingBottom = nextPadBottom;
+  if (gridEl.dataset.density !== density) gridEl.dataset.density = density;
+
+  const existingById = new Map();
+  for (const child of Array.from(gridEl.children)) {
+    if (child instanceof HTMLElement && child.dataset.id) {
+      existingById.set(child.dataset.id, child);
+    } else {
+      child.remove();
+    }
+  }
+
+  const wantedIds = new Set(slice.map((it) => it.id));
+  const hoverImg = store.runtime.activeHoverThumbImg;
+  for (const [id, el] of existingById.entries()) {
+    if (!wantedIds.has(id)) {
+      if (hoverImg && el.contains(hoverImg)) {
+        resetLibraryHoverThumb();
+      }
+      el.remove();
+      existingById.delete(id);
+    }
+  }
+
+  const activeId = getActiveId();
+  let cardTpl = null;
+  for (let i = 0; i < slice.length; i += 1) {
+    const it = slice[i];
+    const nextSig = computeCardStateSig(it, activeId, model.favSet);
+    let card = existingById.get(it.id);
+    if (card) {
+      if (card.dataset.cardStateSig !== nextSig) {
+        syncCardStateInPlace(card, it, activeId, model.favSet, nextSig);
+      }
+    } else {
+      if (!cardTpl) cardTpl = document.createElement('template');
+      cardTpl.innerHTML = renderWallpaperCardHtml(it, activeId, model.favSet, nextSig).trim();
+      card = cardTpl.content.firstElementChild;
+    }
+    if (card) {
+      const curAtIdx = gridEl.children[i] || null;
+      if (curAtIdx !== card) {
+        gridEl.insertBefore(card, curAtIdx);
+      }
+    }
+  }
 }
 
 export function renderLibraryTab() {
@@ -502,11 +652,12 @@ export function patchActiveCardsInPlace(nextActiveId) {
     if (card instanceof HTMLElement && card.dataset.id !== nextActiveId) {
       card.classList.remove('is-active');
       card.querySelector('.prism-active-pill')?.remove();
+      delete card.dataset.cardStateSig;
     }
   });
   document.querySelectorAll('.prism-wall-card').forEach((card) => {
     if (card instanceof HTMLElement && card.dataset.id === nextActiveId) {
-      card.classList.add('is-active');
+      if (!card.classList.contains('is-active')) card.classList.add('is-active');
       const tl = card.querySelector('.prism-card-top-left');
       if (tl && !tl.querySelector('.prism-active-pill')) {
         const badge = document.createElement('span');
@@ -514,6 +665,7 @@ export function patchActiveCardsInPlace(nextActiveId) {
         badge.textContent = `✓ ${activeLabel}`;
         tl.prepend(badge);
       }
+      delete card.dataset.cardStateSig;
     }
   });
   document.querySelectorAll('.prism-rail-qslot').forEach((slot) => {

@@ -615,7 +615,12 @@ export async function createPrismStore(opts = {}) {
   let writeQueue = Promise.resolve();
   let uploadSeq = 0;
   let cachedUserPresets = null;
+  let cachedBuiltinsKey = '';
+  let cachedBuiltinsList = null;
+  let effCfgSource = null;
+  const effCfgCache = new Map();
   let configDirty = false;
+  let writeInFlight = false;
   let microtaskScheduled = false;
   let debounceTimer = null;
   let pendingFlushResolvers = [];
@@ -633,11 +638,17 @@ export async function createPrismStore(opts = {}) {
     }
     microtaskScheduled = false;
     if (!configDirty) {
-      const waiters = pendingFlushResolvers.splice(0);
-      for (const r of waiters) r();
+      if (!writeInFlight) {
+        const waiters = pendingFlushResolvers.splice(0);
+        for (const r of waiters) r();
+      }
+      return writeQueue;
+    }
+    if (writeInFlight) {
       return writeQueue;
     }
     configDirty = false;
+    writeInFlight = true;
     const snapshot = { ...config };
     const waiters = pendingFlushResolvers.splice(0);
     return enqueueWrite(async () => {
@@ -649,7 +660,11 @@ export async function createPrismStore(opts = {}) {
         throw err;
       }
     }).finally(() => {
+      writeInFlight = false;
       for (const r of waiters) r();
+      if (configDirty && !debounceTimer) {
+        void flushConfigNow().catch(() => {});
+      }
     });
   }
 
@@ -682,7 +697,10 @@ export async function createPrismStore(opts = {}) {
   }
 
   async function flush() {
-    await flushConfigNow();
+    for (let i = 0; i < 4 && (configDirty || writeInFlight); i += 1) {
+      await flushConfigNow();
+      await writeQueue;
+    }
     await writeQueue;
   }
 
@@ -795,19 +813,24 @@ export async function createPrismStore(opts = {}) {
   }
 
   function listPresets() {
-    const tombstones = new Set(config.deletedFactoryPresets || []);
-    const builtins = FACTORY_PRESETS
-      .filter((p) => !tombstones.has(p.id))
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        nameEn: p.nameEn,
-        description: p.description,
-        descriptionEn: p.descriptionEn,
-        builtin: true,
-        patch: { ...p.patch },
-      }));
-    return [...builtins, ...readUserPresets()];
+    const deletedArr = config.deletedFactoryPresets || [];
+    const key = deletedArr.length > 0 ? deletedArr.join('|') : '';
+    if (!cachedBuiltinsList || cachedBuiltinsKey !== key) {
+      const tombstones = new Set(deletedArr);
+      cachedBuiltinsKey = key;
+      cachedBuiltinsList = FACTORY_PRESETS
+        .filter((p) => !tombstones.has(p.id))
+        .map((p) => ({
+          id: p.id,
+          name: p.name,
+          nameEn: p.nameEn,
+          description: p.description,
+          descriptionEn: p.descriptionEn,
+          builtin: true,
+          patch: { ...p.patch },
+        }));
+    }
+    return [...cachedBuiltinsList, ...readUserPresets()];
   }
 
   function getPresetById(presetId) {
@@ -847,7 +870,21 @@ export async function createPrismStore(opts = {}) {
   }
 
   function getEffectiveConfig(wallpaperId = config.activeWallpaperId) {
-    return resolveEffectiveConfig(config, wallpaperId);
+    const key = String(wallpaperId || '');
+    if (effCfgSource === config && effCfgCache.has(key)) {
+      return { ...effCfgCache.get(key) };
+    }
+    if (effCfgSource !== config) {
+      effCfgSource = config;
+      effCfgCache.clear();
+    }
+    const resolved = resolveEffectiveConfig(config, wallpaperId);
+    if (effCfgCache.size >= 8) {
+      const oldest = effCfgCache.keys().next().value;
+      effCfgCache.delete(oldest);
+    }
+    effCfgCache.set(key, resolved);
+    return { ...resolved };
   }
 
   async function updateConfig(patch = {}, writeOpts = {}) {
@@ -1372,37 +1409,33 @@ export async function createPrismStore(opts = {}) {
       throw makeError('props must be an object', 400);
     }
 
-    return enqueueWrite(() => {
-      const nextUserProps = { ...(config.userProps || {}) };
-      const currentForId = { ...(nextUserProps[id] || {}) };
-      for (const [k, v] of Object.entries(propsPatch)) {
-        if (v === null || v === undefined) {
-          delete currentForId[k];
-        } else if (typeof v === 'object' && 'value' in v) {
-          currentForId[k] = v.value;
-        } else {
-          currentForId[k] = v;
-        }
-      }
-      if (Object.keys(currentForId).length > 0) {
-        nextUserProps[id] = currentForId;
+    const nextUserProps = { ...(config.userProps || {}) };
+    const currentForId = { ...(nextUserProps[id] || {}) };
+    for (const [k, v] of Object.entries(propsPatch)) {
+      if (v === null || v === undefined) {
+        delete currentForId[k];
+      } else if (typeof v === 'object' && 'value' in v) {
+        currentForId[k] = v.value;
       } else {
-        delete nextUserProps[id];
+        currentForId[k] = v;
       }
-      config = sanitizeConfig({ userProps: nextUserProps }, config);
-      writeAtomicJsonSync(configPath, config);
-      return { config: getConfig(), props: nextUserProps[id] || {} };
-    });
+    }
+    if (Object.keys(currentForId).length > 0) {
+      nextUserProps[id] = currentForId;
+    } else {
+      delete nextUserProps[id];
+    }
+    config = sanitizeConfig({ userProps: nextUserProps }, config);
+    await scheduleConfigPersist({ debounceMs: 0 });
+    return { config: getConfig(), props: nextUserProps[id] || {} };
   }
 
   async function savePerWallpaperOverride(wallpaperId, patch = null) {
     const id = String(wallpaperId || '').trim();
     if (!id) throw makeError('wallpaperId is required', 400);
-    return enqueueWrite(() => {
-      config = applySparsePerWallpaperOverride(config, id, patch);
-      writeAtomicJsonSync(configPath, config);
-      return getConfig();
-    });
+    config = applySparsePerWallpaperOverride(config, id, patch);
+    await scheduleConfigPersist({ debounceMs: 0 });
+    return getConfig();
   }
 
   /**
@@ -1737,6 +1770,7 @@ export async function createPrismStore(opts = {}) {
     flush,
     getConfig,
     getEffectiveConfig,
+    getSnapshotKeys: () => ({ config, presets: cachedUserPresets }),
     getUploadDir,
     getCacheDir,
     readUploadMetaList,

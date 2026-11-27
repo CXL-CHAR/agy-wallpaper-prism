@@ -1480,6 +1480,9 @@ button, input, select, textarea {
   aspect-ratio: auto;
   height: 92px;
 }
+.prism-wall-grid[data-density="compact"] .prism-wall-card {
+  contain-intrinsic-size: auto 125px;
+}
 
 .prism-wall-card {
   position: relative;
@@ -1491,7 +1494,8 @@ button, input, select, textarea {
   flex-direction: column;
   cursor: pointer;
   content-visibility: auto;
-  contain-intrinsic-size: 180px 140px;
+  contain-intrinsic-size: auto 156px;
+  contain: layout style;
   box-shadow: inset 0 1px 0 var(--prism-specular-top);
   transition: transform var(--prism-dur-fast) var(--prism-ease-out), border-color var(--prism-dur-fast) ease, box-shadow var(--prism-dur-fast) ease;
 }
@@ -1797,6 +1801,8 @@ button, input, select, textarea {
   overflow: hidden;
   cursor: pointer;
   background: var(--prism-ctl-bg);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 .prism-mini-pick-item.is-picked {
   border-color: var(--prism-accent);
@@ -3342,6 +3348,54 @@ button, input, select, textarea {
   font-family: var(--sim-popover-font-family, inherit);
 }
 
+/* Simulated Usage & Speed Monitor Capsule & Floating Panel */
+.mini-um-pill {
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 6.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  border-radius: var(--sim-usage-monitor-radius, var(--sim-r-usage-monitor, var(--sim-r-card, 6px)));
+  border: var(--sim-usage-monitor-border, var(--sim-border, 1px solid rgba(255, 255, 255, 0.14)));
+  border-width: var(--sim-usage-monitor-bw-top, 1px) var(--sim-usage-monitor-bw-right, 1px) var(--sim-usage-monitor-bw-bottom, 1px) var(--sim-usage-monitor-bw-left, 1px);
+  background-color: var(--sim-usage-monitor-bg, var(--sim-popover-bg, rgba(22, 22, 28, 0.88)));
+  background-image: var(--sim-usage-monitor-sheen, var(--prism-sheen));
+  backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  -webkit-backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  box-shadow: var(--sim-usage-monitor-shadow, var(--prism-shadow-popover));
+  color: var(--sim-usage-monitor-fg, var(--prism-fg));
+  font-family: var(--sim-usage-monitor-font-family, inherit);
+  transition: border-radius 140ms var(--prism-ease-out), background-color 120ms linear;
+}
+.mini-um-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--prism-ok);
+}
+.mini-um-txt {
+  line-height: 1;
+}
+.mini-um-panel {
+  border-radius: var(--sim-usage-monitor-radius, var(--sim-r-usage-monitor, var(--sim-r-card, 8px)));
+  background-color: var(--sim-usage-monitor-bg, var(--sim-popover-bg, rgba(22, 22, 28, 0.88)));
+  background-image: var(--sim-usage-monitor-sheen, var(--prism-sheen));
+  backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  -webkit-backdrop-filter: var(--sim-usage-monitor-backdrop, none);
+  border: var(--sim-usage-monitor-border, var(--sim-border, 1px solid rgba(255, 255, 255, 0.14)));
+  border-width: var(--sim-usage-monitor-bw-top, 1px) var(--sim-usage-monitor-bw-right, 1px) var(--sim-usage-monitor-bw-bottom, 1px) var(--sim-usage-monitor-bw-left, 1px);
+  box-shadow: var(--sim-usage-monitor-shadow, var(--prism-shadow-popover));
+  color: var(--sim-usage-monitor-fg, var(--prism-fg));
+  font-family: var(--sim-usage-monitor-font-family, inherit);
+}
+
 /* Layer 6: Skin Disabled Native Overlay (strictly z-index: 6 < .mini-hud-badges z-index: 8) */
 .mini-disabled-overlay {
   display: none;
@@ -3466,6 +3520,8 @@ button, input, select, textarea {
 #prism-mini-stage[data-skin-enabled="false"] .mini-aux-tabs,
 #prism-mini-stage[data-skin-enabled="false"] .mini-standalone-card,
 #prism-mini-stage[data-skin-enabled="false"] .mini-popover,
+#prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+#prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 .prism-mini-stage[data-skin-enabled="false"] .mini-island,
 .prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 .prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
@@ -3480,6 +3536,8 @@ button, input, select, textarea {
 .prism-mini-stage[data-skin-enabled="false"] .mini-aux-tabs,
 .prism-mini-stage[data-skin-enabled="false"] .mini-standalone-card,
 .prism-mini-stage[data-skin-enabled="false"] .mini-popover,
+.prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+.prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-island,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-topbar-pill,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill,
@@ -3493,7 +3551,9 @@ button, input, select, textarea {
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-ctl-seg,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-aux-tabs,
 #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-standalone-card,
-#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-popover {
+#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-popover,
+#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-pill,
+#prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-panel {
   border-radius: 0 !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
@@ -3505,16 +3565,23 @@ html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="dark"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-topbar-pill,
-html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill {
+html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="dark"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-panel {
   background-color: #131316 !important;
   border-color: rgba(255, 255, 255, 0.08) !important;
+  color: #E2E8F0 !important;
 }
 
 html[data-prism-theme="dark"] #prism-mini-stage[data-skin-enabled="false"] .mini-center,
@@ -3528,16 +3595,23 @@ html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .min
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-topbar-pill,
 html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="light"] .prism-mini-stage[data-skin-enabled="false"] .mini-um-panel,
 html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-sidebar,
 html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-aux,
 html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-topbar-pill,
-html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill {
+html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-wco-pill,
+html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-pill,
+html[data-prism-theme="light"] #prism-visual-canvas-stage[data-skin-enabled="false"] .mini-um-panel {
   background-color: #F3F4F6 !important;
   border-color: rgba(15, 23, 42, 0.08) !important;
+  color: #0F172A !important;
 }
 
 html[data-prism-theme="light"] #prism-mini-stage[data-skin-enabled="false"] .mini-center,
@@ -4855,6 +4929,17 @@ html[data-prism-dormant="1"] .prism-spinner {
   width: 6px;
   height: 2.5px;
 }
+.prism-ve-stage .mini-um-pill {
+  margin-left: auto;
+  padding: 0 7px;
+  font-size: 9px !important;
+  line-height: 1;
+  gap: 4px;
+}
+.prism-ve-stage .mini-um-dot {
+  width: 5px;
+  height: 5px;
+}
 .prism-ve-stage .mini-island {
   overflow: visible;
 }
@@ -4999,6 +5084,15 @@ html[data-prism-dormant="1"] .prism-spinner {
   left: auto;
   right: 0;
 }
+.prism-ve-stage [data-editor-region="usageMonitor"][data-region-label].mini-um-pill:hover::after,
+.prism-ve-stage [data-editor-region="usageMonitor"][data-region-label].mini-um-pill.is-selected::after,
+.prism-ve-stage [data-editor-region="usageMonitor"][data-region-label].mini-um-pill[data-selected="true"]::after {
+  top: 50%;
+  bottom: auto;
+  left: auto;
+  right: calc(100% + 5px);
+  transform: translateY(-50%);
+}
 .prism-ve-stage .mini-user-bubble:hover::after,
 .prism-ve-stage .mini-user-bubble.is-selected::after,
 .prism-ve-stage .mini-user-bubble[data-selected="true"]::after,
@@ -5022,7 +5116,7 @@ html[data-prism-dormant="1"] .prism-spinner {
 }
 
 /* Simulated Popover Preview inside Visual Canvas */
-.prism-ve-popover-sim {
+.prism-ve-stage .prism-ve-popover-sim {
   position: absolute;
   top: 34px;
   right: 18%;
@@ -5039,6 +5133,96 @@ html[data-prism-dormant="1"] .prism-spinner {
   padding: 3px 6px;
   border-radius: 4px;
   background: rgba(var(--prism-pt-rgb), 0.06);
+}
+
+/* Simulated Usage & Speed Monitor Floating Panel inside Visual Canvas */
+.prism-ve-stage .prism-ve-um-sim {
+  position: absolute;
+  top: 34px;
+  right: 12px;
+  width: 196px;
+  padding: 7px 8px;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--sim-usage-monitor-fg, var(--prism-fg));
+  font-size: 10px;
+  line-height: 1.3;
+}
+.prism-ve-stage [data-editor-region="usageMonitor"].prism-ve-um-sim.is-selected,
+.prism-ve-stage [data-editor-region="usageMonitor"].prism-ve-um-sim[data-selected="true"] {
+  z-index: 10;
+}
+.prism-ve-stage [data-editor-region="usageMonitor"][data-region-label].prism-ve-um-sim:hover::after,
+.prism-ve-stage [data-editor-region="usageMonitor"][data-region-label].prism-ve-um-sim.is-selected::after,
+.prism-ve-stage [data-editor-region="usageMonitor"][data-region-label].prism-ve-um-sim[data-selected="true"]::after {
+  top: auto;
+  bottom: -18px;
+  left: auto;
+  right: 0;
+}
+.prism-ve-um-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.5px;
+  color: inherit;
+}
+.prism-ve-um-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px;
+  color: inherit;
+}
+.prism-ve-um-badge {
+  font-family: var(--prism-font-mono);
+  font-size: 8px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: inherit;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.prism-ve-um-row {
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: inherit;
+}
+.prism-ve-um-row-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 8.5px;
+  font-weight: 550;
+  color: inherit;
+}
+.prism-ve-um-track {
+  width: 100%;
+  height: 3.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  overflow: hidden;
+}
+.prism-ve-um-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+.prism-ve-um-fill.is-ok {
+  background: var(--prism-ok);
+}
+.prism-ve-um-fill.is-accent {
+  background: var(--prism-accent);
 }
 
 /* Simulated Empty Conversation Welcome Logo inside Workspace */
@@ -5679,7 +5863,7 @@ const ACCENT_PRESETS = Object.freeze({
   mono: Object.freeze({ dark: '#D4D7E0', darkFg: '#0E0F14', light: '#334155', lightFg: '#FFFFFF' }),
 });
 
-/** 12 Independent Glass & Appearance Region IDs (v2.4.0 expanded unified regions schema). */
+/** 13 Independent Glass & Appearance Region IDs (v2.4.0 expanded unified regions schema). */
 const REGION_IDS = Object.freeze([
   'topbar',
   'wco',
@@ -5693,6 +5877,7 @@ const REGION_IDS = Object.freeze([
   'composer',
   'rightPane',
   'popover',
+  'usageMonitor',
 ]);
 const SURFACE_TINT_COMPONENTS = REGION_IDS;
 const GLASS_COMPONENT_IDS = REGION_IDS;
@@ -5729,6 +5914,7 @@ const SURFACE_TINT_BOUNDS = Object.freeze({
   composer: Object.freeze({ minOpacity: 0, maxOpacity: 0.98 }),
   rightPane: Object.freeze({ minOpacity: 0, maxOpacity: 0.98 }),
   popover: Object.freeze({ minOpacity: 0.5, maxOpacity: 0.99 }),
+  usageMonitor: Object.freeze({ minOpacity: 0, maxOpacity: 0.99 }),
 });
 const REGION_FONT_SIZE_BOUNDS = Object.freeze({
   topbar: Object.freeze({ min: 10, max: 24 }),
@@ -5743,6 +5929,7 @@ const REGION_FONT_SIZE_BOUNDS = Object.freeze({
   composer: Object.freeze({ min: 10, max: 24 }),
   rightPane: Object.freeze({ min: 10, max: 24 }),
   popover: Object.freeze({ min: 10, max: 24 }),
+  usageMonitor: Object.freeze({ min: 10, max: 24 }),
 });
 const REGION_FIELD_BOUNDS = Object.freeze({
   blur: Object.freeze({ min: 0, max: 64, decimals: 0 }),
@@ -5818,6 +6005,7 @@ const DEFAULT_REGIONS = Object.freeze({
   composer: DEFAULT_REGION_ENTRY,
   rightPane: DEFAULT_REGION_ENTRY,
   popover: DEFAULT_REGION_ENTRY,
+  usageMonitor: DEFAULT_REGION_ENTRY,
 });
 const DEFAULT_SURFACE_TINT_ENTRY = Object.freeze({
   style: null,
@@ -5843,6 +6031,7 @@ const DEFAULT_SURFACE_TINTS = Object.freeze({
   composer: DEFAULT_SURFACE_TINT_ENTRY,
   rightPane: DEFAULT_SURFACE_TINT_ENTRY,
   popover: DEFAULT_SURFACE_TINT_ENTRY,
+  usageMonitor: DEFAULT_SURFACE_TINT_ENTRY,
 });
 function createDefaultRegionEntry(id = '') {
   if (id === 'sidebar') {
@@ -7220,6 +7409,11 @@ function resolveComponentDefaultAlpha(comp, cfg = DEFAULT_CONFIG, isLight = fals
     const minCtlFloor = contrastFloor ? (light ? 0.44 : 0.32) : 0.18;
     alpha = Math.max(rawCtlA, minCtlFloor * glassFid);
     contrastMin = light ? 0.26 : 0.18;
+  } else if (comp === 'usageMonitor') {
+    const rawUmA = light ? clamp(g * 0.94, 0.62, 0.97) : clamp(g * 0.92, 0.54, 0.96);
+    const minUmFloor = contrastFloor ? (light ? 0.68 : 0.56) : 0.20;
+    alpha = Math.max(rawUmA, minUmFloor * glassFid);
+    contrastMin = light ? 0.42 : 0.34;
   } else {
     alpha = g;
   }
@@ -7227,6 +7421,9 @@ function resolveComponentDefaultAlpha(comp, cfg = DEFAULT_CONFIG, isLight = fals
   alpha = applyStyleAlphaModifier(alpha, effStyle, light, contrastMin, bounds, comp === 'codeBlock', contrastFloor);
   return Math.round(clamp(alpha, 0, 1) * 1000) / 1000;
 }
+
+const REGION_STANDARD_KEYS = Object.freeze([...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS]);
+const REGION_SIDEBAR_KEYS = Object.freeze([...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS, ...SIDEBAR_REGION_EXTRA_KEYS]);
 
 /** Sanitize and merge a full or partial config object against `base`. */
 function sanitizeConfig(input = {}, base = DEFAULT_CONFIG) {
@@ -7251,84 +7448,67 @@ function sanitizeConfig(input = {}, base = DEFAULT_CONFIG) {
     muted = !audioEnabled;
   }
 
-  // Step 1: Hydrate 12-region baseline from `b.regions` (lossless fallback to `b.surfaceTints` for v2.1.0 configs)
+  // Single-pass region hydration + (regionId, propKey)-granular merge + sanitization
   const hasBaseRegions = isPlainObj(b.regions);
-  const baseRegions = {};
-  for (const id of REGION_IDS) {
-    const def = createDefaultRegionEntry(id);
-    if (hasBaseRegions && isPlainObj(b.regions[id])) {
-      baseRegions[id] = sanitizeRegionEntry(id, { ...def, ...b.regions[id] });
-    } else if (isPlainObj(b.surfaceTints) && isPlainObj(b.surfaceTints[id])) {
-      const legacyOpt = {};
-      for (const ok of REGION_OPTICAL_KEYS) {
-        if (hasOwn(b.surfaceTints[id], ok)) legacyOpt[ok] = b.surfaceTints[id][ok];
-      }
-      baseRegions[id] = sanitizeRegionEntry(id, { ...def, ...legacyOpt });
-    } else {
-      baseRegions[id] = def;
-    }
-  }
-
-  // Step 2: (regionId, propKey)-granular merge of `src.surfaceTints` and `src.regions`
+  const hasBaseTints = !hasBaseRegions && isPlainObj(b.surfaceTints);
   const hasSrcRegions = hasOwn(src, 'regions');
   const srcResetFullRegions = hasSrcRegions && src.regions === null;
+  const srcRegionsObj = !srcResetFullRegions && hasSrcRegions && isPlainObj(src.regions) ? src.regions : null;
   const hasSrcTints = hasOwn(src, 'surfaceTints');
   const srcResetAllTints = hasSrcTints && src.surfaceTints === null;
-
-  const workingRegions = {};
-  for (const id of REGION_IDS) {
-    workingRegions[id] = { ...baseRegions[id] };
-  }
-
-  if (srcResetFullRegions) {
-    for (const id of REGION_IDS) {
-      workingRegions[id] = createDefaultRegionEntry(id);
-    }
-  } else if (srcResetAllTints) {
-    // SCENE_PRESETS (`surfaceTints: null`) reset ONLY the 9 optical keys; structural/font/radius/listStyle stay intact!
-    for (const id of REGION_IDS) {
-      workingRegions[id] = stripOpticalFromRegionEntry(workingRegions[id]);
-    }
-  }
-
-  if (!srcResetFullRegions && hasSrcTints && isPlainObj(src.surfaceTints)) {
-    for (const id of REGION_IDS) {
-      if (!hasOwn(src.surfaceTints, id)) continue;
-      const sRaw = src.surfaceTints[id];
-      if (sRaw === null) {
-        workingRegions[id] = stripOpticalFromRegionEntry(workingRegions[id]);
-      } else if (isPlainObj(sRaw)) {
-        for (const ok of REGION_OPTICAL_KEYS) {
-          if (hasOwn(sRaw, ok)) {
-            workingRegions[id][ok] = sRaw[ok];
-          }
-        }
-      }
-    }
-  }
-
-  if (!srcResetFullRegions && hasSrcRegions && isPlainObj(src.regions)) {
-    for (const id of REGION_IDS) {
-      if (!hasOwn(src.regions, id)) continue;
-      const rRaw = src.regions[id];
-      if (rRaw === null) {
-        workingRegions[id] = createDefaultRegionEntry(id);
-      } else if (isPlainObj(rRaw)) {
-        const allowedKeys = id === 'sidebar'
-          ? [...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS, ...SIDEBAR_REGION_EXTRA_KEYS]
-          : [...REGION_OPTICAL_KEYS, ...REGION_STRUCTURAL_KEYS];
-        for (const pk of allowedKeys) {
-          if (hasOwn(rRaw, pk)) {
-            workingRegions[id][pk] = rRaw[pk];
-          }
-        }
-      }
-    }
-  }
+  const srcTintsObj = !srcResetFullRegions && hasSrcTints && isPlainObj(src.surfaceTints) ? src.surfaceTints : null;
 
   const regions = {};
-  for (const id of REGION_IDS) {
-    regions[id] = sanitizeRegionEntry(id, workingRegions[id]);
+  for (let i = 0; i < REGION_IDS.length; i += 1) {
+    const id = REGION_IDS[i];
+    if (srcResetFullRegions) {
+      regions[id] = createDefaultRegionEntry(id);
+      continue;
+    }
+
+    const rRaw = srcRegionsObj && hasOwn(srcRegionsObj, id) ? srcRegionsObj[id] : undefined;
+    if (rRaw === null) {
+      regions[id] = createDefaultRegionEntry(id);
+      continue;
+    }
+
+    let working = createDefaultRegionEntry(id);
+    if (hasBaseRegions && isPlainObj(b.regions[id])) {
+      Object.assign(working, b.regions[id]);
+    } else if (hasBaseTints && isPlainObj(b.surfaceTints[id])) {
+      const bTint = b.surfaceTints[id];
+      for (let oi = 0; oi < REGION_OPTICAL_KEYS.length; oi += 1) {
+        const ok = REGION_OPTICAL_KEYS[oi];
+        if (hasOwn(bTint, ok)) working[ok] = bTint[ok];
+      }
+    }
+
+    if (srcResetAllTints) {
+      // SCENE_PRESETS (`surfaceTints: null`) reset ONLY the 9 optical keys; structural/font/radius/listStyle stay intact!
+      working = stripOpticalFromRegionEntry(working);
+    }
+
+    if (srcTintsObj && hasOwn(srcTintsObj, id)) {
+      const sRaw = srcTintsObj[id];
+      if (sRaw === null) {
+        working = stripOpticalFromRegionEntry(working);
+      } else if (isPlainObj(sRaw)) {
+        for (let oi = 0; oi < REGION_OPTICAL_KEYS.length; oi += 1) {
+          const ok = REGION_OPTICAL_KEYS[oi];
+          if (hasOwn(sRaw, ok)) working[ok] = sRaw[ok];
+        }
+      }
+    }
+
+    if (isPlainObj(rRaw)) {
+      const allowedKeys = id === 'sidebar' ? REGION_SIDEBAR_KEYS : REGION_STANDARD_KEYS;
+      for (let ki = 0; ki < allowedKeys.length; ki += 1) {
+        const pk = allowedKeys[ki];
+        if (hasOwn(rRaw, pk)) working[pk] = rRaw[pk];
+      }
+    }
+
+    regions[id] = sanitizeRegionEntry(id, working);
   }
 
   // Step 3: Bidirectional 4-branch syncs for sidebar legacy aliases & radius pairs
@@ -7455,6 +7635,19 @@ function sanitizeConfig(input = {}, base = DEFAULT_CONFIG) {
       sidebarListStyle = regions.sidebar.listStyle;
     }
   }
+
+  const baseRegions = {
+    sidebar: {
+      radius: hasBaseRegions && isPlainObj(b.regions.sidebar)
+        ? nullableNum(b.regions.sidebar.radius, REGION_FIELD_BOUNDS.radius.min, REGION_FIELD_BOUNDS.radius.max, REGION_FIELD_BOUNDS.radius.decimals)
+        : null,
+    },
+    rightPane: {
+      radius: hasBaseRegions && isPlainObj(b.regions.rightPane)
+        ? nullableNum(b.regions.rightPane.radius, REGION_FIELD_BOUNDS.radius.min, REGION_FIELD_BOUNDS.radius.max, REGION_FIELD_BOUNDS.radius.decimals)
+        : null,
+    },
+  };
 
   // (v) `leftSidebarRadius` <-> `regions.sidebar.radius` and `rightSidebarRadius` <-> `regions.rightPane.radius`
   const leftSidebarRadius = syncSidebarRadiusPair({
@@ -7806,6 +7999,7 @@ const DICT = Object.freeze({
     'glass.comp.codeBlock': '代码块与表格',
     'glass.comp.controls': '按钮与交互控件',
     'glass.comp.popover': '浮窗菜单与快捷面板',
+    'glass.comp.usageMonitor': 'Usage & Speed Monitor 面板',
     'glass.comp.swatchTip': '点击展开/收起色彩深浅与自定义底色',
     'glass.comp.tone': '色彩深浅（明暗微调）',
     'glass.comp.toneDeeper': '更深',
@@ -8012,10 +8206,13 @@ const DICT = Object.freeze({
     'region.composer': '底部对话输入框',
     'region.rightPane': '右侧辅助面板',
     'region.popover': '浮窗菜单与快捷面板',
+    'region.usageMonitor': 'Usage & Speed Monitor 面板',
+    'region.usageMonitor.hint': '独立控制 Usage & Speed Monitor 的悬浮详情窗、悬停卡片、多会话面板、顶栏/输入胶囊及右侧辅助栏渲染效果（零修改原插件）。',
     'region.global': '全局壁纸、配色与特效',
     'region.cat.chrome': '桌面框架与分区',
     'region.cat.chat': '对话气泡与代码',
     'region.cat.controls': '控件、卡片与浮窗',
+    'region.cat.plugins': '第三方插件面板',
     'region.expandAll': '全部展开',
     'region.collapseAll': '全部收起',
     'region.resetRegion': '重置本区域',
@@ -8168,6 +8365,7 @@ const DICT = Object.freeze({
     'editor.previewDark': '暗色预览',
     'editor.previewLight': '亮色预览',
     'editor.previewPopover': '展示浮窗',
+    'editor.previewUsageMonitor': 'Usage 面板',
     'editor.previewWelcome': '空对话 Logo',
     'editor.liveLinkedBadge': '● 宿主实时联动',
     'editor.selectRegionPrompt': '点击左侧结构树或画布中任意区域即可精调',
@@ -8315,6 +8513,7 @@ const DICT = Object.freeze({
     'glass.comp.codeBlock': 'Code Blocks & Tables',
     'glass.comp.controls': 'Host Controls & Pills',
     'glass.comp.popover': 'Popovers & Quick Prism',
+    'glass.comp.usageMonitor': 'Usage & Speed Monitor',
     'glass.comp.swatchTip': 'Click to toggle shade depth & custom tint',
     'glass.comp.tone': 'Shade Depth (Darker / Lighter)',
     'glass.comp.toneDeeper': 'Deeper',
@@ -8521,10 +8720,13 @@ const DICT = Object.freeze({
     'region.composer': 'Input Composer',
     'region.rightPane': 'Right Aux Pane',
     'region.popover': 'Popovers & Quick Prism',
+    'region.usageMonitor': 'Usage & Speed Monitor',
+    'region.usageMonitor.hint': 'Independently style Usage & Speed Monitor floating panels, hover card, multi-session panel, capsule, and right aux pane (zero edits to usage-monitor).',
     'region.global': 'Global Wallpaper, Theme & FX',
     'region.cat.chrome': 'Shell Chrome',
     'region.cat.chat': 'Chat Bubbles & Code',
     'region.cat.controls': 'Controls, Cards & Overlays',
+    'region.cat.plugins': 'Plugin Panels',
     'region.expandAll': 'Expand All',
     'region.collapseAll': 'Collapse All',
     'region.resetRegion': 'Reset Region',
@@ -8677,6 +8879,7 @@ const DICT = Object.freeze({
     'editor.previewDark': 'Dark',
     'editor.previewLight': 'Light',
     'editor.previewPopover': 'Show Popover',
+    'editor.previewUsageMonitor': 'Usage Monitor',
     'editor.previewWelcome': 'Welcome Logo',
     'editor.liveLinkedBadge': '● Live Host Sync',
     'editor.selectRegionPrompt': 'Click any region in the tree or canvas to customize',
@@ -8757,6 +8960,8 @@ const REGION_UI_ORDER = Object.freeze([
   'composer',
   'rightPane',
   'popover',
+  // Third-Party Plugin Panels
+  'usageMonitor',
   // Global Canvas, Media & Visual Extensions
   'global',
 ]);
@@ -8786,6 +8991,7 @@ const REGION_RESET_EXTRA_KEYS = Object.freeze({
   composer: Object.freeze({ caretColor: DEFAULT_CONFIG.caretColor }),
   rightPane: Object.freeze({ rightSidebarRadius: DEFAULT_CONFIG.rightSidebarRadius }),
   popover: Object.freeze({ floaterSolidBase: DEFAULT_CONFIG.floaterSolidBase }),
+  usageMonitor: Object.freeze({}),
 });
 
 // Extra Studio-specific bilingual labels supplementing shared/i18n.mjs
@@ -8982,6 +9188,7 @@ function readDismissedUpdateVersion() {
 // Single mutable reactive state container (no `export let` live bindings).
 const store = {
   ready: false,
+  dormant: false,
   activeTab: 'library', // 'library' | 'skin' | 'playback' | 'system'
   config: sanitizeConfig(DEFAULT_CONFIG),
   skinEnabled: true,
@@ -9073,6 +9280,7 @@ const store = {
   canvasPanX: 0,
   canvasPanY: 0,
   canvasShowPopover: false,
+  canvasShowUsageMonitor: false,
   canvasShowEmptyLogo: false,
   canvasPreviewTheme: null, // null (follow config) | 'dark' | 'light'
 
@@ -9178,6 +9386,8 @@ const store = {
     frozenThumbLru: new Map(),
     miniStageObserver: null,
     rootResizeObserver: null,
+    searchDebounceTimer: null,
+    opticalSyncRafId: 0,
   },
 };
 
@@ -9282,6 +9492,12 @@ function withStaticPreviewParam(url) {
   if (/(?:[?&])static=1(?:&|$)/.test(base)) return trimmed;
   const sep = base.includes('?') ? '&' : '?';
   return `${base}${sep}static=1${hash}`;
+}
+function isStudioDormantOrHidden() {
+  if (typeof document === 'undefined') return false;
+  if (document.hidden || (document.visibilityState !== undefined && document.visibilityState !== 'visible')) return true;
+  if (store.dormant || store.runtime?.isDormant) return true;
+  return document.documentElement?.dataset?.prismDormant === '1';
 }
 function isStudioViewportActive() {
   if (typeof document === 'undefined') return false;
@@ -9464,8 +9680,16 @@ async function apiJson(url, options = {}) {
 function getActiveId() {
   return store.activeItem?.id || store.config.activeWallpaperId || store.config.wallpaperId || '';
 }
+
+let effConfigCache = { configRef: null, activeId: '', eff: null };
 function getEffectiveConfig() {
-  return resolveEffectiveConfig(store.config, getActiveId());
+  const activeId = getActiveId();
+  if (effConfigCache.configRef === store.config && effConfigCache.activeId === activeId && effConfigCache.eff) {
+    return effConfigCache.eff;
+  }
+  const eff = resolveEffectiveConfig(store.config, activeId);
+  effConfigCache = { configRef: store.config, activeId, eff };
+  return eff;
 }
 function getResolvedPolarity(eff = getEffectiveConfig()) {
   if (eff.themeMode === 'light') return 'light';
@@ -9850,19 +10074,22 @@ function setSaveStatus(status, errorMsg = '') {
     if (primary) nodes.add(primary);
     document.querySelectorAll('[data-autosave-indicator="true"]').forEach((el) => nodes.add(el));
     for (const el of nodes) {
+      if (el.dataset.state === next && next !== 'error') continue;
       el.dataset.state = next;
       if (next === 'saving') {
-        el.textContent = `◌ ${tr('autosave.saving')}`;
-        el.title = '';
+        const txt = `◌ ${tr('autosave.saving')}`;
+        if (el.textContent !== txt) el.textContent = txt;
+        if (el.title) el.title = '';
       } else if (next === 'saved') {
-        el.textContent = tr('autosave.saved');
-        el.title = '';
+        const txt = tr('autosave.saved');
+        if (el.textContent !== txt) el.textContent = txt;
+        if (el.title) el.title = '';
       } else if (next === 'error') {
         el.innerHTML = `<button type="button" class="prism-autosave-retry" data-action="retry-config-flush">${esc(tr('autosave.error'))} · ${esc(tr('autosave.retry'))}</button>`;
         el.title = store.saveError;
       } else {
-        el.textContent = '';
-        el.title = '';
+        if (el.textContent) el.textContent = '';
+        if (el.title) el.title = '';
       }
     }
   }
@@ -9878,18 +10105,20 @@ function setSaveStatus(status, errorMsg = '') {
 
   hooks.onSaveStatusChange(next, store.saveError);
 }
-function applyLocalPatch(rawPatch, routeThroughPin = true) {
+function applyLocalPatch(rawPatch, routeThroughPin = true, opts = {}) {
   const patch = routeThroughPin ? buildConfigPatchForKey(rawPatch) : rawPatch;
   store.config = sanitizeConfig(patch, store.config);
   if (patch && 'skinEnabled' in patch) {
     store.skinEnabled = Boolean(patch.skinEnabled);
   }
-  hooks.syncOpticalCssVars();
+  if (!opts?.deferOpticalSync) {
+    hooks.syncOpticalCssVars();
+  }
   return patch;
 }
-function queueConfigPatch(rawPatch, immediate = false, routeThroughPin = true) {
+function queueConfigPatch(rawPatch, immediate = false, routeThroughPin = true, opts = {}) {
   const rt = store.runtime;
-  const patch = applyLocalPatch(rawPatch, routeThroughPin);
+  const patch = applyLocalPatch(rawPatch, routeThroughPin, opts);
   rt.pendingConfigPatch = mergeConfigPatches(rt.pendingConfigPatch, patch);
   if (rt.configRetryTimer) {
     clearTimeout(rt.configRetryTimer);
@@ -10535,15 +10764,67 @@ function evaluateWeCondition(expr, valuesMap) {
 // ============================================================================
 // Library Model, Queue & State Change Signatures
 // ============================================================================
+const itemSearchHayCache = new WeakMap();
+let libraryModelCache = null;
+
+function getItemSearchHaystack(it) {
+  const title = it.title || '';
+  const tags = Array.isArray(it.tags) ? it.tags : null;
+  const tagsLen = tags ? tags.length : 0;
+  const wid = it.workshopId || '';
+  const src = it.source || '';
+  const kind = it.kind || '';
+  const cached = itemSearchHayCache.get(it);
+  if (
+    cached &&
+    cached.title === title &&
+    cached.tagsLen === tagsLen &&
+    cached.wid === wid &&
+    cached.src === src &&
+    cached.kind === kind
+  ) {
+    return cached.hay;
+  }
+  const hay = `${title} ${tags ? tags.join(' ') : ''} ${wid} ${src} ${kind}`.toLowerCase();
+  itemSearchHayCache.set(it, { title, tagsLen, wid, src, kind, hay });
+  return hay;
+}
 function computeLibraryModel() {
-  const playable = store.items.filter((it) => it && it.kind !== 'application');
-  const hiddenSet = new Set(store.config.hiddenIds || []);
-  const favSet = new Set(store.config.favorites || []);
-  const kindSet = new Set(store.config.typeFilter?.length ? store.config.typeFilter : LIBRARY_KINDS);
-  const ratingSet = new Set(
-    store.config.contentRatingFilter?.length ? store.config.contentRatingFilter : CONTENT_RATINGS,
-  );
+  const itemsRef = store.items;
+  const hiddenRef = store.config.hiddenIds || null;
+  const favRef = store.config.favorites || null;
+  const typeRef = store.config.typeFilter || null;
+  const ratingRef = store.config.contentRatingFilter || null;
   const q = String(store.searchQuery || '').trim().toLowerCase();
+  const itemsLen = Array.isArray(itemsRef) ? itemsRef.length : 0;
+  const hiddenLen = Array.isArray(hiddenRef) ? hiddenRef.length : 0;
+  const favLen = Array.isArray(favRef) ? favRef.length : 0;
+  const typeLen = Array.isArray(typeRef) ? typeRef.length : 0;
+  const ratingLen = Array.isArray(ratingRef) ? ratingRef.length : 0;
+
+  if (
+    libraryModelCache &&
+    libraryModelCache.itemsRef === itemsRef &&
+    libraryModelCache.itemsLen === itemsLen &&
+    libraryModelCache.hiddenRef === hiddenRef &&
+    libraryModelCache.hiddenLen === hiddenLen &&
+    libraryModelCache.favRef === favRef &&
+    libraryModelCache.favLen === favLen &&
+    libraryModelCache.typeRef === typeRef &&
+    libraryModelCache.typeLen === typeLen &&
+    libraryModelCache.ratingRef === ratingRef &&
+    libraryModelCache.ratingLen === ratingLen &&
+    libraryModelCache.libScope === store.libScope &&
+    libraryModelCache.q === q
+  ) {
+    return libraryModelCache.model;
+  }
+
+  const playable = itemsRef.filter((it) => it && it.kind !== 'application');
+  const hiddenSet = new Set(hiddenRef || []);
+  const favSet = new Set(favRef || []);
+  const kindSet = new Set(typeLen ? typeRef : LIBRARY_KINDS);
+  const ratingSet = new Set(ratingLen ? ratingRef : CONTENT_RATINGS);
 
   const kindCounts = Object.fromEntries(LIBRARY_KINDS.map((k) => [k, 0]));
   const ratingCounts = Object.fromEntries(CONTENT_RATINGS.map((r) => [r, 0]));
@@ -10577,13 +10858,12 @@ function computeLibraryModel() {
     if (!ratingSet.has(r)) continue;
 
     if (q) {
-      const hay = `${it.title || ''} ${(it.tags || []).join(' ')} ${it.workshopId || ''} ${it.source || ''} ${it.kind || ''}`.toLowerCase();
-      if (!hay.includes(q)) continue;
+      if (!getItemSearchHaystack(it).includes(q)) continue;
     }
     visibleItems.push(it);
   }
 
-  return {
+  const model = {
     totalPlayable: playable.length,
     visibleItems,
     hiddenItems,
@@ -10598,6 +10878,22 @@ function computeLibraryModel() {
     kindSet,
     ratingSet,
   };
+  libraryModelCache = {
+    itemsRef,
+    itemsLen,
+    hiddenRef,
+    hiddenLen,
+    favRef,
+    favLen,
+    typeRef,
+    typeLen,
+    ratingRef,
+    ratingLen,
+    libScope: store.libScope,
+    q,
+    model,
+  };
+  return model;
 }
 function computeQuickQueueItems(limit = 4) {
   const hiddenSet = new Set(store.config.hiddenIds || []);
@@ -10708,7 +11004,7 @@ function updateStatusSignature() {
   ]);
 }
 
-return { detectInitialHostPolarity: detectInitialHostPolarity, loadOpenRegions: loadOpenRegions, saveOpenRegions: saveOpenRegions, registerHooks: registerHooks, curLocale: curLocale, tr: tr, trWithFallback: trWithFallback, tx: tx, esc: esc, formatBytes: formatBytes, sanitizeExternalReleaseUrl: sanitizeExternalReleaseUrl, formatUpdateTimestamp: formatUpdateTimestamp, stripHtml: stripHtml, withStaticPreviewParam: withStaticPreviewParam, isStudioViewportActive: isStudioViewportActive, getSidecarAuthToken: getSidecarAuthToken, apiFetch: apiFetch, apiJson: apiJson, getActiveId: getActiveId, getEffectiveConfig: getEffectiveConfig, getResolvedPolarity: getResolvedPolarity, hasPerWallpaperPin: hasPerWallpaperPin, isHostAttached: isHostAttached, resolvePreviewVideoUrl: resolvePreviewVideoUrl, getMasterToggleLabel: getMasterToggleLabel, getMasterToggleHint: getMasterToggleHint, isRegionOpen: isRegionOpen, setRegionOpen: setRegionOpen, setAllRegionsOpen: setAllRegionsOpen, hasAnyRegionOpen: hasAnyRegionOpen, mergeSurfaceTintsPatch: mergeSurfaceTintsPatch, mergeConfigPatches: mergeConfigPatches, buildConfigPatchForKey: buildConfigPatchForKey, setSaveStatus: setSaveStatus, applyLocalPatch: applyLocalPatch, queueConfigPatch: queueConfigPatch, flushConfigPatch: flushConfigPatch, flushConfigPatchKeepalive: flushConfigPatchKeepalive, ingestUpdateStatus: ingestUpdateStatus, ingestServerState: ingestServerState, showToast: showToast, setArmedConfirm: setArmedConfirm, startInspectorPick: startInspectorPick, cancelInspectorPick: cancelInspectorPick, normalizeWeProperties: normalizeWeProperties, evaluateWeCondition: evaluateWeCondition, computeLibraryModel: computeLibraryModel, computeQuickQueueItems: computeQuickQueueItems, externalStateSignature: externalStateSignature, updateStatusSignature: updateStatusSignature, MAX_UPLOAD_BYTES: MAX_UPLOAD_BYTES, CONFIG_THROTTLE_MS: CONFIG_THROTTLE_MS, API_TIMEOUT_MS: API_TIMEOUT_MS, VIRTUAL_SCROLL_THRESHOLD: VIRTUAL_SCROLL_THRESHOLD, OPEN_REGIONS_STORAGE_KEY: OPEN_REGIONS_STORAGE_KEY, REGION_UI_ORDER: REGION_UI_ORDER, REGION_RESET_EXTRA_KEYS: REGION_RESET_EXTRA_KEYS, EXTRA_COPY: EXTRA_COPY, store: store, hooks: hooks };
+return { detectInitialHostPolarity: detectInitialHostPolarity, loadOpenRegions: loadOpenRegions, saveOpenRegions: saveOpenRegions, registerHooks: registerHooks, curLocale: curLocale, tr: tr, trWithFallback: trWithFallback, tx: tx, esc: esc, formatBytes: formatBytes, sanitizeExternalReleaseUrl: sanitizeExternalReleaseUrl, formatUpdateTimestamp: formatUpdateTimestamp, stripHtml: stripHtml, withStaticPreviewParam: withStaticPreviewParam, isStudioDormantOrHidden: isStudioDormantOrHidden, isStudioViewportActive: isStudioViewportActive, getSidecarAuthToken: getSidecarAuthToken, apiFetch: apiFetch, apiJson: apiJson, getActiveId: getActiveId, getEffectiveConfig: getEffectiveConfig, getResolvedPolarity: getResolvedPolarity, hasPerWallpaperPin: hasPerWallpaperPin, isHostAttached: isHostAttached, resolvePreviewVideoUrl: resolvePreviewVideoUrl, getMasterToggleLabel: getMasterToggleLabel, getMasterToggleHint: getMasterToggleHint, isRegionOpen: isRegionOpen, setRegionOpen: setRegionOpen, setAllRegionsOpen: setAllRegionsOpen, hasAnyRegionOpen: hasAnyRegionOpen, mergeSurfaceTintsPatch: mergeSurfaceTintsPatch, mergeConfigPatches: mergeConfigPatches, buildConfigPatchForKey: buildConfigPatchForKey, setSaveStatus: setSaveStatus, applyLocalPatch: applyLocalPatch, queueConfigPatch: queueConfigPatch, flushConfigPatch: flushConfigPatch, flushConfigPatchKeepalive: flushConfigPatchKeepalive, ingestUpdateStatus: ingestUpdateStatus, ingestServerState: ingestServerState, showToast: showToast, setArmedConfirm: setArmedConfirm, startInspectorPick: startInspectorPick, cancelInspectorPick: cancelInspectorPick, normalizeWeProperties: normalizeWeProperties, evaluateWeCondition: evaluateWeCondition, computeLibraryModel: computeLibraryModel, computeQuickQueueItems: computeQuickQueueItems, externalStateSignature: externalStateSignature, updateStatusSignature: updateStatusSignature, MAX_UPLOAD_BYTES: MAX_UPLOAD_BYTES, CONFIG_THROTTLE_MS: CONFIG_THROTTLE_MS, API_TIMEOUT_MS: API_TIMEOUT_MS, VIRTUAL_SCROLL_THRESHOLD: VIRTUAL_SCROLL_THRESHOLD, OPEN_REGIONS_STORAGE_KEY: OPEN_REGIONS_STORAGE_KEY, REGION_UI_ORDER: REGION_UI_ORDER, REGION_RESET_EXTRA_KEYS: REGION_RESET_EXTRA_KEYS, EXTRA_COPY: EXTRA_COPY, store: store, hooks: hooks };
 })();
 
 const __prism_mod_5 = (function() {
@@ -10720,7 +11016,7 @@ const DEFAULT_REGION_ENTRY = __prism_mod_2.DEFAULT_REGION_ENTRY;
 const DEFAULT_CONFIG = __prism_mod_2.DEFAULT_CONFIG;
 const CJK_SAFE_FONT_PRESETS = __prism_mod_2.CJK_SAFE_FONT_PRESETS;
 const sanitizeConfig = __prism_mod_2.sanitizeConfig;
-const resolveSchemeTokens = __prism_mod_2.resolveSchemeTokens;
+const rawResolveSchemeTokens = __prism_mod_2.resolveSchemeTokens;
 const resolveRegionEffectiveStyle = __prism_mod_2.resolveRegionEffectiveStyle;
 const resolveComponentDefaultAlpha = __prism_mod_2.resolveComponentDefaultAlpha;
 const sanitizeFontFamily = __prism_mod_2.sanitizeFontFamily;
@@ -10735,6 +11031,7 @@ const curLocale = __prism_mod_3.curLocale;
 const tr = __prism_mod_3.tr;
 const esc = __prism_mod_3.esc;
 const withStaticPreviewParam = __prism_mod_3.withStaticPreviewParam;
+const isStudioDormantOrHidden = __prism_mod_3.isStudioDormantOrHidden;
 const isStudioViewportActive = __prism_mod_3.isStudioViewportActive;
 const getActiveId = __prism_mod_3.getActiveId;
 const getEffectiveConfig = __prism_mod_3.getEffectiveConfig;
@@ -10754,6 +11051,92 @@ const queueConfigPatch = __prism_mod_3.queueConfigPatch;
 
 const grainTileCache = { dataUrl: '' };
 const FROZEN_THUMB_LRU_LIMIT = 120;
+const SCHEME_TOKENS_CACHE_LIMIT = 24;
+const SIM_SURFACE_CACHE_LIMIT = 256;
+
+const schemeTokensCache = new Map();
+const simSurfaceCache = new Map();
+const elStyleVarCache = new WeakMap();
+const appliedRegionSurfCache = new WeakMap();
+
+function lruGet(cache, key) {
+  if (!cache.has(key)) return undefined;
+  const val = cache.get(key);
+  cache.delete(key);
+  cache.set(key, val);
+  return val;
+}
+
+function lruSet(cache, key, val, limit) {
+  if (cache.has(key)) cache.delete(key);
+  while (cache.size >= limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  cache.set(key, val);
+}
+
+function buildSchemeTokensKey(config, polarity) {
+  const c = config && typeof config === 'object' ? config : DEFAULT_CONFIG;
+  const tone = polarity === 'light' ? 'light' : 'dark';
+  const mode = c.accentMode || 'dynamic';
+  let extSig = '';
+  if (mode === 'dynamic' && c.extractedAccent) {
+    const ext = c.extractedAccent;
+    extSig = `${ext.darkHex || ''}|${ext.lightHex || ''}|${ext.tintRgb || ''}`;
+  } else if (mode === 'custom') {
+    extSig = c.customAccent || '';
+  }
+  return `${tone}|${c.colorScheme || 'prism-default'}|${mode}|${extSig}`;
+}
+function resolveSchemeTokens(config = DEFAULT_CONFIG, polarity = 'dark') {
+  const c = config && typeof config === 'object' ? config : DEFAULT_CONFIG;
+  const key = buildSchemeTokensKey(c, polarity);
+  const hit = lruGet(schemeTokensCache, key);
+  if (hit) return hit;
+  const resolved = rawResolveSchemeTokens(c, polarity);
+  lruSet(schemeTokensCache, key, resolved, SCHEME_TOKENS_CACHE_LIMIT);
+  return resolved;
+}
+
+function setCssVarIfChanged(el, prop, val) {
+  if (!el || !el.style) return false;
+  let map = elStyleVarCache.get(el);
+  if (!map) {
+    map = new Map();
+    elStyleVarCache.set(el, map);
+  } else if (map.size > 0 && el.style.length === 0) {
+    map.clear();
+  }
+  const next = val === null || val === undefined ? '' : String(val);
+  if (map.get(prop) === next) return false;
+  map.set(prop, next);
+  el.style.setProperty(prop, next);
+  return true;
+}
+
+function setAttrIfChanged(el, name, val) {
+  if (!el) return;
+  const next = String(val);
+  if (el.getAttribute(name) !== next) el.setAttribute(name, next);
+}
+
+function removeAttrIfPresent(el, name) {
+  if (el && el.hasAttribute(name)) el.removeAttribute(name);
+}
+
+function setDatasetIfChanged(el, key, val) {
+  if (!el || !el.dataset) return;
+  const next = String(val);
+  if (el.dataset[key] !== next) el.dataset[key] = next;
+}
+
+function setTextIfChanged(el, val) {
+  if (!el) return;
+  const next = String(val);
+  if (el.textContent !== next) el.textContent = next;
+}
 
 // ============================================================================
 // Color Math & Background Surface Contrast Floor
@@ -11065,10 +11448,46 @@ function resolveBorderWidths(borderStyle) {
   }
   return { top: '1px', right: '1px', bottom: '1px', left: '1px' };
 }
+
+function buildRegionEntrySig(comp, eff) {
+  const r = eff?.regions?.[comp];
+  const t = eff?.surfaceTints?.[comp];
+  const regSig = r
+    ? `${r.style ?? ''}|${r.glassEnabled ?? ''}|${r.blur ?? ''}|${r.saturation ?? ''}|${r.opacity ?? ''}|${r.tone ?? ''}|${r.tint ?? ''}|${r.borderOpacity ?? ''}|${r.elevation ?? ''}|${r.borderStyle ?? ''}|${r.radius ?? ''}|${r.fontFamily ?? ''}|${r.fontColor ?? ''}|${r.fontSize ?? ''}|${r.allowRawFontColor ? 1 : 0}`
+    : '';
+  const tintSig = t
+    ? `${t.style ?? ''}|${t.glassEnabled ?? ''}|${t.blur ?? ''}|${t.saturation ?? ''}|${t.opacity ?? ''}|${t.tone ?? ''}|${t.tint ?? ''}|${t.borderOpacity ?? ''}|${t.elevation ?? ''}`
+    : '';
+  let extra = '';
+  if (comp === 'sidebar') {
+    extra = `|${eff.sidebarOpacity ?? ''}|${eff.sidebarBlur ?? ''}|${eff.leftSidebarRadius ?? ''}|${eff.sidebarFontSize ?? ''}`;
+  } else if (comp === 'rightPane') {
+    extra = `|${eff.rightSidebarRadius ?? ''}`;
+  } else if (comp === 'codeBlock') {
+    extra = `|${eff.codeReadabilityMode ?? ''}`;
+  } else if (comp === 'popover') {
+    extra = `|${eff.floaterSolidBase === false ? 0 : 1}`;
+  } else if (comp === 'wco') {
+    extra = `|${eff.transparentWindowControls !== false ? 1 : 0}|tb:${buildRegionEntrySig('topbar', eff)}`;
+  }
+  return `${regSig}~${tintSig}${extra}`;
+}
+
+function buildGlobalSurfaceSig(eff) {
+  return `${eff.glassSurfaces === false ? 0 : 1}|${eff.glassOpacity ?? ''}|${eff.glassBlur ?? ''}|${eff.glassFidelity ?? ''}|${eff.chatGlassFidelity ?? ''}|${eff.wallTintMix ?? ''}|${eff.contrastFloor === false ? 0 : 1}|${eff.borders ?? ''}|${eff.shadows ? 1 : 0}|${eff.layoutMode ?? ''}|${eff.cornerStyle ?? ''}|${eff.globalFontFamily ?? ''}|${eff.globalFontColor ?? ''}|${eff.globalFontSize ?? ''}`;
+}
+
+function buildTokensSig(tok) {
+  return `${tok.schemeId || ''}|${tok.tone || ''}|${tok.accent || ''}|${tok.accentRgb || ''}|${tok.wallTintRgb || ''}|${tok.baseRgb || ''}|${tok.fg || ''}`;
+}
 function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null, isLight = null) {
   const polarity = isLight === null ? getResolvedPolarity(eff) : isLight ? 'light' : 'dark';
   const light = polarity === 'light';
   const tok = tokens || resolveSchemeTokens(eff, polarity);
+
+  const cacheKey = `${comp}|${polarity}|${buildTokensSig(tok)}|${buildGlobalSurfaceSig(eff)}|${buildRegionEntrySig(comp, eff)}`;
+  const cachedSurf = lruGet(simSurfaceCache, cacheKey);
+  if (cachedSurf) return cachedSurf;
 
   const entry = getRegionEntryMerged(comp, eff);
   const wcoAuto = comp === 'wco' && isWcoEntryAuto(entry);
@@ -11124,13 +11543,13 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
                 : baseRgb
               : comp === 'controls'
                 ? tint2Rgb
-                : comp === 'popover'
+                : comp === 'popover' || comp === 'usageMonitor'
                   ? popRgb
                   : tint1Rgb;
     const baseWallWeight =
       comp === 'popover'
         ? wallMix * 0.4
-        : comp === 'codeBlock'
+        : comp === 'codeBlock' || comp === 'usageMonitor'
           ? wallMix * 0.5
           : comp === 'composer' || comp === 'card' || comp === 'userBubble'
             ? wallMix
@@ -11207,7 +11626,8 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
     borderFactor = Math.min(1, borderFactor * 1.35 + 0.08);
   }
 
-  const shadowEnabled = comp === 'popover' ? Boolean(eff.shadows) : Boolean(isIslands && eff.shadows);
+  const shadowEnabled =
+    comp === 'popover' || comp === 'usageMonitor' ? Boolean(eff.shadows) : Boolean(isIslands && eff.shadows);
   const shadowFactor = computeShadowFactor(alpha, shadowEnabled, effectiveElevation);
 
   const specMult = effEdgeStyle === 'crystal' ? 1.45 : effEdgeStyle === 'tinted' ? 0.4 : effEdgeStyle === 'solid' ? 0 : 1;
@@ -11236,7 +11656,11 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
     shadowParts.push(`inset 0 1px 0 ${specular}`);
   }
   if (shadowFactor > 0.001) {
-    const dropAlpha = clampNum((comp === 'popover' ? (light ? 0.24 : 0.54) : light ? 0.12 : 0.38) * shadowFactor, 0, 0.88);
+    const dropAlpha = clampNum(
+      (comp === 'popover' || comp === 'usageMonitor' ? (light ? 0.24 : 0.54) : light ? 0.12 : 0.38) * shadowFactor,
+      0,
+      0.88,
+    );
     shadowParts.push(`0 6px 16px rgba(0, 0, 0, ${dropAlpha.toFixed(3)})`);
   }
   const shadowCss = shadowParts.length > 0 ? shadowParts.join(', ') : 'none';
@@ -11291,6 +11715,8 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
   } else if (comp === 'codeBlock') {
     const cbPx = eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 14 : 12;
     radiusCss = `${Math.max(3, Math.round(cbPx * 0.65))}px`;
+  } else if (comp === 'usageMonitor') {
+    radiusCss = `${eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 11 : 8}px`;
   } else if (comp === 'controls') {
     radiusCss = `${Math.max(3, baseR - 4)}px`;
   } else if (comp === 'card' || comp === 'composer' || comp === 'popover' || comp === 'assistantBubble') {
@@ -11311,7 +11737,7 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
 
   const rgba = `rgba(${finalRgb[0]}, ${finalRgb[1]}, ${finalRgb[2]}, ${alpha.toFixed(3)})`;
 
-  return {
+  const result = {
     rgb: finalRgb,
     preMixRgb,
     alpha,
@@ -11328,7 +11754,7 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
     borderCss: borderColor,
     borderShorthand,
     borderStyle: effectiveBorderStyle || null,
-    borderWidths,
+    borderWidths: Object.freeze(borderWidths),
     specular,
     sheen,
     shadowCss,
@@ -11342,6 +11768,8 @@ function resolveSimRegionSurface(comp, eff = getEffectiveConfig(), tokens = null
     isAuto: wcoAuto,
     entry,
   };
+  lruSet(simSurfaceCache, cacheKey, result, SIM_SURFACE_CACHE_LIMIT);
+  return result;
 }
 
 /**
@@ -11522,28 +11950,39 @@ const SIM_KEBAB_ALIASES = Object.freeze({
   userBubble: 'user-bubble',
   assistantBubble: 'assistant-bubble',
   codeBlock: 'code-block',
+  usageMonitor: 'usage-monitor',
 });
 
 function applyRegionVarsToTarget(targetEl, comp, surf) {
-  if (!targetEl || !targetEl.style) return;
+  if (!targetEl || !targetEl.style || !surf) return;
+  let compCache = appliedRegionSurfCache.get(targetEl);
+  if (!compCache) {
+    compCache = new Map();
+    appliedRegionSurfCache.set(targetEl, compCache);
+  } else if (targetEl.style.length === 0) {
+    compCache.clear();
+  }
+  if (compCache.get(comp) === surf) return;
+  compCache.set(comp, surf);
+
   const kebab = SIM_KEBAB_ALIASES[comp];
   const keys = kebab ? [comp, kebab] : [comp];
   for (const k of keys) {
-    targetEl.style.setProperty(`--sim-${k}-bg`, surf.rgba);
-    targetEl.style.setProperty(`--sim-${k}-backdrop`, surf.backdrop);
-    targetEl.style.setProperty(`--sim-${k}-border`, surf.borderShorthand);
-    targetEl.style.setProperty(`--sim-${k}-border-color`, surf.borderColor);
-    targetEl.style.setProperty(`--sim-${k}-bw-top`, surf.borderWidths.top);
-    targetEl.style.setProperty(`--sim-${k}-bw-right`, surf.borderWidths.right);
-    targetEl.style.setProperty(`--sim-${k}-bw-bottom`, surf.borderWidths.bottom);
-    targetEl.style.setProperty(`--sim-${k}-bw-left`, surf.borderWidths.left);
-    targetEl.style.setProperty(`--sim-${k}-shadow`, surf.shadowCss);
-    targetEl.style.setProperty(`--sim-${k}-specular`, surf.specular);
-    targetEl.style.setProperty(`--sim-${k}-sheen`, surf.sheen);
-    targetEl.style.setProperty(`--sim-${k}-radius`, surf.radiusCss);
-    targetEl.style.setProperty(`--sim-${k}-fg`, surf.fg);
-    targetEl.style.setProperty(`--sim-${k}-font-family`, surf.fontFamily || 'inherit');
-    targetEl.style.setProperty(`--sim-${k}-font-size`, surf.fontSize ? `${surf.fontSize}px` : '');
+    setCssVarIfChanged(targetEl, `--sim-${k}-bg`, surf.rgba);
+    setCssVarIfChanged(targetEl, `--sim-${k}-backdrop`, surf.backdrop);
+    setCssVarIfChanged(targetEl, `--sim-${k}-border`, surf.borderShorthand);
+    setCssVarIfChanged(targetEl, `--sim-${k}-border-color`, surf.borderColor);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-top`, surf.borderWidths.top);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-right`, surf.borderWidths.right);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-bottom`, surf.borderWidths.bottom);
+    setCssVarIfChanged(targetEl, `--sim-${k}-bw-left`, surf.borderWidths.left);
+    setCssVarIfChanged(targetEl, `--sim-${k}-shadow`, surf.shadowCss);
+    setCssVarIfChanged(targetEl, `--sim-${k}-specular`, surf.specular);
+    setCssVarIfChanged(targetEl, `--sim-${k}-sheen`, surf.sheen);
+    setCssVarIfChanged(targetEl, `--sim-${k}-radius`, surf.radiusCss);
+    setCssVarIfChanged(targetEl, `--sim-${k}-fg`, surf.fg);
+    setCssVarIfChanged(targetEl, `--sim-${k}-font-family`, surf.fontFamily || 'inherit');
+    setCssVarIfChanged(targetEl, `--sim-${k}-font-size`, surf.fontSize ? `${surf.fontSize}px` : '');
   }
 }
 
@@ -11609,10 +12048,10 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
   if (!stage || !hub) return;
 
   const skinEnabledStr = store.skinEnabled ? 'true' : 'false';
-  stage.dataset.skinEnabled = skinEnabledStr;
+  setDatasetIfChanged(stage, 'skinEnabled', skinEnabledStr);
   const disabledOverlay = stage.querySelector('.mini-disabled-overlay');
   if (disabledOverlay) {
-    disabledOverlay.setAttribute('aria-hidden', store.skinEnabled ? 'true' : 'false');
+    setAttrIfChanged(disabledOverlay, 'aria-hidden', store.skinEnabled ? 'true' : 'false');
   }
 
   const fitCss = eff.fit === 'center' ? 'none' : eff.fit;
@@ -11638,29 +12077,30 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
   else if (eff.filterPreset === 'brighten') extraFilter = ' brightness(118%)';
   else if (eff.filterPreset === 'contrast') extraFilter = ' contrast(125%)';
 
-  stage.style.setProperty('--sim-fit', fitCss);
-  stage.style.setProperty('--sim-pos', `${eff.layerPosX}% ${eff.layerPosY}%`);
-  stage.style.setProperty('--sim-media-opacity', String(eff.mediaOpacity));
-  stage.style.setProperty('--sim-media-blur', `${mediaBlurSimPx}px`);
-  stage.style.setProperty('--sim-media-blur-filter', mediaBlurSimPx > 0 ? `blur(${mediaBlurSimPx}px)` : 'none');
-  stage.style.setProperty('--sim-media-blur-display', mediaBlurSimPx > 0 ? 'block' : 'none');
-  stage.style.setProperty('--sim-media-brightness', `${eff.mediaBrightness}%`);
-  stage.style.setProperty('--sim-media-contrast', `${eff.mediaContrast}%`);
-  stage.style.setProperty('--sim-media-saturate', `${eff.mediaSaturate}%`);
-  stage.style.setProperty('--sim-scale-total', totalScale.toFixed(3));
-  stage.style.setProperty('--sim-flip', eff.flip ? '-1' : '1');
-  stage.style.setProperty('--sim-scrim-color', scrimCol);
-  stage.style.setProperty('--sim-scrim-opacity', scrimAlpha.toFixed(3));
-  stage.style.setProperty('--sim-vignette-bg', vigBg);
-  stage.style.setProperty('--sim-vignette-opacity', eff.vignette ? (isLight ? '0.36' : '0.44') : '0');
-  stage.style.setProperty('--sim-grain-alpha', String(eff.grainAlpha));
+  setCssVarIfChanged(stage, '--sim-fit', fitCss);
+  setCssVarIfChanged(stage, '--sim-pos', `${eff.layerPosX}% ${eff.layerPosY}%`);
+  setCssVarIfChanged(stage, '--sim-media-opacity', String(eff.mediaOpacity));
+  setCssVarIfChanged(stage, '--sim-media-blur', `${mediaBlurSimPx}px`);
+  setCssVarIfChanged(stage, '--sim-media-blur-filter', mediaBlurSimPx > 0 ? `blur(${mediaBlurSimPx}px)` : 'none');
+  setCssVarIfChanged(stage, '--sim-media-blur-display', mediaBlurSimPx > 0 ? 'block' : 'none');
+  setCssVarIfChanged(stage, '--sim-media-brightness', `${eff.mediaBrightness}%`);
+  setCssVarIfChanged(stage, '--sim-media-contrast', `${eff.mediaContrast}%`);
+  setCssVarIfChanged(stage, '--sim-media-saturate', `${eff.mediaSaturate}%`);
+  setCssVarIfChanged(stage, '--sim-scale-total', totalScale.toFixed(3));
+  setCssVarIfChanged(stage, '--sim-flip', eff.flip ? '-1' : '1');
+  setCssVarIfChanged(stage, '--sim-scrim-color', scrimCol);
+  setCssVarIfChanged(stage, '--sim-scrim-opacity', scrimAlpha.toFixed(3));
+  setCssVarIfChanged(stage, '--sim-vignette-bg', vigBg);
+  setCssVarIfChanged(stage, '--sim-vignette-opacity', eff.vignette ? (isLight ? '0.36' : '0.44') : '0');
+  setCssVarIfChanged(stage, '--sim-grain-alpha', String(eff.grainAlpha));
 
   const mediaEl = stage.querySelector('.mini-media-el');
   if (mediaEl) {
-    if (isZeroCopyOverlaySafe(eff)) {
-      mediaEl.style.filter = 'none';
-    } else {
-      mediaEl.style.filter = `brightness(var(--sim-media-brightness, 100%)) contrast(var(--sim-media-contrast, 100%)) saturate(var(--sim-media-saturate, 100%))${extraFilter}`;
+    const nextFilter = isZeroCopyOverlaySafe(eff)
+      ? 'none'
+      : `brightness(var(--sim-media-brightness, 100%)) contrast(var(--sim-media-contrast, 100%)) saturate(var(--sim-media-saturate, 100%))${extraFilter}`;
+    if (mediaEl.style.filter !== nextFilter) {
+      mediaEl.style.filter = nextFilter;
     }
     if (mediaEl.tagName === 'VIDEO') {
       if (Math.abs(mediaEl.playbackRate - (eff.playbackRate || 1)) > 0.02) {
@@ -11676,11 +12116,11 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
   }
 
   const isIslands = eff.layoutMode === 'islands';
-  hub.dataset.layout = eff.layoutMode;
-  hub.dataset.topbarStyle = eff.topbarStyle || 'pills';
-  hub.dataset.sidebarStyle = eff.sidebarListStyle || 'capsule';
-  hub.dataset.wcoTransparent = eff.transparentWindowControls !== false ? 'true' : 'false';
-  hub.dataset.assistantBlur = compSurfaces.assistantBubble.backdrop !== 'none' ? 'true' : 'false';
+  setDatasetIfChanged(hub, 'layout', eff.layoutMode);
+  setDatasetIfChanged(hub, 'topbarStyle', eff.topbarStyle || 'pills');
+  setDatasetIfChanged(hub, 'sidebarStyle', eff.sidebarListStyle || 'capsule');
+  setDatasetIfChanged(hub, 'wcoTransparent', eff.transparentWindowControls !== false ? 'true' : 'false');
+  setDatasetIfChanged(hub, 'assistantBlur', compSurfaces.assistantBubble.backdrop !== 'none' ? 'true' : 'false');
 
   const baseR = eff.cornerStyle === 'sharp' ? 4 : eff.cornerStyle === 'soft' ? 12 : 8;
   const blurPx = compSurfaces.workspace.blurPx;
@@ -11700,64 +12140,71 @@ function applyStageAndHubOpticalVars(stage, hub, eff, tokens, isLight, compSurfa
       if (!rid || !compSurfaces[rid]) return;
       const bStyle = compSurfaces[rid].borderStyle;
       if (bStyle === 'bottom' || bStyle === 'none') {
-        el.setAttribute('data-border-style', bStyle);
+        setAttrIfChanged(el, 'data-border-style', bStyle);
       } else {
-        el.removeAttribute('data-border-style');
+        removeAttrIfPresent(el, 'data-border-style');
       }
-      el.setAttribute('data-glass-style', compSurfaces[rid].effStyle || 'none');
+      setAttrIfChanged(el, 'data-glass-style', compSurfaces[rid].effStyle || 'none');
     });
   }
 
-  hub.style.setProperty('--sim-pad', isIslands ? `${Math.max(2, Math.round(eff.workspacePad * 0.75))}px` : '0px');
-  hub.style.setProperty('--sim-gap', isIslands ? `${Math.max(0, Math.round(eff.islandGap * 0.75))}px` : '0px');
-  hub.style.setProperty('--sim-r-island', compSurfaces.workspace.radiusCss);
-  hub.style.setProperty('--sim-r-topbar', compSurfaces.topbar.radiusCss);
-  hub.style.setProperty('--sim-r-wco', compSurfaces.wco.radiusCss);
-  hub.style.setProperty('--sim-r-left', compSurfaces.sidebar.radiusCss);
-  hub.style.setProperty('--sim-r-right', compSurfaces.rightPane.radiusCss);
-  hub.style.setProperty('--sim-r-card', compSurfaces.card.radiusCss);
-  hub.style.setProperty('--sim-r-user-bubble', compSurfaces.userBubble.radiusCss);
-  hub.style.setProperty('--sim-r-assistant-bubble', compSurfaces.assistantBubble.radiusCss);
-  hub.style.setProperty('--sim-r-code-block', compSurfaces.codeBlock.radiusCss);
-  hub.style.setProperty('--sim-r-controls', compSurfaces.controls.radiusCss);
-  hub.style.setProperty('--sim-r-composer', compSurfaces.composer.radiusCss);
-  hub.style.setProperty('--sim-r-popover', compSurfaces.popover.radiusCss);
+  setCssVarIfChanged(hub, '--sim-pad', isIslands ? `${Math.max(2, Math.round(eff.workspacePad * 0.75))}px` : '0px');
+  setCssVarIfChanged(hub, '--sim-gap', isIslands ? `${Math.max(0, Math.round(eff.islandGap * 0.75))}px` : '0px');
+  setCssVarIfChanged(hub, '--sim-r-island', compSurfaces.workspace.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-topbar', compSurfaces.topbar.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-wco', compSurfaces.wco.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-left', compSurfaces.sidebar.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-right', compSurfaces.rightPane.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-card', compSurfaces.card.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-user-bubble', compSurfaces.userBubble.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-assistant-bubble', compSurfaces.assistantBubble.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-code-block', compSurfaces.codeBlock.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-controls', compSurfaces.controls.radiusCss);
+  const umSurf = compSurfaces.usageMonitor || resolveSimRegionSurface('usageMonitor', eff, tokens, isLight);
+  if (!compSurfaces.usageMonitor) {
+    applyRegionVarsToTarget(hub, 'usageMonitor', umSurf);
+  }
+  setCssVarIfChanged(hub, '--sim-r-composer', compSurfaces.composer.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-popover', compSurfaces.popover.radiusCss);
+  setCssVarIfChanged(hub, '--sim-r-usage-monitor', umSurf.radiusCss);
 
-  // Explicit surface & backdrop variables (all 12 regions + auxiliary simulation vars)
-  hub.style.setProperty('--sim-topbar-bg', compSurfaces.topbar.rgba);
-  hub.style.setProperty('--sim-wco-bg', compSurfaces.wco.rgba);
-  hub.style.setProperty('--sim-sidebar-bg', compSurfaces.sidebar.rgba);
-  hub.style.setProperty('--sim-chat-bg', compSurfaces.workspace.rgba);
-  hub.style.setProperty('--sim-right-pane-bg', compSurfaces.rightPane.rgba);
-  hub.style.setProperty('--sim-composer-bg', compSurfaces.composer.rgba);
-  hub.style.setProperty('--sim-card-bg', compSurfaces.card.rgba);
-  hub.style.setProperty('--sim-popover-bg', compSurfaces.popover.rgba);
-  hub.style.setProperty('--sim-turn-card-bg', auxVars.turnCardBg);
-  hub.style.setProperty('--sim-control-active-bg', auxVars.controlActiveBg);
-  hub.style.setProperty('--sim-control-hover-bg', auxVars.controlHoverBg);
-  hub.style.setProperty('--sim-selected-bg', auxVars.selectedBg);
-  hub.style.setProperty('--sim-scroll-thumb', auxVars.scrollThumb);
+  // Explicit surface & backdrop variables (all 13 regions + auxiliary simulation vars)
+  setCssVarIfChanged(hub, '--sim-topbar-bg', compSurfaces.topbar.rgba);
+  setCssVarIfChanged(hub, '--sim-wco-bg', compSurfaces.wco.rgba);
+  setCssVarIfChanged(hub, '--sim-sidebar-bg', compSurfaces.sidebar.rgba);
+  setCssVarIfChanged(hub, '--sim-chat-bg', compSurfaces.workspace.rgba);
+  setCssVarIfChanged(hub, '--sim-right-pane-bg', compSurfaces.rightPane.rgba);
+  setCssVarIfChanged(hub, '--sim-composer-bg', compSurfaces.composer.rgba);
+  setCssVarIfChanged(hub, '--sim-card-bg', compSurfaces.card.rgba);
+  setCssVarIfChanged(hub, '--sim-popover-bg', compSurfaces.popover.rgba);
+  setCssVarIfChanged(hub, '--sim-usage-monitor-bg', umSurf.rgba);
+  setCssVarIfChanged(hub, '--sim-turn-card-bg', auxVars.turnCardBg);
+  setCssVarIfChanged(hub, '--sim-control-active-bg', auxVars.controlActiveBg);
+  setCssVarIfChanged(hub, '--sim-control-hover-bg', auxVars.controlHoverBg);
+  setCssVarIfChanged(hub, '--sim-selected-bg', auxVars.selectedBg);
+  setCssVarIfChanged(hub, '--sim-scroll-thumb', auxVars.scrollThumb);
 
-  hub.style.setProperty('--sim-topbar-backdrop', compSurfaces.topbar.backdrop);
-  hub.style.setProperty('--sim-wco-backdrop', compSurfaces.wco.backdrop);
-  hub.style.setProperty('--sim-sidebar-backdrop', compSurfaces.sidebar.backdrop);
-  hub.style.setProperty('--sim-chat-backdrop', compSurfaces.workspace.backdrop);
-  hub.style.setProperty('--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
-  hub.style.setProperty('--sim-composer-backdrop', compSurfaces.composer.backdrop);
-  hub.style.setProperty('--sim-card-backdrop', compSurfaces.card.backdrop);
-  hub.style.setProperty('--sim-popover-backdrop', compSurfaces.popover.backdrop);
-  hub.style.setProperty('--sim-code-backdrop', codeBackdrop);
+  setCssVarIfChanged(hub, '--sim-topbar-backdrop', compSurfaces.topbar.backdrop);
+  setCssVarIfChanged(hub, '--sim-wco-backdrop', compSurfaces.wco.backdrop);
+  setCssVarIfChanged(hub, '--sim-sidebar-backdrop', compSurfaces.sidebar.backdrop);
+  setCssVarIfChanged(hub, '--sim-chat-backdrop', compSurfaces.workspace.backdrop);
+  setCssVarIfChanged(hub, '--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
+  setCssVarIfChanged(hub, '--sim-composer-backdrop', compSurfaces.composer.backdrop);
+  setCssVarIfChanged(hub, '--sim-card-backdrop', compSurfaces.card.backdrop);
+  setCssVarIfChanged(hub, '--sim-popover-backdrop', compSurfaces.popover.backdrop);
+  setCssVarIfChanged(hub, '--sim-usage-monitor-backdrop', umSurf.backdrop);
+  setCssVarIfChanged(hub, '--sim-code-backdrop', codeBackdrop);
 
-  hub.style.setProperty('--sim-wco-symbol', compSurfaces.wco.fg);
-  hub.style.setProperty('--sim-sidebar-blur', `${sbBlurPx}px`);
-  hub.style.setProperty('--sim-editor-bg', editorBg);
-  hub.style.setProperty('--sim-code-blur', codeBackdrop);
-  hub.style.setProperty('--sim-blur', `${blurPx}px`);
-  hub.style.setProperty('--sim-blur-lg', `${compBlurPx}px`);
-  hub.style.setProperty('--sim-border', compSurfaces.workspace.borderShorthand);
-  hub.style.setProperty('--sim-shadow', compSurfaces.workspace.shadowCss);
-  hub.style.setProperty('--sim-caret', eff.caretColor || tokens.accent);
-  hub.style.setProperty('--sim-r-base', `${baseR}px`);
+  setCssVarIfChanged(hub, '--sim-wco-symbol', compSurfaces.wco.fg);
+  setCssVarIfChanged(hub, '--sim-sidebar-blur', `${sbBlurPx}px`);
+  setCssVarIfChanged(hub, '--sim-editor-bg', editorBg);
+  setCssVarIfChanged(hub, '--sim-code-blur', codeBackdrop);
+  setCssVarIfChanged(hub, '--sim-blur', `${blurPx}px`);
+  setCssVarIfChanged(hub, '--sim-blur-lg', `${compBlurPx}px`);
+  setCssVarIfChanged(hub, '--sim-border', compSurfaces.workspace.borderShorthand);
+  setCssVarIfChanged(hub, '--sim-shadow', compSurfaces.workspace.shadowCss);
+  setCssVarIfChanged(hub, '--sim-caret', eff.caretColor || tokens.accent);
+  setCssVarIfChanged(hub, '--sim-r-base', `${baseR}px`);
 }
 function syncOpticalCssVars() {
   if (typeof document === 'undefined' || !document.documentElement) return;
@@ -11767,44 +12214,53 @@ function syncOpticalCssVars() {
   const tokens = resolveSchemeTokens(eff, polarity);
   const root = document.documentElement;
 
-  if (!store.runtime.isDormant) {
+  if (!isStudioDormantOrHidden()) {
     ensureStaticGrainTile();
   }
 
-  root.dataset.prismTheme = polarity;
-  root.dataset.prismScheme = eff.colorScheme;
-  root.dataset.prismCorners = eff.cornerStyle;
-  root.dataset.skinEnabled = store.skinEnabled ? 'true' : 'false';
-  root.lang = curLocale() === 'en' ? 'en' : 'zh-CN';
+  setDatasetIfChanged(root, 'prismTheme', polarity);
+  setDatasetIfChanged(root, 'prismScheme', eff.colorScheme);
+  setDatasetIfChanged(root, 'prismCorners', eff.cornerStyle);
+  setDatasetIfChanged(root, 'skinEnabled', store.skinEnabled ? 'true' : 'false');
+  const nextLang = curLocale() === 'en' ? 'en' : 'zh-CN';
+  if (root.lang !== nextLang) root.lang = nextLang;
 
-  root.style.setProperty('--prism-accent', tokens.accent);
-  root.style.setProperty('--prism-accent-rgb', tokens.accentRgb);
-  root.style.setProperty('--prism-accent-fg', tokens.accentFg);
-  root.style.setProperty('--prism-wall-tint-rgb', tokens.wallTintRgb);
-  root.style.setProperty('--prism-wall-tint-mix', `${Math.round((eff.wallTintMix || 0) * 1000) / 10}%`);
+  setCssVarIfChanged(root, '--prism-accent', tokens.accent);
+  setCssVarIfChanged(root, '--prism-accent-rgb', tokens.accentRgb);
+  setCssVarIfChanged(root, '--prism-accent-fg', tokens.accentFg);
+  setCssVarIfChanged(root, '--prism-wall-tint-rgb', tokens.wallTintRgb);
+  setCssVarIfChanged(root, '--prism-wall-tint-mix', `${Math.round((eff.wallTintMix || 0) * 1000) / 10}%`);
 
-  // Resolve all 12 region surfaces once so swatches, 21:9 preview & visual editor stay 1:1 live
+  // Resolve all 13 region surfaces once so swatches, 21:9 preview & visual editor stay 1:1 live
   const compSurfaces = {};
   for (const comp of REGION_IDS) {
     compSurfaces[comp] = resolveSimRegionSurface(comp, eff, tokens, isLight);
     applyRegionVarsToTarget(root, comp, compSurfaces[comp]);
   }
+  const umRootSurf = compSurfaces.usageMonitor || resolveSimRegionSurface('usageMonitor', eff, tokens, isLight);
+  if (!compSurfaces.usageMonitor) {
+    compSurfaces.usageMonitor = umRootSurf;
+    applyRegionVarsToTarget(root, 'usageMonitor', umRootSurf);
+  }
   const auxVars = computeAuxSimVars(eff, tokens, isLight, compSurfaces);
-  root.style.setProperty('--sim-chat-bg', compSurfaces.workspace.rgba);
-  root.style.setProperty('--sim-chat-backdrop', compSurfaces.workspace.backdrop);
-  root.style.setProperty('--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
-  root.style.setProperty('--sim-wco-symbol', compSurfaces.wco.fg);
-  root.style.setProperty('--sim-editor-bg', compSurfaces.codeBlock.rgba);
-  root.style.setProperty('--sim-code-backdrop', compSurfaces.codeBlock.backdrop);
-  root.style.setProperty('--sim-turn-card-bg', auxVars.turnCardBg);
-  root.style.setProperty('--sim-control-active-bg', auxVars.controlActiveBg);
-  root.style.setProperty('--sim-control-hover-bg', auxVars.controlHoverBg);
-  root.style.setProperty('--sim-selected-bg', auxVars.selectedBg);
-  root.style.setProperty('--sim-scroll-thumb', auxVars.scrollThumb);
+  setCssVarIfChanged(root, '--sim-chat-bg', compSurfaces.workspace.rgba);
+  setCssVarIfChanged(root, '--sim-chat-backdrop', compSurfaces.workspace.backdrop);
+  setCssVarIfChanged(root, '--sim-right-pane-backdrop', compSurfaces.rightPane.backdrop);
+  setCssVarIfChanged(root, '--sim-r-usage-monitor', umRootSurf.radiusCss);
+  setCssVarIfChanged(root, '--sim-usage-monitor-bg', umRootSurf.rgba);
+  setCssVarIfChanged(root, '--sim-usage-monitor-backdrop', umRootSurf.backdrop);
+  setCssVarIfChanged(root, '--sim-wco-symbol', compSurfaces.wco.fg);
+  setCssVarIfChanged(root, '--sim-editor-bg', compSurfaces.codeBlock.rgba);
+  setCssVarIfChanged(root, '--sim-code-backdrop', compSurfaces.codeBlock.backdrop);
+  setCssVarIfChanged(root, '--sim-turn-card-bg', auxVars.turnCardBg);
+  setCssVarIfChanged(root, '--sim-control-active-bg', auxVars.controlActiveBg);
+  setCssVarIfChanged(root, '--sim-control-hover-bg', auxVars.controlHoverBg);
+  setCssVarIfChanged(root, '--sim-selected-bg', auxVars.selectedBg);
+  setCssVarIfChanged(root, '--sim-scroll-thumb', auxVars.scrollThumb);
 
   const skinEnabledStr = store.skinEnabled ? 'true' : 'false';
   document.querySelectorAll('.prism-preview-card').forEach((card) => {
-    card.dataset.skinEnabled = skinEnabledStr;
+    setDatasetIfChanged(card, 'skinEnabled', skinEnabledStr);
   });
 
   // Sync primary 21:9 mini preview
@@ -11831,7 +12287,7 @@ function syncOpticalCssVars() {
       for (const comp of REGION_IDS) {
         cSurfaces[comp] = resolveSimRegionSurface(comp, eff, cTokens, cIsLight);
       }
-      canvasStage.dataset.prismTheme = canvasPolarity;
+      setDatasetIfChanged(canvasStage, 'prismTheme', canvasPolarity);
       applyStageAndHubOpticalVars(canvasStage, canvasHub, eff, cTokens, cIsLight, cSurfaces);
     }
   }
@@ -11841,18 +12297,21 @@ function syncOpticalCssVars() {
   const hudAccent = document.getElementById('mini-hud-accent');
   const hudLiveBtn = document.getElementById('mini-hud-live-btn');
   if (hudLayout) {
-    hudLayout.textContent = !store.skinEnabled
-      ? tr('preview.disabledBadge')
-      : isIslands
-        ? `ISLANDS · ${eff.islandGap}px`
-        : 'FLUSH';
+    setTextIfChanged(
+      hudLayout,
+      !store.skinEnabled
+        ? tr('preview.disabledBadge')
+        : isIslands
+          ? `ISLANDS · ${eff.islandGap}px`
+          : 'FLUSH',
+    );
   }
   if (hudAccent) {
-    hudAccent.textContent = `${eff.colorScheme.toUpperCase()} · ${tokens.accent.toUpperCase()}`;
+    setTextIfChanged(hudAccent, `${eff.colorScheme.toUpperCase()} · ${tokens.accent.toUpperCase()}`);
   }
   if (hudLiveBtn) {
-    hudLiveBtn.dataset.live = eff.previewLiveMedia ? 'true' : 'false';
-    hudLiveBtn.textContent = eff.previewLiveMedia ? tr('preview.liveOn') : tr('preview.liveOff');
+    setDatasetIfChanged(hudLiveBtn, 'live', eff.previewLiveMedia ? 'true' : 'false');
+    setTextIfChanged(hudLiveBtn, eff.previewLiveMedia ? tr('preview.liveOn') : tr('preview.liveOff'));
   }
 }
 
@@ -12088,7 +12547,7 @@ function syncMiniPreviewMedia() {
         if (urls.length > 1) {
           const sec = Math.max(4, eff.pictureSlideSeconds || intervalSec || 12);
           store.runtime.slideshowTimer = setInterval(() => {
-            if (!shouldPlayStudioPreviewVideo()) return;
+            if (isStudioDormantOrHidden() || !shouldPlayStudioPreviewVideo()) return;
             idx = (idx + 1) % urls.length;
             img.src = urls[idx];
           }, sec * 1000);
@@ -12220,7 +12679,7 @@ function applyExtractedAccentResult(extracted, persistToServer = true) {
   }
 }
 function maybeExtractWallpaperAccent(item) {
-  if (!item || !item.id) return;
+  if (!item || !item.id || isStudioDormantOrHidden()) return;
   const rt = store.runtime;
   if (rt.accentExtractTimer) {
     clearTimeout(rt.accentExtractTimer);
@@ -12241,7 +12700,7 @@ function maybeExtractWallpaperAccent(item) {
   // Debounce canvas extraction during rapid wallpaper switching so clicking 10 wallpapers fires at most 1 sample + save.
   rt.accentExtractTimer = setTimeout(() => {
     rt.accentExtractTimer = null;
-    if (getActiveId() !== targetId) return;
+    if (isStudioDormantOrHidden() || getActiveId() !== targetId) return;
     const rawUrl = item.thumbUrl || (item.kind === 'image' ? item.mediaUrl : '');
     const srcUrl = toStaticThumbUrl(rawUrl);
     if (!srcUrl) {
@@ -12288,7 +12747,7 @@ function maybeExtractWallpaperAccent(item) {
   }, 260);
 }
 
-return { clampNum: clampNum, parseRgbTriplet: parseRgbTriplet, mixRgbArr: mixRgbArr, rgbToHsl: rgbToHsl, hslToRgb: hslToRgb, rgbToHex: rgbToHex, weColorToHex: weColorToHex, hexToWeColor: hexToWeColor, enforceContrastFloorRgb: enforceContrastFloorRgb, computeBorderFactor: computeBorderFactor, computeShadowFactor: computeShadowFactor, buildSimBackdrop: buildSimBackdrop, resolveSimRegionSurface: resolveSimRegionSurface, evaluateRegionFgContrast: evaluateRegionFgContrast, ensureStaticGrainTile: ensureStaticGrainTile, isZeroCopyOverlaySafe: isZeroCopyOverlaySafe, toStaticThumbUrl: toStaticThumbUrl, freezeAnimatedThumbToDataUrl: freezeAnimatedThumbToDataUrl, shouldPlayStudioPreviewVideo: shouldPlayStudioPreviewVideo, syncOpticalCssVars: syncOpticalCssVars, releaseExistingPreviewVideo: releaseExistingPreviewVideo, syncMiniPreviewMedia: syncMiniPreviewMedia, computeHistogramAccentFromImageData: computeHistogramAccentFromImageData, renderExtractedSwatchesHtml: renderExtractedSwatchesHtml, syncExtractedSwatchesInDom: syncExtractedSwatchesInDom, applyExtractedAccentResult: applyExtractedAccentResult, maybeExtractWallpaperAccent: maybeExtractWallpaperAccent, relLumRgb: relLumRgb, contrastRatioRgb: contrastRatioRgb, enforceFgContrastRgb: enforceFgContrastRgb, resolveRegionFgColor: resolveRegionFgColor, sanitizeFontFamily: sanitizeFontFamily, CJK_SAFE_FONT_PRESETS: CJK_SAFE_FONT_PRESETS };
+return { resolveSchemeTokens: resolveSchemeTokens, clampNum: clampNum, parseRgbTriplet: parseRgbTriplet, mixRgbArr: mixRgbArr, rgbToHsl: rgbToHsl, hslToRgb: hslToRgb, rgbToHex: rgbToHex, weColorToHex: weColorToHex, hexToWeColor: hexToWeColor, enforceContrastFloorRgb: enforceContrastFloorRgb, computeBorderFactor: computeBorderFactor, computeShadowFactor: computeShadowFactor, buildSimBackdrop: buildSimBackdrop, resolveSimRegionSurface: resolveSimRegionSurface, evaluateRegionFgContrast: evaluateRegionFgContrast, ensureStaticGrainTile: ensureStaticGrainTile, isZeroCopyOverlaySafe: isZeroCopyOverlaySafe, toStaticThumbUrl: toStaticThumbUrl, freezeAnimatedThumbToDataUrl: freezeAnimatedThumbToDataUrl, shouldPlayStudioPreviewVideo: shouldPlayStudioPreviewVideo, syncOpticalCssVars: syncOpticalCssVars, releaseExistingPreviewVideo: releaseExistingPreviewVideo, syncMiniPreviewMedia: syncMiniPreviewMedia, computeHistogramAccentFromImageData: computeHistogramAccentFromImageData, renderExtractedSwatchesHtml: renderExtractedSwatchesHtml, syncExtractedSwatchesInDom: syncExtractedSwatchesInDom, applyExtractedAccentResult: applyExtractedAccentResult, maybeExtractWallpaperAccent: maybeExtractWallpaperAccent, relLumRgb: relLumRgb, contrastRatioRgb: contrastRatioRgb, enforceFgContrastRgb: enforceFgContrastRgb, resolveRegionFgColor: resolveRegionFgColor, sanitizeFontFamily: sanitizeFontFamily, CJK_SAFE_FONT_PRESETS: CJK_SAFE_FONT_PRESETS };
 })();
 
 const __prism_mod_6 = (function() {
@@ -12858,12 +13317,16 @@ function syncRegionStyleControlsInDom(rid, eff = getEffectiveConfig()) {
     .querySelectorAll(`[data-action="set-region-prop"][data-region="${rid}"][data-prop="style"]`)
     .forEach((btn) => {
       if (btn instanceof HTMLElement) {
-        btn.classList.toggle('is-active', (btn.dataset.val || 'auto') === curStyle);
+        const shouldBeActive = (btn.dataset.val || 'auto') === curStyle;
+        if (btn.classList.contains('is-active') !== shouldBeActive) {
+          btn.classList.toggle('is-active', shouldBeActive);
+        }
       }
     });
   document.querySelectorAll(`[data-optical-sat-wrap="${rid}"]`).forEach((wrap) => {
     if (wrap instanceof HTMLElement) {
-      wrap.dataset.blurActive = blurActive ? 'true' : 'false';
+      const next = blurActive ? 'true' : 'false';
+      if (wrap.dataset.blurActive !== next) wrap.dataset.blurActive = next;
     }
   });
 }
@@ -13352,8 +13815,13 @@ function syncPairedSlidersInDom(sliderKey, rawVal, sourceInput = null) {
       if (!(el instanceof HTMLInputElement) || el === sourceInput) return;
       if (el.dataset.inlineVol === 'true') {
         const volUi = Math.round(rawVal * 100);
-        el.value = String(volUi);
-        el.style.setProperty('--prism-pct', `${volUi}%`);
+        const volStr = String(volUi);
+        const pctStr = `${volUi}%`;
+        if (el.value !== volStr) el.value = volStr;
+        if (el.dataset.prismPct !== pctStr) {
+          el.dataset.prismPct = pctStr;
+          el.style.setProperty('--prism-pct', pctStr);
+        }
         return;
       }
       const row = el.closest('.prism-slider-row');
@@ -13365,15 +13833,22 @@ function syncPairedSlidersInDom(sliderKey, rawVal, sourceInput = null) {
       const max = Number(el.max);
       const uiVal = rawVal * scale;
       const pct = max > min ? Math.max(0, Math.min(100, ((uiVal - min) / (max - min)) * 100)) : 0;
-      el.value = String(uiVal);
-      el.style.setProperty('--prism-pct', `${pct.toFixed(1)}%`);
+      const uiValStr = String(uiVal);
+      const pctStr = `${pct.toFixed(1)}%`;
+      if (el.value !== uiValStr) el.value = uiValStr;
+      if (el.dataset.prismPct !== pctStr) {
+        el.dataset.prismPct = pctStr;
+        el.style.setProperty('--prism-pct', pctStr);
+      }
       if (row instanceof HTMLElement) {
         const valSpan = row.querySelector('.prism-slider-val');
-        if (valSpan) {
-          valSpan.textContent = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+        const nextValTxt = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+        if (valSpan && valSpan.textContent !== nextValTxt) {
+          valSpan.textContent = nextValTxt;
         }
-        row.dataset.dirty =
+        const nextDirty =
           row.dataset.nullable === 'true' ? 'true' : Math.abs(rawVal - defRaw) > 0.001 ? 'true' : 'false';
+        if (row.dataset.dirty !== nextDirty) row.dataset.dirty = nextDirty;
       }
     });
   }
@@ -13400,46 +13875,61 @@ function syncNullableFollowersInDom(fallbackKey, fallbackRawVal) {
       const fMax = Number(fInput.max);
       const fUiVal = Math.max(fMin, Math.min(fMax, targetRaw * fScale));
       const { pct: fPct, display: rawDisp } = sliderMeta(fUiVal, fMin, fMax, fDecimals, fSuffix);
-      fInput.value = String(fUiVal);
-      fInput.style.setProperty('--prism-pct', `${fPct}%`);
+      const fUiStr = String(fUiVal);
+      const fPctStr = `${fPct}%`;
+      if (fInput.value !== fUiStr) fInput.value = fUiStr;
+      if (fInput.dataset.prismPct !== fPctStr) {
+        fInput.dataset.prismPct = fPctStr;
+        fInput.style.setProperty('--prism-pct', fPctStr);
+      }
       const fValSpan = fRow.querySelector('.prism-slider-val');
       if (fValSpan) {
-        fValSpan.textContent = tr('glass.followMainFmt', { val: rawDisp });
+        const nextFollow = tr('glass.followMainFmt', { val: rawDisp });
+        if (fValSpan.textContent !== nextFollow) fValSpan.textContent = nextFollow;
       }
     });
 }
-function syncRegionBadgesInDom(eff = getEffectiveConfig()) {
+function syncRegionBadgesInDom(eff = getEffectiveConfig(), targetRegions = null) {
   if (typeof document === 'undefined') return;
-  const allRegionKeys = [...new Set([...REGION_UI_ORDER, ...REGION_IDS])];
+  const allRegionKeys =
+    Array.isArray(targetRegions) && targetRegions.length > 0
+      ? targetRegions
+      : [...new Set([...REGION_UI_ORDER, ...REGION_IDS])];
   const cardCount = countRegionCustomProps('card', eff);
   for (const id of allRegionKeys) {
     const cnt = countRegionCustomProps(id, eff);
     document.querySelectorAll(`[data-region-badge="${id}"]`).forEach((badge) => {
       const isAccSummary = id === 'workspace' && Boolean(badge.closest('.prism-region-group > summary'));
       const badgeCount = isAccSummary ? cnt + cardCount : cnt;
-      badge.textContent = badgeCount > 0 ? tr('region.customCount', { n: badgeCount }) : tr('region.followGlobal');
-      badge.classList.toggle('is-custom', badgeCount > 0);
+      const nextText = badgeCount > 0 ? tr('region.customCount', { n: badgeCount }) : tr('region.followGlobal');
+      if (badge.textContent !== nextText) badge.textContent = nextText;
+      const isCustom = badgeCount > 0;
+      if (badge.classList.contains('is-custom') !== isCustom) badge.classList.toggle('is-custom', isCustom);
     });
     if (id !== 'global') {
       const styleInfo = formatRegionStyleBadge(id, eff);
       document.querySelectorAll(`[data-region-style-chip="${id}"]`).forEach((chip) => {
-        chip.textContent = styleInfo.text;
-        chip.dataset.styleKind = styleInfo.kind;
+        if (chip.textContent !== styleInfo.text) chip.textContent = styleInfo.text;
+        if (chip.dataset.styleKind !== styleInfo.kind) chip.dataset.styleKind = styleInfo.kind;
       });
       document.querySelectorAll(`[data-region-tree-style="${id}"]`).forEach((tag) => {
-        tag.textContent = styleInfo.text;
-        tag.dataset.styleKind = styleInfo.kind;
+        if (tag.textContent !== styleInfo.text) tag.textContent = styleInfo.text;
+        if (tag.dataset.styleKind !== styleInfo.kind) tag.dataset.styleKind = styleInfo.kind;
       });
     }
     document.querySelectorAll(`[data-region-tree-count="${id}"]`).forEach((node) => {
-      node.textContent = cnt > 0 ? String(cnt) : 'Auto';
-      node.classList.toggle('is-custom', cnt > 0);
+      const nextCnt = cnt > 0 ? String(cnt) : 'Auto';
+      if (node.textContent !== nextCnt) node.textContent = nextCnt;
+      const isCustom = cnt > 0;
+      if (node.classList.contains('is-custom') !== isCustom) node.classList.toggle('is-custom', isCustom);
     });
   }
   const totalCustom = countTotalCustomizedRegions(eff, REGION_UI_ORDER);
+  const totalText = totalCustom > 0 ? tr('region.customCount', { n: totalCustom }) : tr('glass.comp.allAuto');
+  const totalIsCustom = totalCustom > 0;
   document.querySelectorAll('[data-total-custom-badge="true"]').forEach((node) => {
-    node.textContent = totalCustom > 0 ? tr('region.customCount', { n: totalCustom }) : tr('glass.comp.allAuto');
-    node.classList.toggle('is-custom', totalCustom > 0);
+    if (node.textContent !== totalText) node.textContent = totalText;
+    if (node.classList.contains('is-custom') !== totalIsCustom) node.classList.toggle('is-custom', totalIsCustom);
   });
 }
 
@@ -13757,7 +14247,17 @@ function computePlaylistPickerSlice(totalCount, pickerEl = null) {
     cols,
   };
 }
-function renderWallpaperCardHtml(item, activeId, favSet) {
+
+function computeCardStateSig(item, activeId, favSet) {
+  const isActive = item.id === activeId ? 1 : 0;
+  const isFav = favSet.has(item.id) ? 1 : 0;
+  const isPicked = store.batchMode && store.batchSelected.has(item.id) ? 1 : 0;
+  const hasPin = hasPerWallpaperPin(item.id) ? 1 : 0;
+  const animMode = store.config.libraryAnimatedThumbs || 'hover';
+  const rawThumb = item.thumbUrl || (item.kind === 'image' ? item.mediaUrl : '');
+  return `${isActive}|${isFav}|${isPicked}|${hasPin}|${store.batchMode ? 1 : 0}|${animMode}|${curLocale()}|${rawThumb}`;
+}
+function renderWallpaperCardHtml(item, activeId, favSet, stateSig = null) {
   const isActive = item.id === activeId;
   const isFav = favSet.has(item.id);
   const isPicked = store.batchMode && store.batchSelected.has(item.id);
@@ -13770,10 +14270,11 @@ function renderWallpaperCardHtml(item, activeId, favSet) {
   const displaySrc = animMode === 'always' ? liveUrl : cachedFrozen || staticUrl;
   const mayBeAnimated = Boolean(rawThumb && staticUrl !== liveUrl);
   const bgFallback = weColorToHex(item.schemeColor) || '#1a2236';
+  const sig = stateSig || computeCardStateSig(item, activeId, favSet);
 
   return `
     <article class="prism-wall-card ${isActive ? 'is-active' : ''} ${isPicked ? 'is-batch-selected' : ''}"
-             tabindex="0" data-action="card-click" data-id="${esc(item.id)}">
+             tabindex="0" data-action="card-click" data-id="${esc(item.id)}" data-card-state-sig="${esc(sig)}">
       <div class="prism-wall-thumb" style="background:linear-gradient(135deg, ${esc(bgFallback)}66, rgba(12,14,22,0.95))">
         ${
           displaySrc
@@ -13811,9 +14312,74 @@ function renderWallpaperCardHtml(item, activeId, favSet) {
     </article>
   `;
 }
-function renderLibraryGridHtml(model = computeLibraryModel()) {
+
+function syncCardStateInPlace(card, item, activeId, favSet, nextSig) {
+  const isActive = item.id === activeId;
+  const isFav = favSet.has(item.id);
+  const isPicked = store.batchMode && store.batchSelected.has(item.id);
+  const hasPin = hasPerWallpaperPin(item.id);
+
+  card.classList.toggle('is-active', isActive);
+  card.classList.toggle('is-batch-selected', isPicked);
+
+  const tl = card.querySelector('.prism-card-top-left');
+  if (tl) {
+    const activePill = tl.querySelector('.prism-active-pill');
+    if (isActive) {
+      const activeTxt = `✓ ${curLocale() === 'zh' ? '当前' : 'Active'}`;
+      if (activePill) {
+        if (activePill.textContent !== activeTxt) activePill.textContent = activeTxt;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'prism-active-pill';
+        badge.textContent = activeTxt;
+        tl.prepend(badge);
+      }
+    } else if (activePill) {
+      activePill.remove();
+    }
+
+    const batchTag = tl.querySelector('.prism-fmt-tag');
+    if (store.batchMode) {
+      const boxChar = isPicked ? '☑' : '☐';
+      if (batchTag) {
+        if (batchTag.textContent !== boxChar) batchTag.textContent = boxChar;
+      } else {
+        const tag = document.createElement('span');
+        tag.className = 'prism-fmt-tag';
+        tag.textContent = boxChar;
+        tl.appendChild(tag);
+      }
+    } else if (batchTag) {
+      batchTag.remove();
+    }
+  }
+
+  const trBox = card.querySelector('.prism-card-top-right');
+  if (trBox) {
+    trBox.classList.toggle('has-pinned', isFav || hasPin);
+    const favBtn = trBox.querySelector('[data-action="toggle-fav"]');
+    if (favBtn) favBtn.classList.toggle('is-fav', isFav);
+  }
+
+  const animMode = store.config.libraryAnimatedThumbs || 'hover';
+  const img = card.querySelector('img.prism-wall-thumb-img');
+  if (img instanceof HTMLImageElement && img.dataset.hoverLive !== '1') {
+    const liveUrl = img.dataset.liveSrc || '';
+    const staticUrl = img.dataset.staticSrc || '';
+    const cachedFrozen = staticUrl ? getCachedFrozenThumb(staticUrl) : '';
+    const wantSrc = animMode === 'always' ? liveUrl : cachedFrozen || staticUrl;
+    if (wantSrc && img.getAttribute('src') !== wantSrc && img.src !== wantSrc) {
+      img.src = wantSrc;
+    }
+  }
+
+  card.dataset.cardStateSig = nextSig;
+}
+function renderLibraryGridHtml(model = computeLibraryModel(), precomputedSlice = null) {
   const activeId = getActiveId();
   if (model.visibleItems.length === 0) {
+    store.virtualWindow = { start: 0, end: 0, padTop: 0, padBottom: 0, cols: 3 };
     return `
       <div class="prism-empty-state">
         <div style="font-size:22px;opacity:0.65">❖</div>
@@ -13826,7 +14392,7 @@ function renderLibraryGridHtml(model = computeLibraryModel()) {
     `;
   }
 
-  const vSlice = computeVirtualSlice(model.visibleItems.length);
+  const vSlice = precomputedSlice || computeVirtualSlice(model.visibleItems.length);
   store.virtualWindow = vSlice;
   const slice = model.visibleItems.slice(vSlice.start, vSlice.end);
   const density = store.config.pickerLayout === 'fixed' ? 'compact' : 'gallery';
@@ -13838,6 +14404,79 @@ function renderLibraryGridHtml(model = computeLibraryModel()) {
       </div>
     </div>
   `;
+}
+function patchLibraryGridDom(gridHost, model = computeLibraryModel()) {
+  if (!gridHost) return;
+  if (model.visibleItems.length === 0) {
+    store.virtualWindow = { start: 0, end: 0, padTop: 0, padBottom: 0, cols: 3 };
+    if (!gridHost.querySelector('.prism-empty-state')) {
+      resetLibraryHoverThumb();
+      gridHost.innerHTML = renderLibraryGridHtml(model);
+    }
+    return;
+  }
+
+  const vSlice = computeVirtualSlice(model.visibleItems.length);
+  store.virtualWindow = vSlice;
+  const slice = model.visibleItems.slice(vSlice.start, vSlice.end);
+  const density = store.config.pickerLayout === 'fixed' ? 'compact' : 'gallery';
+  const viewport = gridHost.firstElementChild;
+  const gridEl = viewport?.classList?.contains('prism-grid-viewport') ? viewport.firstElementChild : null;
+
+  if (!gridEl || !gridEl.classList.contains('prism-wall-grid')) {
+    gridHost.innerHTML = renderLibraryGridHtml(model, vSlice);
+    return;
+  }
+
+  const nextPadTop = `${vSlice.padTop}px`;
+  const nextPadBottom = `${vSlice.padBottom}px`;
+  if (viewport.style.paddingTop !== nextPadTop) viewport.style.paddingTop = nextPadTop;
+  if (viewport.style.paddingBottom !== nextPadBottom) viewport.style.paddingBottom = nextPadBottom;
+  if (gridEl.dataset.density !== density) gridEl.dataset.density = density;
+
+  const existingById = new Map();
+  for (const child of Array.from(gridEl.children)) {
+    if (child instanceof HTMLElement && child.dataset.id) {
+      existingById.set(child.dataset.id, child);
+    } else {
+      child.remove();
+    }
+  }
+
+  const wantedIds = new Set(slice.map((it) => it.id));
+  const hoverImg = store.runtime.activeHoverThumbImg;
+  for (const [id, el] of existingById.entries()) {
+    if (!wantedIds.has(id)) {
+      if (hoverImg && el.contains(hoverImg)) {
+        resetLibraryHoverThumb();
+      }
+      el.remove();
+      existingById.delete(id);
+    }
+  }
+
+  const activeId = getActiveId();
+  let cardTpl = null;
+  for (let i = 0; i < slice.length; i += 1) {
+    const it = slice[i];
+    const nextSig = computeCardStateSig(it, activeId, model.favSet);
+    let card = existingById.get(it.id);
+    if (card) {
+      if (card.dataset.cardStateSig !== nextSig) {
+        syncCardStateInPlace(card, it, activeId, model.favSet, nextSig);
+      }
+    } else {
+      if (!cardTpl) cardTpl = document.createElement('template');
+      cardTpl.innerHTML = renderWallpaperCardHtml(it, activeId, model.favSet, nextSig).trim();
+      card = cardTpl.content.firstElementChild;
+    }
+    if (card) {
+      const curAtIdx = gridEl.children[i] || null;
+      if (curAtIdx !== card) {
+        gridEl.insertBefore(card, curAtIdx);
+      }
+    }
+  }
 }
 function renderLibraryTab() {
   const model = computeLibraryModel();
@@ -13940,11 +14579,12 @@ function patchActiveCardsInPlace(nextActiveId) {
     if (card instanceof HTMLElement && card.dataset.id !== nextActiveId) {
       card.classList.remove('is-active');
       card.querySelector('.prism-active-pill')?.remove();
+      delete card.dataset.cardStateSig;
     }
   });
   document.querySelectorAll('.prism-wall-card').forEach((card) => {
     if (card instanceof HTMLElement && card.dataset.id === nextActiveId) {
-      card.classList.add('is-active');
+      if (!card.classList.contains('is-active')) card.classList.add('is-active');
       const tl = card.querySelector('.prism-card-top-left');
       if (tl && !tl.querySelector('.prism-active-pill')) {
         const badge = document.createElement('span');
@@ -13952,6 +14592,7 @@ function patchActiveCardsInPlace(nextActiveId) {
         badge.textContent = `✓ ${activeLabel}`;
         tl.prepend(badge);
       }
+      delete card.dataset.cardStateSig;
     }
   });
   document.querySelectorAll('.prism-rail-qslot').forEach((slot) => {
@@ -13961,7 +14602,7 @@ function patchActiveCardsInPlace(nextActiveId) {
   });
 }
 
-return { maybeFreezeAnimatedThumbImg: maybeFreezeAnimatedThumbImg, resetLibraryHoverThumb: resetLibraryHoverThumb, attachLibraryThumbHoverController: attachLibraryThumbHoverController, computeVirtualSlice: computeVirtualSlice, computePlaylistPickerSlice: computePlaylistPickerSlice, renderWallpaperCardHtml: renderWallpaperCardHtml, renderLibraryGridHtml: renderLibraryGridHtml, renderLibraryTab: renderLibraryTab, patchActiveCardsInPlace: patchActiveCardsInPlace };
+return { maybeFreezeAnimatedThumbImg: maybeFreezeAnimatedThumbImg, resetLibraryHoverThumb: resetLibraryHoverThumb, attachLibraryThumbHoverController: attachLibraryThumbHoverController, computeVirtualSlice: computeVirtualSlice, computePlaylistPickerSlice: computePlaylistPickerSlice, renderWallpaperCardHtml: renderWallpaperCardHtml, renderLibraryGridHtml: renderLibraryGridHtml, patchLibraryGridDom: patchLibraryGridDom, renderLibraryTab: renderLibraryTab, patchActiveCardsInPlace: patchActiveCardsInPlace };
 })();
 
 const __prism_mod_8 = (function() {
@@ -13983,7 +14624,6 @@ const DEFAULT_REGION_ENTRY = __prism_mod_2.DEFAULT_REGION_ENTRY;
 const DEFAULT_SIDEBAR_REGION_ENTRY = __prism_mod_2.DEFAULT_SIDEBAR_REGION_ENTRY;
 const FACTORY_PRESETS = __prism_mod_2.FACTORY_PRESETS;
 const DEFAULT_CONFIG = __prism_mod_2.DEFAULT_CONFIG;
-const resolveSchemeTokens = __prism_mod_2.resolveSchemeTokens;
 const store = __prism_mod_3.store;
 const REGION_UI_ORDER = __prism_mod_3.REGION_UI_ORDER;
 const curLocale = __prism_mod_3.curLocale;
@@ -13996,6 +14636,7 @@ const getResolvedPolarity = __prism_mod_3.getResolvedPolarity;
 const hasPerWallpaperPin = __prism_mod_3.hasPerWallpaperPin;
 const isRegionOpen = __prism_mod_3.isRegionOpen;
 const hasAnyRegionOpen = __prism_mod_3.hasAnyRegionOpen;
+const resolveSchemeTokens = __prism_mod_5.resolveSchemeTokens;
 const resolveSimRegionSurface = __prism_mod_5.resolveSimRegionSurface;
 const renderExtractedSwatchesHtml = __prism_mod_5.renderExtractedSwatchesHtml;
 const renderSliderRow = __prism_mod_6.renderSliderRow;
@@ -14552,13 +15193,20 @@ function renderStandardRegionBody(rid, eff, tokens, isLight) {
   const surf = resolveSimRegionSurface(rid, eff, tokens, isLight);
   const isSidebar = rid === 'sidebar';
   const isRightPane = rid === 'rightPane';
-  const radiusFallback = eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
+  const radiusFallback =
+    rid === 'usageMonitor'
+      ? eff.cornerStyle === 'sharp' ? 8 : eff.cornerStyle === 'soft' ? 16 : 12
+      : eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
 
   const fsKey = isSidebar ? 'sidebarFontSize' : `regions.${rid}.fontSize`;
   const fsVal = isSidebar ? (eff.sidebarFontSize ?? entry.fontSize ?? null) : (entry.fontSize ?? null);
   const fsFallback = eff.globalFontSize ?? (isSidebar ? 13 : 14);
 
   const parts = [];
+
+  if (rid === 'usageMonitor') {
+    parts.push(`<div class="prism-region-notice">ℹ ${esc(tr('region.usageMonitor.hint'))}</div>`);
+  }
 
   if (rid === 'topbar') {
     parts.push(
@@ -15195,8 +15843,8 @@ function renderRegionGroupHtml(regionId, eff = getEffectiveConfig(), polarity = 
       : countRegionCustomProps(regionId, eff);
 
   // DEF-SE-2 CRITICAL CONTRACT:
-  // Groups 1–11 strictly use `data-action="reset-region" data-region="<id>"`.
-  // Group 12 (`global`) EXCLUSIVELY uses `data-action="reset-module" data-keys="...islandGap..."`
+  // Groups 1–12 strictly use `data-action="reset-region" data-region="<id>"`.
+  // Group 13 (`global`) EXCLUSIVELY uses `data-action="reset-module" data-keys="...islandGap..."`
   // to protect `verify-all.mjs:L7278` (`summary [data-action="reset-module"]`).
   return renderRegionAccordionShell({
     regionId,
@@ -15215,6 +15863,7 @@ const CATEGORY_DIVIDER_BEFORE = Object.freeze({
   topbar: 'region.cat.chrome',
   userBubble: 'region.cat.chat',
   controls: 'region.cat.controls',
+  usageMonitor: 'region.cat.plugins',
   global: 'region.global',
 });
 function renderPrismSkinTab() {
@@ -16407,7 +17056,6 @@ const DEFAULT_REGION_ENTRY = __prism_mod_2.DEFAULT_REGION_ENTRY;
 const DEFAULT_SIDEBAR_REGION_ENTRY = __prism_mod_2.DEFAULT_SIDEBAR_REGION_ENTRY;
 const SIDEBAR_LIST_STYLES = __prism_mod_2.SIDEBAR_LIST_STYLES;
 const SIDEBAR_TYPOGRAPHY_MODES = __prism_mod_2.SIDEBAR_TYPOGRAPHY_MODES;
-const resolveSchemeTokens = __prism_mod_2.resolveSchemeTokens;
 const store = __prism_mod_3.store;
 const curLocale = __prism_mod_3.curLocale;
 const tr = __prism_mod_3.tr;
@@ -16416,6 +17064,7 @@ const getEffectiveConfig = __prism_mod_3.getEffectiveConfig;
 const getResolvedPolarity = __prism_mod_3.getResolvedPolarity;
 const hasPerWallpaperPin = __prism_mod_3.hasPerWallpaperPin;
 const getActiveId = __prism_mod_3.getActiveId;
+const resolveSchemeTokens = __prism_mod_5.resolveSchemeTokens;
 const resolveSimRegionSurface = __prism_mod_5.resolveSimRegionSurface;
 const evaluateRegionFgContrast = __prism_mod_5.evaluateRegionFgContrast;
 const renderSliderRow = __prism_mod_6.renderSliderRow;
@@ -16443,12 +17092,14 @@ const INSPECTABLE_REGIONS = Object.freeze([
   Object.freeze({ id: 'composer', labelKey: 'region.composer', glyph: '⌨', cat: 'controls' }),
   Object.freeze({ id: 'rightPane', labelKey: 'region.rightPane', glyph: '◨', cat: 'controls' }),
   Object.freeze({ id: 'popover', labelKey: 'region.popover', glyph: '❏', cat: 'controls' }),
+  Object.freeze({ id: 'usageMonitor', labelKey: 'region.usageMonitor', glyph: '⚡', cat: 'plugins' }),
 ]);
 
 const TREE_CATEGORIES = Object.freeze([
   Object.freeze({ id: 'chrome', labelKey: 'region.cat.chrome' }),
   Object.freeze({ id: 'chat', labelKey: 'region.cat.chat' }),
   Object.freeze({ id: 'controls', labelKey: 'region.cat.controls' }),
+  Object.freeze({ id: 'plugins', labelKey: 'region.cat.plugins' }),
 ]);
 
 function getRegionMeta(regionId) {
@@ -16545,13 +17196,20 @@ function renderRegionInspectorHtml(regionId = store.selectedRegion) {
   const isZh = curLocale() === 'zh';
 
   const radiusFallback =
-    eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
+    rid === 'usageMonitor'
+      ? eff.cornerStyle === 'sharp' ? 8 : eff.cornerStyle === 'soft' ? 16 : 12
+      : eff.layoutMode === 'flush' ? 0 : eff.cornerStyle === 'sharp' ? 6 : eff.cornerStyle === 'soft' ? 16 : 12;
   const fsKey = rid === 'sidebar' ? 'sidebarFontSize' : `regions.${rid}.fontSize`;
   const fsVal = rid === 'sidebar' ? (eff.sidebarFontSize ?? entry.fontSize ?? null) : (entry.fontSize ?? null);
   const fsFallback = eff.globalFontSize ?? (rid === 'sidebar' ? 13 : 14);
   const surfaceFill = surf?.bgCss || surf?.rgba || 'rgba(20, 20, 24, 0.76)';
 
   const contextRows = [];
+  if (rid === 'usageMonitor') {
+    contextRows.push(
+      `<div class="prism-region-notice">ℹ ${esc(tr('region.usageMonitor.hint'))}</div>`,
+    );
+  }
   if (rid === 'topbar') {
     contextRows.push(
       renderSegRow({
@@ -16836,7 +17494,6 @@ return { renderRegionTreeHtml: renderRegionTreeHtml, renderRegionInspectorHtml: 
 
 const __prism_mod_11 = (function() {
 const REGION_IDS = __prism_mod_2.REGION_IDS;
-const resolveSchemeTokens = __prism_mod_2.resolveSchemeTokens;
 const store = __prism_mod_3.store;
 const curLocale = __prism_mod_3.curLocale;
 const tr = __prism_mod_3.tr;
@@ -16847,6 +17504,7 @@ const getMasterToggleLabel = __prism_mod_3.getMasterToggleLabel;
 const getMasterToggleHint = __prism_mod_3.getMasterToggleHint;
 const isHostAttached = __prism_mod_3.isHostAttached;
 const withStaticPreviewParam = __prism_mod_3.withStaticPreviewParam;
+const resolveSchemeTokens = __prism_mod_5.resolveSchemeTokens;
 const resolveSimRegionSurface = __prism_mod_5.resolveSimRegionSurface;
 const INSPECTABLE_REGIONS = __prism_mod_12.INSPECTABLE_REGIONS;
 const renderRegionInspectorHtml = __prism_mod_12.renderRegionInspectorHtml;
@@ -16935,6 +17593,7 @@ function renderVisualCanvasStageHtml(options = {}) {
   const selected = REGION_IDS.includes(store.selectedRegion) ? store.selectedRegion : 'sidebar';
   const skinAttr = store.skinEnabled ? 'true' : 'false';
   const showPopover = Boolean(store.canvasShowPopover || selected === 'popover');
+  const showUsageMonitor = Boolean(store.canvasShowUsageMonitor || selected === 'usageMonitor');
   const showWelcome = Boolean(store.canvasShowEmptyLogo);
   const isZh = curLocale() === 'zh';
 
@@ -16981,6 +17640,10 @@ function renderVisualCanvasStageHtml(options = {}) {
             <div class="mini-topbar">
               <div class="mini-topbar-pill${selCls('topbar')}" ${regAttrs('topbar')}${regTail('topbar')}>
                 <span>${esc(isZh ? '文件  编辑  视图' : 'File  Edit  View')}</span>
+              </div>
+              <div class="mini-um-pill${selCls('usageMonitor')}" ${regAttrs('usageMonitor')}${regTail('usageMonitor')}>
+                <span class="mini-um-dot" aria-hidden="true"></span>
+                <span class="mini-um-txt">⚡ 184t/s</span>
               </div>
               <div class="mini-wco-pill${selCls('wco')}" ${regAttrs('wco')}${regTail('wco')}>
                 <span></span><span></span><span></span>
@@ -17078,6 +17741,34 @@ function renderVisualCanvasStageHtml(options = {}) {
             `
                 : ''
             }
+
+            <!-- Floating Usage & Speed Monitor Panel -->
+            ${
+              showUsageMonitor
+                ? `
+              <div class="prism-ve-um-sim mini-um-panel${selCls('usageMonitor')}" ${regAttrs('usageMonitor')}${regTail('usageMonitor')}>
+                <div class="prism-ve-um-head">
+                  <strong>⚡ ${esc(tr('region.usageMonitor'))}</strong>
+                  <span class="prism-ve-um-badge">184 t/s · 3.4s · 31%</span>
+                </div>
+                <div class="prism-ve-um-row">
+                  <div class="prism-ve-um-row-label">
+                    <span>${esc(isZh ? '上下文' : 'Context')}</span>
+                    <span>31%</span>
+                  </div>
+                  <div class="prism-ve-um-track"><span class="prism-ve-um-fill is-ok" style="width:31%"></span></div>
+                </div>
+                <div class="prism-ve-um-row">
+                  <div class="prism-ve-um-row-label">
+                    <span>${esc(isZh ? '配额余量' : 'Quota')}</span>
+                    <span>78%</span>
+                  </div>
+                  <div class="prism-ve-um-track"><span class="prism-ve-um-fill is-accent" style="width:78%"></span></div>
+                </div>
+              </div>
+            `
+                : ''
+            }
           </div>
         </div>
       </div>
@@ -17103,6 +17794,8 @@ function renderZoomAndPreviewTogglesHtml(eff) {
               data-action="set-enum" data-key="layoutMode" data-val="flush">${esc(isZh ? '平铺' : 'Flush')}</button>
       <button type="button" class="prism-chip ${store.canvasShowPopover ? 'is-active' : ''}"
               data-action="ve-toggle-popover">${esc(tr('editor.previewPopover'))}</button>
+      <button type="button" class="prism-chip ${store.canvasShowUsageMonitor ? 'is-active' : ''}"
+              data-action="ve-toggle-usage-monitor">${esc(tr('editor.previewUsageMonitor'))}</button>
       <button type="button" class="prism-chip ${store.canvasShowEmptyLogo ? 'is-active' : ''}"
               data-action="ve-toggle-welcome">${esc(tr('editor.previewWelcome'))}</button>
     </div>
@@ -17444,7 +18137,6 @@ const FACTORY_PRESETS = __prism_mod_2.FACTORY_PRESETS;
 const DEFAULT_CONFIG = __prism_mod_2.DEFAULT_CONFIG;
 const PER_WALLPAPER_OVERRIDE_KEYS = __prism_mod_2.PER_WALLPAPER_OVERRIDE_KEYS;
 const resolveRegionEffectiveStyle = __prism_mod_2.resolveRegionEffectiveStyle;
-const resolveSchemeTokens = __prism_mod_2.resolveSchemeTokens;
 const sanitizeConfig = __prism_mod_2.sanitizeConfig;
 const sanitizeFontFamily = __prism_mod_2.sanitizeFontFamily;
 const MAX_UPLOAD_BYTES = __prism_mod_3.MAX_UPLOAD_BYTES;
@@ -17461,6 +18153,7 @@ const tx = __prism_mod_3.tx;
 const esc = __prism_mod_3.esc;
 const formatBytes = __prism_mod_3.formatBytes;
 const withStaticPreviewParam = __prism_mod_3.withStaticPreviewParam;
+const isStudioDormantOrHidden = __prism_mod_3.isStudioDormantOrHidden;
 const isStudioViewportActive = __prism_mod_3.isStudioViewportActive;
 const getActiveId = __prism_mod_3.getActiveId;
 const getEffectiveConfig = __prism_mod_3.getEffectiveConfig;
@@ -17490,6 +18183,7 @@ const externalStateSignature = __prism_mod_3.externalStateSignature;
 const updateStatusSignature = __prism_mod_3.updateStatusSignature;
 const weColorToHex = __prism_mod_5.weColorToHex;
 const hexToWeColor = __prism_mod_5.hexToWeColor;
+const resolveSchemeTokens = __prism_mod_5.resolveSchemeTokens;
 const shouldPlayStudioPreviewVideo = __prism_mod_5.shouldPlayStudioPreviewVideo;
 const evaluateRegionFgContrast = __prism_mod_5.evaluateRegionFgContrast;
 const syncOpticalCssVars = __prism_mod_5.syncOpticalCssVars;
@@ -17509,6 +18203,7 @@ const syncRegionBadgesInDom = __prism_mod_6.syncRegionBadgesInDom;
 const syncRegionStyleControlsInDom = __prism_mod_6.syncRegionStyleControlsInDom;
 const computeVirtualSlice = __prism_mod_7.computeVirtualSlice;
 const renderLibraryGridHtml = __prism_mod_7.renderLibraryGridHtml;
+const patchLibraryGridDom = __prism_mod_7.patchLibraryGridDom;
 const renderLibraryTab = __prism_mod_7.renderLibraryTab;
 const patchActiveCardsInPlace = __prism_mod_7.patchActiveCardsInPlace;
 const attachLibraryThumbHoverController = __prism_mod_7.attachLibraryThumbHoverController;
@@ -17563,6 +18258,8 @@ function bootPrismStudioApp() {
   ]);
 
   let delegationBound = false;
+  let pendingSliderOptical = null;
+  let leadingSliderKey = '';
 
   // ==========================================================================
   // Helpers: Visible Presets, Snapshot Payload & Surgical UI Refresh
@@ -17625,10 +18322,22 @@ function bootPrismStudioApp() {
     updateLeftRailPanels();
   }
 
+  function setHtmlIfChanged(el, nextHtml) {
+    if (!el) return;
+    if (!nextHtml) {
+      if (el.firstChild) el.innerHTML = '';
+      el.__prismLastHtml = '';
+      return;
+    }
+    if (el.__prismLastHtml === nextHtml && el.childElementCount > 0) return;
+    el.__prismLastHtml = nextHtml;
+    el.innerHTML = nextHtml;
+  }
+
   function renderToastStack() {
     const host = document.getElementById('prism-toast-host');
     if (!host) return;
-    host.innerHTML = store.toasts
+    const html = store.toasts
       .map(
         (item) => `
       <div class="prism-toast" data-tone="${esc(item.tone)}">
@@ -17638,12 +18347,13 @@ function bootPrismStudioApp() {
     `,
       )
       .join('');
+    setHtmlIfChanged(host, html);
   }
 
   function syncMediaHealthHost() {
     const host = document.getElementById('prism-media-health-host');
     if (host) {
-      host.innerHTML = renderMediaHealthAlertsHtml();
+      setHtmlIfChanged(host, renderMediaHealthAlertsHtml());
     }
   }
 
@@ -17698,7 +18408,7 @@ function bootPrismStudioApp() {
 
     const bannerHost = document.getElementById('prism-autostart-banner-host');
     if (bannerHost) {
-      bannerHost.innerHTML = renderAutostartBannerHtml();
+      setHtmlIfChanged(bannerHost, renderAutostartBannerHtml());
     }
     const railCdp = document.getElementById('rail-cdp-chip');
     if (railCdp) {
@@ -18460,17 +19170,20 @@ function bootPrismStudioApp() {
         { id: 'playback', glyph: '▶', label: tr('tab.playback') },
         { id: 'system', glyph: '⚙', label: tr('tab.system') },
       ];
-      tabsHost.innerHTML = tabs
-        .map(
-          (tb) => `
+      setHtmlIfChanged(
+        tabsHost,
+        tabs
+          .map(
+            (tb) => `
         <button type="button" class="prism-tab-btn ${store.activeTab === tb.id ? 'is-active' : ''}"
                 data-action="switch-tab" data-tab="${tb.id}">
           <span class="tab-glyph">${tb.glyph}</span>
           <span>${esc(tb.label)}</span>
         </button>
       `,
-        )
-        .join('');
+          )
+          .join(''),
+      );
     }
 
     const ws = document.querySelector('.prism-workspace');
@@ -18556,6 +19269,10 @@ function bootPrismStudioApp() {
                   <div class="mini-topbar-pill" data-jump-region="topbar" data-action="jump-to-region" data-region="topbar" title="${esc(tr('region.topbar'))}">
                     <span class="mini-bar" style="width:45%"></span>
                     <span class="mini-bar" style="width:28%"></span>
+                  </div>
+                  <div class="mini-um-pill" data-jump-region="usageMonitor" data-action="jump-to-region" data-region="usageMonitor" title="${esc(tr('region.usageMonitor'))}">
+                    <span class="mini-um-dot" aria-hidden="true"></span>
+                    <span class="mini-um-txt">⚡ 184t/s</span>
                   </div>
                   <div class="mini-wco-pill" data-jump-region="wco" data-action="jump-to-region" data-region="wco" title="${esc(tr('region.wco'))}">
                     <span></span><span></span><span></span>
@@ -18686,16 +19403,21 @@ function bootPrismStudioApp() {
     const ws = document.querySelector('.prism-workspace');
     let vScrollTicking = false;
     const scheduleLibraryVirtualRefresh = () => {
-      if (store.activeTab !== 'library' || vScrollTicking) return;
+      if (store.activeTab !== 'library' || vScrollTicking || isStudioDormantOrHidden()) return;
       vScrollTicking = true;
       requestAnimationFrame(() => {
         vScrollTicking = false;
+        if (store.activeTab !== 'library' || isStudioDormantOrHidden()) return;
         const model = computeLibraryModel();
         if (model.visibleItems.length > VIRTUAL_SCROLL_THRESHOLD) {
           const nextWin = computeVirtualSlice(model.visibleItems.length);
-          if (nextWin.start !== store.virtualWindow.start || nextWin.end !== store.virtualWindow.end) {
+          if (
+            nextWin.start !== store.virtualWindow.start ||
+            nextWin.end !== store.virtualWindow.end ||
+            nextWin.cols !== store.virtualWindow.cols
+          ) {
             const gridHost = document.getElementById('prism-lib-grid-host');
-            if (gridHost) gridHost.innerHTML = renderLibraryGridHtml(model);
+            if (gridHost) patchLibraryGridDom(gridHost, model);
           }
         }
       });
@@ -19601,6 +20323,178 @@ function bootPrismStudioApp() {
       }
     });
 
+    const syncSearchClearButtonInPlace = (searchEl) => {
+      const box = searchEl?.closest?.('.prism-search-box');
+      if (!box) return;
+      const hasQuery = Boolean(store.searchQuery);
+      const existingBtn = box.querySelector('.prism-search-clear');
+      if (hasQuery && !existingBtn) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'prism-search-clear';
+        btn.dataset.action = 'clear-search';
+        btn.textContent = '✕';
+        box.appendChild(btn);
+      } else if (!hasQuery && existingBtn) {
+        existingBtn.remove();
+      }
+    };
+
+    const refreshLibraryGridSearchNow = () => {
+      const rt = store.runtime;
+      if (rt.searchDebounceTimer) {
+        clearTimeout(rt.searchDebounceTimer);
+        rt.searchDebounceTimer = null;
+      }
+      const gridHost = document.getElementById('prism-lib-grid-host');
+      if (gridHost) patchLibraryGridDom(gridHost);
+    };
+
+    const runSliderOpticalBatch = (batch) => {
+      if (!batch) return;
+      syncOpticalCssVars();
+      if (batch.pairedKeys) {
+        for (const [pk, pInfo] of batch.pairedKeys.entries()) {
+          syncPairedSlidersInDom(pk, pInfo.rawVal, pInfo.sourceEl);
+        }
+      }
+      if (batch.styleSyncRegions) {
+        for (const rid of batch.styleSyncRegions) {
+          syncRegionStyleControlsInDom(rid);
+        }
+      }
+      if (batch.changedRegions && batch.changedRegions.size > 0) {
+        const effNow = getEffectiveConfig();
+        const regionList = batch.changedRegions.has('*') ? null : Array.from(batch.changedRegions);
+        syncRegionBadgesInDom(effNow, regionList);
+      }
+      if (batch.needsWcag) {
+        syncWcagBlocksInDom();
+      }
+      if (batch.nullableFollow) {
+        for (const [fk, fVal] of batch.nullableFollow.entries()) {
+          syncNullableFollowersInDom(fk, fVal);
+        }
+      }
+      if (batch.blurChipPx !== null && batch.blurChipPx !== undefined) {
+        document.querySelectorAll('.prism-blur-stop-chip').forEach((chip) => {
+          if (chip instanceof HTMLElement && chip.dataset.action === 'set-num') {
+            const shouldActive = Number(chip.dataset.val) === batch.blurChipPx;
+            if (chip.classList.contains('is-active') !== shouldActive) {
+              chip.classList.toggle('is-active', shouldActive);
+            }
+          }
+        });
+      }
+    };
+
+    const cancelSliderOpticalRaf = () => {
+      const rt = store.runtime;
+      if (rt.opticalSyncRafId) {
+        cancelAnimationFrame(rt.opticalSyncRafId);
+        rt.opticalSyncRafId = 0;
+      }
+      pendingSliderOptical = null;
+      leadingSliderKey = '';
+    };
+
+    const flushPendingSliderOpticalSync = ({ cancelRaf = true } = {}) => {
+      const rt = store.runtime;
+      if (cancelRaf && rt.opticalSyncRafId) {
+        cancelAnimationFrame(rt.opticalSyncRafId);
+        rt.opticalSyncRafId = 0;
+      }
+      leadingSliderKey = '';
+      const batch = pendingSliderOptical;
+      pendingSliderOptical = null;
+      if (batch) {
+        runSliderOpticalBatch(batch);
+      }
+    };
+
+    const mergeIntoPendingOptical = (target, sliderKey, rawVal, sourceEl, patch) => {
+      if (!target.pairedKeys) target.pairedKeys = new Map();
+      target.pairedKeys.set(sliderKey, { rawVal, sourceEl });
+      if (!target.styleSyncRegions) target.styleSyncRegions = new Set();
+      if (!target.changedRegions) target.changedRegions = new Set();
+      if (patch?.regions) {
+        for (const [changedRid, changedEntry] of Object.entries(patch.regions)) {
+          target.changedRegions.add(changedRid);
+          if (changedRid === 'sidebar') target.changedRegions.add('sidebar');
+          if (changedRid === 'card') target.changedRegions.add('workspace');
+          if (changedEntry && typeof changedEntry === 'object' && 'style' in changedEntry) {
+            target.styleSyncRegions.add(changedRid);
+          }
+        }
+      } else if (sliderKey === 'sidebarOpacity' || sliderKey === 'sidebarBlur' || sliderKey === 'sidebarFontSize') {
+        target.changedRegions.add('sidebar');
+      } else if (
+        sliderKey === 'glassOpacity' ||
+        sliderKey === 'glassBlur' ||
+        sliderKey === 'glassFidelity' ||
+        sliderKey === 'chatGlassFidelity' ||
+        sliderKey === 'wallTintMix' ||
+        sliderKey === 'islandGap' ||
+        sliderKey === 'workspacePad' ||
+        sliderKey === 'globalFontSize'
+      ) {
+        target.changedRegions.add('*');
+      }
+      if (
+        sliderKey === 'sidebarOpacity' ||
+        sliderKey === 'glassOpacity' ||
+        sliderKey === 'glassFidelity' ||
+        sliderKey === 'chatGlassFidelity' ||
+        sliderKey.endsWith('.opacity') ||
+        sliderKey.endsWith('.tone')
+      ) {
+        target.needsWcag = true;
+      }
+      if (sliderKey === 'glassOpacity' || sliderKey === 'glassBlur') {
+        if (!target.nullableFollow) target.nullableFollow = new Map();
+        target.nullableFollow.set(sliderKey, rawVal);
+        if (sliderKey === 'glassBlur') {
+          target.blurChipPx = Math.round(rawVal);
+        }
+      }
+      return target;
+    };
+
+    const scheduleSliderOpticalRefresh = (sliderKey, rawVal, sourceEl, patch) => {
+      const rt = store.runtime;
+      const canRaf = typeof requestAnimationFrame === 'function';
+      if (!canRaf) {
+        const batch = mergeIntoPendingOptical({}, sliderKey, rawVal, sourceEl, patch);
+        runSliderOpticalBatch(batch);
+        return;
+      }
+      if (!rt.opticalSyncRafId || leadingSliderKey !== sliderKey) {
+        if (rt.opticalSyncRafId) {
+          flushPendingSliderOpticalSync({ cancelRaf: true });
+        }
+        const immediateBatch = mergeIntoPendingOptical({}, sliderKey, rawVal, sourceEl, patch);
+        runSliderOpticalBatch(immediateBatch);
+        leadingSliderKey = sliderKey;
+        rt.opticalSyncRafId = requestAnimationFrame(() => {
+          rt.opticalSyncRafId = 0;
+          leadingSliderKey = '';
+          const deferred = pendingSliderOptical;
+          pendingSliderOptical = null;
+          if (deferred && !isStudioDormantOrHidden()) {
+            runSliderOpticalBatch(deferred);
+          }
+        });
+        return;
+      }
+      pendingSliderOptical = mergeIntoPendingOptical(
+        pendingSliderOptical || {},
+        sliderKey,
+        rawVal,
+        sourceEl,
+        patch,
+      );
+    };
+
     // 1. Live <16ms Input / Slider Dragging
     app.addEventListener('input', (e) => {
       const tEl = e.target;
@@ -19608,8 +20502,20 @@ function bootPrismStudioApp() {
 
       if (tEl.id === 'prism-lib-search' && tEl instanceof HTMLInputElement) {
         store.searchQuery = tEl.value;
-        const gridHost = document.getElementById('prism-lib-grid-host');
-        if (gridHost) gridHost.innerHTML = renderLibraryGridHtml();
+        syncSearchClearButtonInPlace(tEl);
+        if (e.isTrusted) {
+          const rt = store.runtime;
+          if (rt.searchDebounceTimer) clearTimeout(rt.searchDebounceTimer);
+          rt.searchDebounceTimer = setTimeout(() => {
+            rt.searchDebounceTimer = null;
+            if (!isStudioDormantOrHidden()) {
+              const gridHost = document.getElementById('prism-lib-grid-host');
+              if (gridHost) patchLibraryGridDom(gridHost);
+            }
+          }, 120);
+        } else {
+          refreshLibraryGridSearchNow();
+        }
         return;
       }
       if (tEl.id === 'prism-preset-name-in' && tEl instanceof HTMLInputElement) {
@@ -19640,7 +20546,11 @@ function bootPrismStudioApp() {
         const max = Number(tEl.max);
         const uiVal = Number(tEl.value);
         const pct = max > min ? ((uiVal - min) / (max - min)) * 100 : 0;
-        tEl.style.setProperty('--prism-pct', `${pct.toFixed(1)}%`);
+        const pctStr = `${pct.toFixed(1)}%`;
+        if (tEl.dataset.prismPct !== pctStr) {
+          tEl.dataset.prismPct = pctStr;
+          tEl.style.setProperty('--prism-pct', pctStr);
+        }
 
         if (tEl.dataset.inlineVol === 'true') {
           const vNorm = Math.round(uiVal) / 100;
@@ -19649,7 +20559,7 @@ function bootPrismStudioApp() {
               ? { volume: vNorm, muted: false, audioEnabled: true }
               : { volume: vNorm };
           syncPairedSlidersInDom('volume', vNorm, tEl);
-          queueConfigPatch(patch, false);
+          queueConfigPatch(patch, false, true, { deferOpticalSync: true });
           return;
         }
 
@@ -19662,52 +20572,25 @@ function bootPrismStudioApp() {
 
         if (row) {
           const valSpan = row.querySelector('.prism-slider-val');
-          if (valSpan) {
-            valSpan.textContent = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+          const nextTxt = `${decimals > 0 ? uiVal.toFixed(decimals) : Math.round(uiVal)}${suffix}`;
+          if (valSpan && valSpan.textContent !== nextTxt) {
+            valSpan.textContent = nextTxt;
           }
-          row.dataset.dirty =
+          const nextDirty =
             row.dataset.nullable === 'true' ? 'true' : Math.abs(rawVal - defRaw) > 0.001 ? 'true' : 'false';
+          if (row.dataset.dirty !== nextDirty) row.dataset.dirty = nextDirty;
         }
         if (sliderKey === 'liveBootDelay') {
           const delayHint = document.getElementById('prism-boot-delay-hint');
           if (delayHint) {
-            delayHint.textContent = tr('host.liveBootDelayHint', { sec: rawVal.toFixed(1) });
+            const nextHint = tr('host.liveBootDelayHint', { sec: rawVal.toFixed(1) });
+            if (delayHint.textContent !== nextHint) delayHint.textContent = nextHint;
           }
         }
 
-        syncPairedSlidersInDom(sliderKey, rawVal, tEl);
         const patch = buildPatchForSliderKey(sliderKey, rawVal);
-        queueConfigPatch(patch, false, sliderKey !== 'liveBootDelay');
-        if (patch?.regions) {
-          for (const [changedRid, changedEntry] of Object.entries(patch.regions)) {
-            if (changedEntry && typeof changedEntry === 'object' && 'style' in changedEntry) {
-              syncRegionStyleControlsInDom(changedRid);
-            }
-          }
-        }
-        syncRegionBadgesInDom();
-        if (
-          sliderKey === 'sidebarOpacity' ||
-          sliderKey === 'glassOpacity' ||
-          sliderKey === 'glassFidelity' ||
-          sliderKey === 'chatGlassFidelity' ||
-          sliderKey.endsWith('.opacity') ||
-          sliderKey.endsWith('.tone')
-        ) {
-          syncWcagBlocksInDom();
-        }
-
-        if (sliderKey === 'glassOpacity' || sliderKey === 'glassBlur') {
-          syncNullableFollowersInDom(sliderKey, rawVal);
-          if (sliderKey === 'glassBlur') {
-            const roundedPx = Math.round(rawVal);
-            document.querySelectorAll('.prism-blur-stop-chip').forEach((chip) => {
-              if (chip instanceof HTMLElement && chip.dataset.action === 'set-num') {
-                chip.classList.toggle('is-active', Number(chip.dataset.val) === roundedPx);
-              }
-            });
-          }
-        }
+        queueConfigPatch(patch, false, sliderKey !== 'liveBootDelay', { deferOpticalSync: true });
+        scheduleSliderOpticalRefresh(sliderKey, rawVal, tEl, patch);
         return;
       }
 
@@ -19717,10 +20600,15 @@ function bootPrismStudioApp() {
         const max = Number(tEl.max);
         const v = Number(tEl.value);
         const pct = max > min ? ((v - min) / (max - min)) * 100 : 0;
-        tEl.style.setProperty('--prism-pct', `${pct.toFixed(1)}%`);
+        const pctStr = `${pct.toFixed(1)}%`;
+        if (tEl.dataset.prismPct !== pctStr) {
+          tEl.dataset.prismPct = pctStr;
+          tEl.style.setProperty('--prism-pct', pctStr);
+        }
         const row = tEl.closest('.prism-slider-row');
         const valSpan = row?.querySelector('.prism-slider-val');
-        if (valSpan) valSpan.textContent = Number(tEl.step) < 1 ? v.toFixed(2) : String(Math.round(v));
+        const nextWeTxt = Number(tEl.step) < 1 ? v.toFixed(2) : String(Math.round(v));
+        if (valSpan && valSpan.textContent !== nextWeTxt) valSpan.textContent = nextWeTxt;
       }
     });
 
@@ -19729,12 +20617,20 @@ function bootPrismStudioApp() {
       const tEl = e.target;
       if (!(tEl instanceof HTMLElement)) return;
 
+      if (tEl.id === 'prism-lib-search' && tEl instanceof HTMLInputElement) {
+        store.searchQuery = tEl.value;
+        syncSearchClearButtonInPlace(tEl);
+        refreshLibraryGridSearchNow();
+        return;
+      }
+
       if (tEl.id === 'prism-preset-include-wall' && tEl instanceof HTMLInputElement) {
         store.presetDraft.includeWallpaper = tEl.checked;
         return;
       }
 
       if (tEl.dataset.configSlider) {
+        flushPendingSliderOpticalSync({ cancelRaf: true });
         const sk = tEl.dataset.configSlider;
         const affectsWcag =
           sk === 'sidebarOpacity' ||
@@ -20010,6 +20906,15 @@ function bootPrismStudioApp() {
         }
         case 've-toggle-popover': {
           store.canvasShowPopover = !store.canvasShowPopover;
+          if (store.isPopoutMode) renderActiveSurface();
+          else {
+            renderVisualEditorHost();
+            syncOpticalCssVars();
+          }
+          break;
+        }
+        case 've-toggle-usage-monitor': {
+          store.canvasShowUsageMonitor = !store.canvasShowUsageMonitor;
           if (store.isPopoutMode) renderActiveSurface();
           else {
             renderVisualEditorHost();
@@ -20430,7 +21335,16 @@ function bootPrismStudioApp() {
         // Library Actions
         case 'clear-search': {
           store.searchQuery = '';
-          renderActiveSurface();
+          const searchIn = document.getElementById('prism-lib-search');
+          if (searchIn instanceof HTMLInputElement) {
+            searchIn.value = '';
+            syncSearchClearButtonInPlace(searchIn);
+          }
+          if (store.activeTab === 'library' && !store.isPopoutMode) {
+            refreshLibraryGridSearchNow();
+          } else {
+            renderActiveSurface();
+          }
           break;
         }
         case 'set-lib-scope': {
@@ -20517,9 +21431,16 @@ function bootPrismStudioApp() {
           const id = actEl.dataset.id;
           if (!id) return;
           if (store.batchMode) {
-            if (store.batchSelected.has(id)) store.batchSelected.delete(id);
-            else store.batchSelected.add(id);
-            renderActiveSurface();
+            const picked = !store.batchSelected.has(id);
+            if (picked) store.batchSelected.add(id);
+            else store.batchSelected.delete(id);
+            actEl.classList.toggle('is-batch-selected', picked);
+            const tl = actEl.querySelector('.prism-card-top-left');
+            const boxTag = tl?.querySelector('.prism-fmt-tag');
+            if (boxTag) boxTag.textContent = picked ? '☑' : '☐';
+            delete actEl.dataset.cardStateSig;
+            const hideBtn = document.querySelector('[data-action="batch-hide"]');
+            if (hideBtn) hideBtn.textContent = `${tx('batchHide')} (${store.batchSelected.size})`;
           } else {
             await applyWallpaperById(id);
           }
@@ -20537,10 +21458,30 @@ function bootPrismStudioApp() {
           const id = actEl.dataset.id;
           if (!id) return;
           const favs = new Set(store.config.favorites || []);
-          if (favs.has(id)) favs.delete(id);
-          else favs.add(id);
+          const nextFav = !favs.has(id);
+          if (nextFav) favs.add(id);
+          else favs.delete(id);
           queueConfigPatch({ favorites: Array.from(favs) }, true, false);
-          renderActiveSurface();
+          if (store.activeTab === 'library' && !store.drawer && !store.editorModalOpen && !store.isPopoutMode) {
+            const model = computeLibraryModel();
+            const favCountEl = document.querySelector('[data-action="set-lib-scope"][data-scope="favorites"] .prism-chip-count');
+            if (favCountEl) favCountEl.textContent = String(model.favCount);
+            if (store.libScope === 'favorites') {
+              const gridHost = document.getElementById('prism-lib-grid-host');
+              if (gridHost) patchLibraryGridDom(gridHost, model);
+            } else {
+              const card = actEl.closest('.prism-wall-card');
+              if (card instanceof HTMLElement) {
+                actEl.classList.toggle('is-fav', nextFav);
+                const trBox = card.querySelector('.prism-card-top-right');
+                if (trBox) trBox.classList.toggle('has-pinned', nextFav || hasPerWallpaperPin(id));
+                delete card.dataset.cardStateSig;
+              }
+            }
+            updateLeftRailPanels();
+          } else {
+            renderActiveSurface();
+          }
           break;
         }
         case 'hide-item': {
@@ -21253,13 +22194,25 @@ function bootPrismStudioApp() {
       if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMq);
     }
 
+    let libResizeRaf = 0;
     window.addEventListener(
       'resize',
       () => {
-        if (!store.isPopoutMode && store.activeTab === 'library' && store.items.length > VIRTUAL_SCROLL_THRESHOLD) {
-          const gridHost = document.getElementById('prism-lib-grid-host');
-          if (gridHost) gridHost.innerHTML = renderLibraryGridHtml();
+        if (
+          libResizeRaf ||
+          isStudioDormantOrHidden() ||
+          store.isPopoutMode ||
+          store.activeTab !== 'library' ||
+          store.items.length <= VIRTUAL_SCROLL_THRESHOLD
+        ) {
+          return;
         }
+        libResizeRaf = requestAnimationFrame(() => {
+          libResizeRaf = 0;
+          if (isStudioDormantOrHidden() || store.activeTab !== 'library') return;
+          const gridHost = document.getElementById('prism-lib-grid-host');
+          if (gridHost) patchLibraryGridDom(gridHost);
+        });
       },
       { passive: true },
     );
@@ -21439,7 +22392,7 @@ function bootPrismStudioApp() {
     let lastPreviewVidT = -1;
     let previewStallTicks = 0;
     rt.previewWatchdogTimer = setInterval(() => {
-      if (!shouldPlayStudioPreviewVideo()) {
+      if (isStudioDormantOrHidden() || !shouldPlayStudioPreviewVideo()) {
         lastPreviewVidT = -1;
         previewStallTicks = 0;
         return;
@@ -21480,7 +22433,7 @@ function bootPrismStudioApp() {
     const rt = store.runtime;
     if (rt.studioSyncPollTimer) return;
     rt.studioSyncPollTimer = setInterval(() => {
-      if (!isStudioViewportActive() || rt.isDormant || !store.ready) return;
+      if (isStudioDormantOrHidden() || !isStudioViewportActive() || !store.ready) return;
       const sseFresh =
         rt.studioEventSource &&
         rt.studioEventSource.readyState === 1 &&
@@ -21502,7 +22455,7 @@ function bootPrismStudioApp() {
         rt.statusPollTimer = null;
         return;
       }
-      if (!isStudioViewportActive() || rt.isDormant) return;
+      if (isStudioDormantOrHidden() || !isStudioViewportActive()) return;
       try {
         const st = await apiJson('/api/status');
         applyExternalStateSnapshot(st);
@@ -21543,6 +22496,7 @@ function bootPrismStudioApp() {
     const rt = store.runtime;
     if (rt.isDormant) return;
     rt.isDormant = true;
+    store.dormant = true;
 
     // 1. Flush unsent edits via <2KB fetch keepalive with X-Sidecar-Token
     flushConfigPatchKeepalive();
@@ -21550,7 +22504,7 @@ function bootPrismStudioApp() {
     // 2. Disconnect SSE immediately to free Chromium 6-socket origin pool
     disconnectStudioEvents();
 
-    // 3. Pause all videos & cancel short timers
+    // 3. Pause all videos & cancel ALL background timers/debounces immediately (0 wakeups while dormant!)
     try {
       for (const vid of document.querySelectorAll('video')) {
         if (!vid.paused) vid.pause();
@@ -21558,9 +22512,20 @@ function bootPrismStudioApp() {
     } catch {
       // ignore video pause errors
     }
-    if (rt.slideshowTimer) {
-      clearInterval(rt.slideshowTimer);
-      rt.slideshowTimer = null;
+    clearAllFourBackgroundTimers();
+    if (rt.searchDebounceTimer) {
+      clearTimeout(rt.searchDebounceTimer);
+      rt.searchDebounceTimer = null;
+    }
+    if (rt.opticalSyncRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rt.opticalSyncRafId);
+      rt.opticalSyncRafId = 0;
+    }
+    pendingSliderOptical = null;
+    leadingSliderKey = '';
+    if (rt.accentExtractTimer) {
+      clearTimeout(rt.accentExtractTimer);
+      rt.accentExtractTimer = null;
     }
     if (rt.updateBootCheckTimer) {
       clearTimeout(rt.updateBootCheckTimer);
@@ -21653,6 +22618,7 @@ function bootPrismStudioApp() {
     }
     delete document.documentElement.dataset.prismDormant;
     rt.isDormant = false;
+    store.dormant = false;
 
     if (!rt.booted) {
       void bootHydrateStudioOnce();
@@ -21673,12 +22639,12 @@ function bootPrismStudioApp() {
         const rail = document.querySelector('.prism-left-rail');
         if (rail) rail.scrollTop = snap.railScrollTop || 0;
       }
-      ensurePreviewWatchdog();
     } else {
       syncMiniPreviewMedia();
       syncOpticalCssVars();
     }
 
+    ensurePreviewWatchdog();
     connectStudioEvents();
     ensureLiveSyncPoll();
     ensureStandbyStatusPoll();
@@ -21690,10 +22656,18 @@ function bootPrismStudioApp() {
     let wasActive = isStudioViewportActive();
     if (!wasActive) {
       store.runtime.isDormant = true;
+      store.dormant = true;
       document.documentElement.dataset.prismDormant = '1';
     }
 
+    let roRafId = 0;
+    const lastSizeByTarget = new WeakMap();
+
     const reconcile = () => {
+      if (roRafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(roRafId);
+        roRafId = 0;
+      }
       const active = isStudioViewportActive();
       if (active === wasActive) {
         if (active && !store.runtime.booted) {
@@ -21707,6 +22681,7 @@ function bootPrismStudioApp() {
           enterSoftSleep();
         } else {
           store.runtime.isDormant = true;
+          store.dormant = true;
           document.documentElement.dataset.prismDormant = '1';
         }
       } else {
@@ -21724,7 +22699,36 @@ function bootPrismStudioApp() {
 
     if (typeof window.ResizeObserver === 'function' && document.documentElement) {
       try {
-        const ro = new window.ResizeObserver(reconcile);
+        const ro = new window.ResizeObserver((entries) => {
+          let dimsChanged = false;
+          if (Array.isArray(entries) && entries.length > 0) {
+            for (const entry of entries) {
+              const target = entry?.target;
+              const rect = entry?.contentRect;
+              if (!target || !rect) continue;
+              const w = Math.round(rect.width);
+              const h = Math.round(rect.height);
+              const prev = lastSizeByTarget.get(target);
+              if (!prev || prev.w !== w || prev.h !== h) {
+                lastSizeByTarget.set(target, { w, h });
+                dimsChanged = true;
+              }
+            }
+          } else {
+            dimsChanged = true;
+          }
+          if (!dimsChanged) return;
+          if (typeof requestAnimationFrame === 'function') {
+            if (!roRafId) {
+              roRafId = requestAnimationFrame(() => {
+                roRafId = 0;
+                reconcile();
+              });
+            }
+          } else {
+            reconcile();
+          }
+        });
         ro.observe(document.documentElement);
         const appEl = document.getElementById('app');
         if (appEl) ro.observe(appEl);
@@ -21743,6 +22747,7 @@ function bootPrismStudioApp() {
     if (rt.booted) return;
     rt.booted = true;
     rt.isDormant = false;
+    store.dormant = false;
     delete document.documentElement.dataset.prismDormant;
 
     if (store.isPopoutMode) {

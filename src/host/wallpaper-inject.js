@@ -24,6 +24,9 @@
   var FX_CANVAS_ID = 'agy-prism-fx-canvas';
   var WCO_PILL_ID = 'agy-prism-wco-pill';
   var TOPBAR_PILLS_ID = 'agy-prism-topbar-pills';
+  var UM_PORTAL_ID = 'ag-usage-monitor-portal';
+  var UM_CAPSULE_ID = 'ag-usage-monitor-capsule';
+  var UM_SHADOW_STYLE_ID = 'agy-prism-usage-monitor-css';
   var TARGET_WCO_HEIGHT = 35;
   var ROOT_ATTR = 'data-agy-prism-skin';
   var GLASS_ATTR = 'data-agy-prism-glass';
@@ -435,6 +438,20 @@
     '.agy-welcome-logo',
     '.agy-empty-state-logo',
   ];
+  var WELCOME_LOGO_EXPLICIT_SEL = WELCOME_LOGO_EXPLICIT_SELECTORS.join(', ');
+  var THEME_LIGHT_CLASSES = ['light', 'theme-light', 'light-theme', 'vscode-light', 'vscode-high-contrast-light'];
+  var THEME_DARK_CLASSES = ['dark', 'theme-dark', 'dark-theme', 'vscode-dark', 'vscode-high-contrast'];
+  var UM_CONTAINER_TAGS = { DIV: 1, ASIDE: 1, SECTION: 1, MAIN: 1, ARTICLE: 1, NAV: 1, HEADER: 1, FOOTER: 1 };
+  var HOLE_GEOM_VAR_KEYS = [
+    '--prism-r-island',
+    '--prism-r-sheet',
+    '--prism-r-left-island',
+    '--prism-r-right-island',
+    '--prism-r-workspace',
+    '--prism-r-usage-monitor',
+    '--prism-workspace-pad',
+    '--prism-island-gap',
+  ];
 
   var WELCOME_LOGO_SCOPE_EXCLUDE_ANCESTOR =
     '[data-testid="sidebar-split"] > div:first-child, .agy-sidebar, [role="navigation"], ' +
@@ -490,7 +507,7 @@
   var COMPOSER_SUBTREE_SEL =
     '[data-testid="agent-input-box"], .surface-composer-card, .agy-composer, .composer-dock';
 
-  // Req #4 / v2.4.0: 12-Region Unified Glass Styles, Optics, Typography Constants & Per-Wallpaper Override Keys
+  // Req #4 / v2.4.0: 13-Region Unified Glass Styles, Optics, Typography Constants & Per-Wallpaper Override Keys
   var REGION_IDS = [
     'topbar',
     'wco',
@@ -504,6 +521,7 @@
     'composer',
     'rightPane',
     'popover',
+    'usageMonitor',
   ];
   var SURFACE_TINT_COMPONENTS = REGION_IDS;
   var GLASS_COMPONENT_IDS = REGION_IDS;
@@ -544,6 +562,7 @@
     composer: { minOpacity: 0, maxOpacity: 0.98 },
     rightPane: { minOpacity: 0, maxOpacity: 0.98 },
     popover: { minOpacity: 0.50, maxOpacity: 0.99 },
+    usageMonitor: { minOpacity: 0, maxOpacity: 0.99 },
   };
   var REGION_FONT_SIZE_BOUNDS = {
     topbar: { min: 10, max: 24 },
@@ -558,6 +577,7 @@
     composer: { min: 10, max: 24 },
     rightPane: { min: 10, max: 24 },
     popover: { min: 10, max: 24 },
+    usageMonitor: { min: 10, max: 24 },
   };
   var REGION_FIELD_BOUNDS = {
     blur: { min: 0, max: 64, decimals: 0 },
@@ -748,6 +768,9 @@
     mediaSaturate: 1,
     grainAlpha: 1,
     filterPreset: 1,
+    fxEnabled: 1,
+    fxClickMode: 1,
+    fxTrailMode: 1,
   };
 
   var SOLID_POPOVERS = [
@@ -813,26 +836,50 @@
     if (n > 2.5) n = n / 100;
     return clamp(n, lo, hi);
   }
+  var rgbTripletCache = Object.create(null);
+  var rgbTripletCacheCount = 0;
+  var hexRgbCache = Object.create(null);
+  var hexRgbCacheCount = 0;
+
   function parseRgbTriplet(str) {
-    var m = String(str || '').match(/([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/);
-    if (!m) return [14, 14, 17];
-    return [clamp(Math.round(Number(m[1])), 0, 255), clamp(Math.round(Number(m[2])), 0, 255), clamp(Math.round(Number(m[3])), 0, 255)];
+    var key = String(str || '');
+    var hit = rgbTripletCache[key];
+    if (hit) return hit;
+    var m = key.match(/([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/);
+    var res = m
+      ? [clamp(Math.round(Number(m[1])), 0, 255), clamp(Math.round(Number(m[2])), 0, 255), clamp(Math.round(Number(m[3])), 0, 255)]
+      : [14, 14, 17];
+    if (rgbTripletCacheCount > 128) {
+      rgbTripletCache = Object.create(null);
+      rgbTripletCacheCount = 0;
+    }
+    rgbTripletCache[key] = res;
+    rgbTripletCacheCount += 1;
+    return res;
   }
   function hexToRgb(hex) {
-    var s = String(hex || '').trim().replace(/^#/, '');
+    var raw = String(hex || '').trim();
+    if (!raw) return null;
+    if (Object.prototype.hasOwnProperty.call(hexRgbCache, raw)) return hexRgbCache[raw];
+    var s = raw.charCodeAt(0) === 35 ? raw.slice(1) : raw;
     if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
-    if (!/^[0-9a-f]{6}$/i.test(s)) return null;
-    return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+    var res = /^[0-9a-f]{6}$/i.test(s)
+      ? [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)]
+      : null;
+    if (hexRgbCacheCount > 128) {
+      hexRgbCache = Object.create(null);
+      hexRgbCacheCount = 0;
+    }
+    hexRgbCache[raw] = res;
+    hexRgbCacheCount += 1;
+    return res;
+  }
+  function hexByte(v) {
+    var n = clamp(Math.round(v), 0, 255);
+    return (n < 16 ? '0' : '') + n.toString(16);
   }
   function rgbToHex(rgb) {
-    return (
-      '#' +
-      [0, 1, 2]
-        .map(function (i) {
-          return ('0' + clamp(Math.round(rgb[i]), 0, 255).toString(16)).slice(-2);
-        })
-        .join('')
-    );
+    return '#' + hexByte(rgb[0]) + hexByte(rgb[1]) + hexByte(rgb[2]);
   }
   function parseCssColor(raw) {
     if (!raw) return null;
@@ -847,10 +894,13 @@
     return null;
   }
   function relLum(rgb) {
-    var rs = [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255].map(function (c) {
-      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-    });
-    return 0.2126 * rs[0] + 0.7152 * rs[1] + 0.0722 * rs[2];
+    var c0 = rgb[0] / 255;
+    var c1 = rgb[1] / 255;
+    var c2 = rgb[2] / 255;
+    var r0 = c0 <= 0.03928 ? c0 / 12.92 : Math.pow((c0 + 0.055) / 1.055, 2.4);
+    var r1 = c1 <= 0.03928 ? c1 / 12.92 : Math.pow((c1 + 0.055) / 1.055, 2.4);
+    var r2 = c2 <= 0.03928 ? c2 / 12.92 : Math.pow((c2 + 0.055) / 1.055, 2.4);
+    return 0.2126 * r0 + 0.7152 * r1 + 0.0722 * r2;
   }
   function mixRgb(a, b, weightB) {
     var w = clamp(weightB, 0, 1);
@@ -1668,6 +1718,11 @@
       var minCtlFloor = contrastFloor ? (light ? 0.44 : 0.32) : 0.18;
       alpha = Math.max(rawCtlA, minCtlFloor * glassFid);
       contrastMin = light ? 0.26 : 0.18;
+    } else if (comp === 'usageMonitor') {
+      var rawUmA = light ? clamp(g * 0.94, 0.62, 0.97) : clamp(g * 0.92, 0.54, 0.96);
+      var minUmFloor = contrastFloor ? (light ? 0.68 : 0.56) : 0.20;
+      alpha = Math.max(rawUmA, minUmFloor * glassFid);
+      contrastMin = light ? 0.42 : 0.34;
     } else {
       alpha = g;
     }
@@ -1901,12 +1956,17 @@
     lastWcoPillSig: '',
     wcoPillActive: false,
     wcoPillLeft: 0,
+    wcoPillElRef: null,
+    wcoPillSyncedOnce: false,
     lastTopbarPillSig: '',
     topbarMatchedBy: 'none',
     topbarAncCount: 0,
     topbarPillRects: [],
     topbarSyncRaf: 0,
     observedTopbarEl: null,
+    topbarMarkedHost: null,
+    topbarMarkedAncs: [],
+    topbarPillsElRef: null,
     wcoThemeTimer: 0,
     wcoConfirmTimer: 0,
     wcoConfirmTimer2: 0,
@@ -1916,6 +1976,7 @@
     wrappedContextMeterFn: null,
     replacedContextMeterApi: false,
     origContextMeterApiObj: null,
+    contextMeterGuarded: false,
     wcoOverlayTarget: null,
     wcoGeometryCleanup: null,
     lastHoleClip: '',
@@ -1924,14 +1985,37 @@
     lastAppliedFxClip: '',
     lastAppliedFxEl: null,
     holeObservedNodes: [],
+    activeHoleNodes: [],
+    activeHoleAncestors: [],
     lastHoleTransitionRafAt: 0,
     welcomeLogoTimer: 0,
+    welcomeLogoRaf: 0,
     welcomeLogoHiddenCount: 0,
     welcomeLogoObsTarget: null,
+    welcomeLogoMarkedEls: [],
+    welcomeLogoMarkedPseudos: [],
+    welcomeLogoEverMarked: false,
+    umPortalShadowRef: null,
+    umPortalStyleSig: '',
+    umCapsuleShadowRef: null,
+    umCapsuleStyleSig: '',
+    umLastTypoFlags: { hasFg: false, hasFf: false, hasFs: false, hasCustomRadius: false },
+    umReportedSidecarSrcs: Object.create(null),
+    umDomScanTimer: 0,
+    umKnownIframeCount: -1,
     welcomeLogoNonEmptyScopes: [],
     watchdog15Timer: 0,
     watchdog80Timer: 0,
     appliedVars: {},
+    appliedTypoAttrs: Object.create(null),
+    styleElRef: null,
+    stageElRef: null,
+    caretStyleElRef: null,
+    fxCanvasRef: null,
+    fxCtxRef: null,
+    staticStyleRemoved: false,
+    hostThemeDetected: false,
+    slideRestartFn: null,
     accentRgbStr: '102, 157, 246',
     parallaxTargetX: 0,
     parallaxTargetY: 0,
@@ -1940,6 +2024,7 @@
     parallaxRaf: 0,
     lastParallaxFrameAt: 0,
     fxParticles: [],
+    fxTrailPoints: [],
     fxRaf: 0,
     lastFxFrameAt: 0,
     lastTrailAt: 0,
@@ -2070,19 +2155,40 @@
     return false;
   }
 
+  function isPrismOwnNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    var id = node.id || '';
+    if (
+      id === STAGE_ID ||
+      id === WCO_PILL_ID ||
+      id === TOPBAR_PILLS_ID ||
+      id === FX_CANVAS_ID ||
+      id === STYLE_ID ||
+      id === STATIC_STYLE_ID ||
+      id === CARET_STYLE_ID ||
+      id === 'agy-prism-popover' ||
+      id === 'agy-prism-pill' ||
+      id === 'agy-prism-inspector-overlay' ||
+      id === 'agy-prism-inspector-hud'
+    ) {
+      return true;
+    }
+    if (node.getAttribute && node.getAttribute('data-agy-prism-layer') === '1') return true;
+    return false;
+  }
+
   function detectHostTheme() {
     var root = doc.documentElement;
     var body = doc.body;
-    var LIGHT = ['light', 'theme-light', 'light-theme', 'vscode-light', 'vscode-high-contrast-light'];
-    var DARK = ['dark', 'theme-dark', 'dark-theme', 'vscode-dark', 'vscode-high-contrast'];
-    if (hasAnyClass(body, LIGHT) || hasAnyClass(root, LIGHT)) return 'light';
-    if (hasAnyClass(body, DARK) || hasAnyClass(root, DARK)) return 'dark';
+    if (hasAnyClass(body, THEME_LIGHT_CLASSES) || hasAnyClass(root, THEME_LIGHT_CLASSES)) return 'light';
+    if (hasAnyClass(body, THEME_DARK_CLASSES) || hasAnyClass(root, THEME_DARK_CLASSES)) return 'dark';
     var dt = ((root && root.getAttribute('data-ag-cs-theme')) || (root && root.getAttribute('data-theme')) || (body && body.getAttribute('data-theme')) || '').toLowerCase();
     if (dt.indexOf('light') >= 0) return 'light';
     if (dt.indexOf('dark') >= 0) return 'dark';
     try {
       var target = body || root;
-      var fgRaw = getComputedStyle(target).getPropertyValue('--foreground').trim() || getComputedStyle(target).color;
+      var cs = getComputedStyle(target);
+      var fgRaw = cs.getPropertyValue('--foreground').trim() || cs.color;
       var fg = parseCssColor(fgRaw);
       if (fg && fg[3] > 0.4) return relLum(fg) > 0.45 ? 'dark' : 'light';
     } catch (_) {}
@@ -2412,8 +2518,12 @@
       agentBusyPaused: bool(c.agentBusyPaused, false),
       interactiveWeb: bool(c.interactiveWeb, false),
       fxEnabled: bool(c.fxEnabled, false),
-      fxClickMode: String(c.fxClickMode || 'ripple').toLowerCase(),
-      fxTrailMode: String(c.fxTrailMode || 'dust').toLowerCase(),
+      fxClickMode: (function (m) {
+        return m === 'ripple' || m === 'spark' || m === 'both' || m === 'off' ? m : 'ripple';
+      })(String(c.fxClickMode || 'ripple').toLowerCase()),
+      fxTrailMode: (function (m) {
+        return m === 'comet' || m === 'dust' || m === 'off' ? m : 'dust';
+      })(String(c.fxTrailMode || 'dust').toLowerCase()),
       parallaxEnabled: bool(c.parallaxEnabled, false),
       parallaxStrength: clamp(num(c.parallaxStrength, 12), 0, 40),
     };
@@ -2521,6 +2631,8 @@
     var effCodeStyle = resolveRegionEffectiveStyle('codeBlock', regions.codeBlock, cfg);
     var effControlsStyle = resolveRegionEffectiveStyle('controls', regions.controls, cfg);
     var effPopStyle = resolveRegionEffectiveStyle('popover', regions.popover, cfg);
+    var umEntry = regions.usageMonitor || createDefaultRegionEntry('usageMonitor');
+    var effUmStyle = resolveRegionEffectiveStyle('usageMonitor', umEntry, cfg);
 
     function styleWallRgb(effStyle) {
       return effStyle === 'tinted' && cfg.wallTintMix <= 0 ? acc.rgb : acc.wallTint;
@@ -2610,6 +2722,7 @@
       solidChrome: surfSolidFlag('popover', regions.popover, effPopStyle),
       enforceMixFloor: effPopStyle === 'tinted',
     });
+    var umRes = buildRegionSurf('usageMonitor', umEntry, effUmStyle, popRgb, cfg.wallTintMix * 0.5);
 
     var deepSbRgb = sbRes.customized
       ? (isLight ? mixRgb(sbRes.preMixRgb, [205, 214, 230], 0.28) : mixRgb(sbRes.preMixRgb, [3, 4, 7], 0.45))
@@ -2655,6 +2768,7 @@
     var surfComp = compRes.rgba;
     var surfPopover = popRes.rgba;
     var surfQuickPanel = quickPanelRes.rgba;
+    var surfUsageMonitor = umRes.rgba;
 
     var ctrlSolid = surfSolidFlag('controls', regions.controls, effControlsStyle);
     var ctrlActiveAlpha = ctrlSolid
@@ -2724,6 +2838,7 @@
     var codeBlockEdge = buildRegionEdges(regions.codeBlock, codeBlockRes, effCodeStyle, cardBaseA, false);
     var ctrlEdge = buildRegionEdges(regions.controls, ctrlRes, effControlsStyle, cardBaseA, false);
     var popEdge = buildRegionEdges(regions.popover, popRes, effPopStyle, popBaseA, true);
+    var umEdge = buildRegionEdges(umEntry, umRes, effUmStyle, popBaseA, true);
     var turnCardSolid = !(regions.assistantBubble && regions.assistantBubble.glassEnabled === true) && solidChrome;
     var turnCardAlpha = turnCardSolid
       ? 1
@@ -2816,6 +2931,7 @@
     var codeBlurPx = resolveEffectiveRegionBlur(regions.codeBlock, effCodeStyle, codeDefaultBlur, glassEnabledFlag, cfg.mediaBlur);
     var ctrlBlurPx = resolveEffectiveRegionBlur(regions.controls, effControlsStyle, 0, glassEnabledFlag, cfg.mediaBlur);
     var popBlurPx = resolveEffectiveRegionBlur(regions.popover, effPopStyle, rawBlurXl, glassEnabledFlag, cfg.mediaBlur);
+    var umBlurPx = resolveEffectiveRegionBlur(umEntry, effUmStyle, rawBlurMd, glassEnabledFlag, cfg.mediaBlur);
     var effSbListStyle = sbEntry.listStyle || cfg.sidebarListStyle || 'capsule';
 
     var fitCss = cfg.fit === 'center' ? 'none' : cfg.fit;
@@ -2885,6 +3001,8 @@
       cfg.cornerStyle === 'sharp' ? R.ctl + 'px' : '9999px'
     );
     var popoverRad = resolveCustomRadius(regions.popover, R.card + 'px');
+    var defaultUmRadPx = cfg.cornerStyle === 'sharp' ? 8 : cfg.cornerStyle === 'soft' ? 16 : 12;
+    var umRad = resolveCustomRadius(umEntry, defaultUmRadPx + 'px');
 
     // #9 Sidebar typography scale (11..15px, virtual slot height safe)
     var sbFsRaw = sbEntry.fontSize !== null && sbEntry.fontSize !== undefined ? sbEntry.fontSize : cfg.sidebarFontSize;
@@ -2913,6 +3031,7 @@
       codeBlock: codeBlockRes,
       controls: ctrlRes,
       popover: popRes,
+      usageMonitor: umRes,
     };
     var regionTypo = {};
     for (var ti = 0; ti < REGION_IDS.length; ti += 1) {
@@ -2966,6 +3085,38 @@
     var assistantBackdropCss = assistantRes.alpha >= 0.98 ? 'none' : buildBackdrop(assistantBlurPx, isLight, true, regions.assistantBubble.saturation, effAssistantBubbleStyle);
     var codeBackdropCss = codeBlockRes.alpha >= 0.98 ? 'none' : buildBackdrop(codeBlurPx, isLight, true, regions.codeBlock.saturation, effCodeStyle);
     var ctrlBackdropCss = ctrlRes.alpha >= 0.98 ? 'none' : buildBackdrop(ctrlBlurPx, isLight, true, regions.controls.saturation, effControlsStyle);
+    var umBackdropCss = umRes.alpha >= 0.98 ? 'none' : buildBackdrop(umBlurPx, isLight, false, umEntry.saturation, effUmStyle);
+
+    var umCardRgb = isLight ? mixRgb(umRes.rgb, [255, 255, 255], 0.45) : mixRgb(umRes.rgb, ptRgb, 0.05);
+    var umCardAlpha = umRes.alpha <= 0.01 ? 0 : clamp(umRes.alpha * 0.62, 0.08, 0.92);
+    var umCardBg = rgbaStr(umCardRgb, umCardAlpha);
+    var umSubtleBg = rgbaStr(ptRgb, isLight ? 0.045 : 0.055);
+    var umHoverBg = rgbaStr(acc.rgb, isLight ? 0.10 : 0.14);
+    var umPopoverBg = rgbaStr(umRes.rgb, Math.max(umRes.alpha, isLight ? 0.92 : 0.90));
+    var umOpticalCustomized = Boolean(
+      umEntry.style !== null ||
+      umEntry.glassEnabled !== null ||
+      umEntry.blur !== null ||
+      umEntry.saturation !== null ||
+      umEntry.opacity !== null ||
+      Number(umEntry.tone || 0) !== 0 ||
+      Boolean(umEntry.tint) ||
+      umEntry.borderOpacity !== null ||
+      umEntry.elevation !== null ||
+      umEntry.borderStyle !== null ||
+      umEntry.radius !== null
+    );
+    var umHasCustomRadius = umEntry.radius !== null && umEntry.radius !== undefined;
+    var umCapsuleBg = umOpticalCustomized ? umRes.rgba : 'transparent';
+    var umCapsuleBorder = umOpticalCustomized ? umEdge.border : 'transparent';
+    var umCapsuleBackdrop = umOpticalCustomized ? umBackdropCss : 'none';
+    var umCapsuleShadow = umOpticalCustomized ? umEdge.boxShadow : 'none';
+    var umCapsuleRadius = umHasCustomRadius ? clamp(Math.round(Number(umEntry.radius)), 0, 28) + 'px' : 'var(--radius-sm, 6px)';
+    var umRawFs = umEntry.fontSize !== null && umEntry.fontSize !== undefined ? umEntry.fontSize : cfg.globalFontSize;
+    var umFontScale =
+      umRawFs !== null && umRawFs !== undefined && umRawFs !== '' && Number.isFinite(Number(umRawFs))
+        ? (clamp(Math.round(Number(umRawFs)), 10, 24) / 13).toFixed(4)
+        : '';
 
     var vars = {
       '--prism-pt-rgb': S.pt,
@@ -3005,6 +3156,7 @@
       '--prism-surface-turn-card': surfTurnCard,
       '--prism-surface-popover': surfPopover,
       '--prism-surface-quick-panel': surfQuickPanel,
+      '--prism-surface-usage-monitor': surfUsageMonitor,
       '--prism-surface-code-block': codeBlockRes.rgba,
       '--prism-surface-control': surfControl,
       '--prism-surface-control-hover': surfControlHover,
@@ -3025,6 +3177,7 @@
       '--prism-sidebar-backdrop': sbBackdropCss,
       '--prism-popover-backdrop': popBackdropCss,
       '--prism-quick-panel-backdrop': quickPanelBackdropCss,
+      '--prism-usage-monitor-backdrop': umBackdropCss,
       '--prism-sticky-backdrop': stickyBackdropCss,
       '--prism-project-backdrop': 'none',
       '--prism-composer-backdrop': compBackdropCss,
@@ -3065,6 +3218,16 @@
       '--prism-r-control': ctrlRad,
       '--prism-r-control-pill': ctrlPillRad,
       '--prism-r-popover': popoverRad,
+      '--prism-r-usage-monitor': umRad,
+      '--prism-um-card-bg': umCardBg,
+      '--prism-um-subtle-bg': umSubtleBg,
+      '--prism-um-hover-bg': umHoverBg,
+      '--prism-um-popover-bg': umPopoverBg,
+      '--prism-um-capsule-bg': umCapsuleBg,
+      '--prism-um-capsule-border': umCapsuleBorder,
+      '--prism-um-capsule-backdrop': umCapsuleBackdrop,
+      '--prism-um-capsule-shadow': umCapsuleShadow,
+      '--prism-um-capsule-radius': umCapsuleRadius,
       '--prism-r-sheet': R.sheet + 'px',
       '--prism-r-ctl': R.ctl + 'px',
       '--prism-r-xs': R.xs + 'px',
@@ -3134,6 +3297,7 @@
       ['code-block', codeBlockEdge],
       ['control', ctrlEdge],
       ['popover', popEdge],
+      ['usage-monitor', umEdge],
     ];
     for (var ei = 0; ei < edgePairs.length; ei += 1) {
       assignEdgeVars(vars, edgePairs[ei][0], edgePairs[ei][1]);
@@ -3151,12 +3315,20 @@
 
     state.lastWcoSurface = { rgb: wcoRes.rgb, alpha: wcoRes.alpha };
 
+    var umTypoEntry = regionTypo.usageMonitor || { fg: '', ff: '', fs: '' };
     return {
       isLight: isLight,
       S: S,
       acc: acc,
       wcoRes: wcoRes,
       regionTypo: regionTypo,
+      umFontScale: umFontScale,
+      umMeta: {
+        hasFg: Boolean(umTypoEntry.fg),
+        hasFf: Boolean(umTypoEntry.ff),
+        hasFs: Boolean(umFontScale),
+        hasCustomRadius: umHasCustomRadius,
+      },
       assistantBlurActive: assistantBlurActive,
       vars: vars,
       structuralSig: structuralSig,
@@ -3198,6 +3370,7 @@
       root.style.removeProperty('--prism-wco-pill-top');
       root.style.removeProperty('--prism-wco-pill-h');
       root.style.removeProperty('--prism-bg-topbar');
+      root.style.removeProperty('--prism-um-font-scale');
     }
     state.appliedVars = {};
     state.lastHoleClip = '';
@@ -3254,6 +3427,7 @@
       '#' + TOPBAR_PILLS_ID + ' {\n' +
       '  inset: 0 !important;\n' +
       '  background: transparent !important;\n' +
+      '  contain: layout style;\n' +
       '}\n' +
       GW + ' #' + TOPBAR_PILLS_ID + ',\n' +
       GW + '[' + WCO_ATTR + '="transparent"] #' + WCO_PILL_ID + ' {\n' +
@@ -3409,14 +3583,17 @@
       '  background-color: transparent !important;\n' +
       '  background-image: none !important;\n' +
       '  clip-path: var(--prism-hole-clip, none);\n' +
-      '  contain: layout style;\n' +
+      '  contain: layout style paint;\n' +
       '}\n' +
       '#' + STAGE_ID + ' *, #' + FX_CANVAS_ID + ' {\n' +
       '  pointer-events: none !important;\n' +
       '  user-select: none !important;\n' +
       '}\n' +
       '#' + FX_CANVAS_ID + ' {\n' +
+      '  width: 100vw;\n' +
+      '  height: 100vh;\n' +
       '  clip-path: var(--prism-hole-clip, none);\n' +
+      '  contain: strict;\n' +
       '}\n' +
       '#' + STAGE_ID + ' .agy-prism-media-wrap {\n' +
       '  position: absolute;\n' +
@@ -4536,9 +4713,28 @@
     }
 
     // Both islands & flush suppress trailing ::after edge dividers on main/side panel bodies
+    // and switch right aux pane carrier to `usageMonitor` tokens when hosting Usage & Speed Monitor sidecar iframe.
     out.push(
       GW + ' :is([data-main-content-body], .agy-sheet [data-side-panel-body], [data-side-panel-body])::after {\n' +
       '  display: none !important;\n' +
+      '}\n' +
+      GW + ' [data-testid="aux-pane-split"] > :is(div, aside, section):last-child:not(:first-child):not([hidden]):not([aria-hidden="true"])' + NOT_HOLE + ':has(iframe[src*="usage-monitor"]) {\n' +
+      '  border-style: solid !important;\n' +
+      '  border-color: var(--prism-border-usage-monitor) !important;\n' +
+      '  border-width: var(--prism-bw-usage-monitor-top, 1px) var(--prism-bw-usage-monitor-right, 1px) var(--prism-bw-usage-monitor-bottom, 1px) var(--prism-bw-usage-monitor-left, 1px) !important;\n' +
+      '  border-radius: var(--prism-r-usage-monitor) !important;\n' +
+      '  box-shadow: var(--prism-shadow-usage-monitor) !important;\n' +
+      '}\n' +
+      GW + ' [data-testid="aux-pane-split"] > :is(div, aside, section):last-child:not(:first-child):not([hidden]):not([aria-hidden="true"])' + NOT_HOLE + ':has(iframe[src*="usage-monitor"])::before {\n' +
+      '  background-color: var(--prism-surface-usage-monitor) !important;\n' +
+      '  background-image: var(--prism-sheen-usage-monitor) !important;\n' +
+      '  backdrop-filter: var(--prism-usage-monitor-backdrop) !important;\n' +
+      '  -webkit-backdrop-filter: var(--prism-usage-monitor-backdrop) !important;\n' +
+      '  box-shadow: inset 0 1px 0 var(--prism-specular-usage-monitor) !important;\n' +
+      '}\n' +
+      GW + ' iframe[src*="usage-monitor"] {\n' +
+      '  background: transparent !important;\n' +
+      '  background-color: transparent !important;\n' +
       '}'
     );
 
@@ -4729,20 +4925,25 @@
   }
 
   function applyCaretStyle(cfg) {
-    var existing = doc.getElementById(CARET_STYLE_ID);
+    var existing = state.caretStyleElRef && state.caretStyleElRef.isConnected ? state.caretStyleElRef : doc.getElementById(CARET_STYLE_ID);
     var color = cfg.caretColor || 'var(--prism-accent)';
     if (!state.skinEnabled) {
       if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+      state.caretStyleElRef = null;
       state.lastCaretSig = '';
       return;
     }
-    if (existing && state.lastCaretSig === color) return;
+    if (existing && state.lastCaretSig === color) {
+      state.caretStyleElRef = existing;
+      return;
+    }
     state.lastCaretSig = color;
     if (!existing) {
       existing = doc.createElement('style');
       existing.id = CARET_STYLE_ID;
       (doc.head || doc.documentElement).appendChild(existing);
     }
+    state.caretStyleElRef = existing;
     existing.textContent =
       'html[' + GLASS_ATTR + '="ready"] :is(textarea, input:not([type="range"]):not([type="checkbox"]):not([type="color"]), [contenteditable="true"]) { caret-color: ' +
       color +
@@ -4767,13 +4968,13 @@
     return m ? Math.max(0, Number(m[1])) : 0;
   }
 
-  function measureClippedBrowserHole(holeEl, vw, vh) {
+  function measureClippedBrowserHole(holeEl, vw, vh, ancCache) {
     if (!holeEl || !holeEl.getBoundingClientRect) return null;
     try {
-      var hcs = getComputedStyle(holeEl);
-      if (hcs.display === 'none' || hcs.visibility === 'hidden') return null;
       var raw = holeEl.getBoundingClientRect();
       if (raw.width <= 0.5 || raw.height <= 0.5) return null;
+      var hcs = getComputedStyle(holeEl);
+      if (hcs.display === 'none' || hcs.visibility === 'hidden') return null;
 
       var left = Math.max(0, raw.left);
       var top = Math.max(0, raw.top);
@@ -4786,43 +4987,60 @@
 
       var anc = holeEl.parentElement;
       while (anc && anc !== doc.body && anc !== doc.documentElement) {
-        var acs = getComputedStyle(anc);
-        if (acs.display === 'none' || acs.visibility === 'hidden') return null;
-        var ovX = acs.overflowX || acs.overflow || 'visible';
-        var ovY = acs.overflowY || acs.overflow || 'visible';
-        if (ovX !== 'visible' || ovY !== 'visible') {
-          var ar = anc.getBoundingClientRect();
-          var bTop = parseFloat(acs.borderTopWidth) || 0;
-          var bRight = parseFloat(acs.borderRightWidth) || 0;
-          var bBot = parseFloat(acs.borderBottomWidth) || 0;
-          var bLeft = parseFloat(acs.borderLeftWidth) || 0;
+        var cached = ancCache ? ancCache.get(anc) : null;
+        if (!cached) {
+          var acs = getComputedStyle(anc);
+          var hidden = acs.display === 'none' || acs.visibility === 'hidden';
+          var ovX = acs.overflowX || acs.overflow || 'visible';
+          var ovY = acs.overflowY || acs.overflow || 'visible';
+          var clipped = !hidden && (ovX !== 'visible' || ovY !== 'visible');
+          cached = {
+            hidden: hidden,
+            clipped: clipped,
+            ovX: ovX,
+            ovY: ovY,
+            ar: clipped ? anc.getBoundingClientRect() : null,
+            bTop: clipped ? parseFloat(acs.borderTopWidth) || 0 : 0,
+            bRight: clipped ? parseFloat(acs.borderRightWidth) || 0 : 0,
+            bBot: clipped ? parseFloat(acs.borderBottomWidth) || 0 : 0,
+            bLeft: clipped ? parseFloat(acs.borderLeftWidth) || 0 : 0,
+            atl: clipped ? parseCornerPx(acs.borderTopLeftRadius) : 0,
+            atr: clipped ? parseCornerPx(acs.borderTopRightRadius) : 0,
+            abr: clipped ? parseCornerPx(acs.borderBottomRightRadius) : 0,
+            abl: clipped ? parseCornerPx(acs.borderBottomLeftRadius) : 0,
+          };
+          if (ancCache) ancCache.set(anc, cached);
+        }
+        if (cached.hidden) return null;
+        if (cached.clipped) {
+          var ar = cached.ar;
+          var bTop = cached.bTop;
+          var bRight = cached.bRight;
+          var bBot = cached.bBot;
+          var bLeft = cached.bLeft;
           var inLeft = ar.left + bLeft;
           var inTop = ar.top + bTop;
           var inRight = ar.right - bRight;
           var inBottom = ar.bottom - bBot;
 
-          if (ovX !== 'visible') {
+          if (cached.ovX !== 'visible') {
             left = Math.max(left, inLeft);
             right = Math.min(right, inRight);
           }
-          if (ovY !== 'visible') {
+          if (cached.ovY !== 'visible') {
             top = Math.max(top, inTop);
             bottom = Math.min(bottom, inBottom);
           }
 
-          var atl = parseCornerPx(acs.borderTopLeftRadius);
-          var atr = parseCornerPx(acs.borderTopRightRadius);
-          var abr = parseCornerPx(acs.borderBottomRightRadius);
-          var abl = parseCornerPx(acs.borderBottomLeftRadius);
           var eps = 2.5;
           var touchL = Math.abs(left - inLeft) <= eps || Math.abs(left - ar.left) <= bLeft + eps;
           var touchR = Math.abs(right - inRight) <= eps || Math.abs(right - ar.right) <= bRight + eps;
           var touchT = Math.abs(top - inTop) <= eps || Math.abs(top - ar.top) <= bTop + eps;
           var touchB = Math.abs(bottom - inBottom) <= eps || Math.abs(bottom - ar.bottom) <= bBot + eps;
-          if (touchT && touchL && atl > tl) tl = atl;
-          if (touchT && touchR && atr > tr) tr = atr;
-          if (touchB && touchR && abr > br) br = abr;
-          if (touchB && touchL && abl > bl) bl = abl;
+          if (touchT && touchL && cached.atl > tl) tl = cached.atl;
+          if (touchT && touchR && cached.atr > tr) tr = cached.atr;
+          if (touchB && touchR && cached.abr > br) br = cached.abr;
+          if (touchB && touchL && cached.abl > bl) bl = cached.abl;
         }
         anc = anc.parentElement;
       }
@@ -4886,6 +5104,8 @@
       holeResizeObs = null;
     }
     state.holeObservedNodes = [];
+    state.activeHoleNodes = [];
+    state.activeHoleAncestors = [];
     if (holeMutRaf) {
       W.cancelAnimationFrame(holeMutRaf);
       holeMutRaf = 0;
@@ -4912,17 +5132,109 @@
     holeRaf = W.requestAnimationFrame(step);
   }
 
+  function updateActiveHoleTracking(holeNodes) {
+    var nodes = [];
+    var ancs = [];
+    if (holeNodes && holeNodes.length) {
+      for (var i = 0; i < holeNodes.length; i += 1) {
+        var hEl = holeNodes[i];
+        if (!hEl) continue;
+        nodes.push(hEl);
+        var cur = hEl;
+        while (cur && cur !== doc.documentElement) {
+          if (ancs.indexOf(cur) < 0) ancs.push(cur);
+          if (cur === doc.body) break;
+          cur = cur.parentElement;
+        }
+      }
+    }
+    state.activeHoleNodes = nodes;
+    state.activeHoleAncestors = ancs;
+  }
+
   function ensureHoleActiveObservers(holeNodes) {
+    updateActiveHoleTracking(holeNodes);
     if (!holeSubObs && W.MutationObserver && doc.body) {
       holeSubObs = new MutationObserver(function (muts) {
         if (destroyed || !state.skinEnabled) return;
         var hasSplitTransition = false;
-        for (var i = 0; i < muts.length; i += 1) {
-          if (muts[i].attributeName === 'data-split-transition') {
-            hasSplitTransition = true;
-            break;
+        var hasRelevant = !Array.isArray(muts);
+        var trackedHoles = state.activeHoleNodes;
+        var trackedAncs = state.activeHoleAncestors;
+        if (!hasRelevant && trackedHoles.length > 0) {
+          for (var hi = 0; hi < trackedHoles.length; hi += 1) {
+            if (!trackedHoles[hi] || !trackedHoles[hi].isConnected) {
+              hasRelevant = true;
+              break;
+            }
           }
         }
+        if (Array.isArray(muts)) {
+          for (var i = 0; i < muts.length; i += 1) {
+            var m = muts[i];
+            if (!m) continue;
+            var mt = m.target;
+            var mtEl = mt && mt.nodeType === 1 ? mt : mt && mt.parentElement;
+            if (mtEl && (isPrismOwnNode(mtEl) || (mtEl.closest && mtEl.closest('[data-agy-prism-layer="1"], #' + FX_CANVAS_ID)))) {
+              continue;
+            }
+            if (m.type === 'attributes') {
+              var attrName = m.attributeName;
+              if (attrName === 'data-split-transition') {
+                hasSplitTransition = true;
+                hasRelevant = true;
+                break;
+              }
+              if (attrName === 'data-browser-hole' || attrName === 'data-has-browser-hole') {
+                hasRelevant = true;
+                break;
+              }
+              if (
+                !trackedHoles.length ||
+                (mtEl && (trackedAncs.indexOf(mtEl) >= 0 || (mtEl.parentElement && trackedAncs.indexOf(mtEl.parentElement) >= 0)))
+              ) {
+                hasRelevant = true;
+              }
+              continue;
+            }
+            if (hasRelevant) continue;
+            if (!trackedHoles.length) {
+              hasRelevant = true;
+              continue;
+            }
+            if (mtEl && trackedAncs.indexOf(mtEl) >= 0) {
+              hasRelevant = true;
+              continue;
+            }
+            var added = m.addedNodes;
+            if (added && added.length) {
+              for (var ai = 0; ai < added.length; ai += 1) {
+                var an = added[ai];
+                if (!an || an.nodeType !== 1 || isPrismOwnNode(an)) continue;
+                if (
+                  an.hasAttribute &&
+                  (an.hasAttribute('data-browser-hole') ||
+                    an.hasAttribute('data-has-browser-hole') ||
+                    an.hasAttribute('data-split-transition'))
+                ) {
+                  if (an.hasAttribute('data-split-transition')) hasSplitTransition = true;
+                  hasRelevant = true;
+                  break;
+                }
+                var atag = an.tagName ? String(an.tagName).toUpperCase() : '';
+                if (an.firstElementChild && UM_CONTAINER_TAGS[atag] && typeof an.querySelector === 'function') {
+                  try {
+                    if (an.querySelector('[data-browser-hole], [data-split-transition]')) {
+                      hasRelevant = true;
+                      break;
+                    }
+                  } catch (_) {}
+                }
+              }
+            }
+          }
+        }
+        if (!hasRelevant) return;
         if (hasSplitTransition) {
           if (holeMutRaf && typeof W.cancelAnimationFrame === 'function') {
             W.cancelAnimationFrame(holeMutRaf);
@@ -5012,9 +5324,9 @@
         state.lastAppliedStageClip = '';
         state.lastAppliedFxClip = '';
         root.style.removeProperty('--prism-hole-clip');
-        var stClear = doc.getElementById(STAGE_ID);
+        var stClear = state.stageElRef && state.stageElRef.isConnected ? state.stageElRef : doc.getElementById(STAGE_ID);
         if (stClear) stClear.style.clipPath = '';
-        var fxClear = doc.getElementById(FX_CANVAS_ID);
+        var fxClear = state.fxCanvasRef && state.fxCanvasRef.isConnected ? state.fxCanvasRef : doc.getElementById(FX_CANVAS_ID);
         if (fxClear) fxClear.style.clipPath = '';
       }
       return '';
@@ -5024,9 +5336,10 @@
 
     var vw = Math.max(1, W.innerWidth || root.clientWidth || 1440);
     var vh = Math.max(1, W.innerHeight || root.clientHeight || 900);
+    var ancCache = holeNodes.length > 1 && typeof Map === 'function' ? new Map() : null;
     var subpaths = [];
     for (var i = 0; i < holeNodes.length; i += 1) {
-      var m = measureClippedBrowserHole(holeNodes[i], vw, vh);
+      var m = measureClippedBrowserHole(holeNodes[i], vw, vh, ancCache);
       if (m) subpaths.push(buildCcwRoundedHolePath(m));
     }
 
@@ -5036,13 +5349,15 @@
       if (nextClip) root.style.setProperty('--prism-hole-clip', nextClip);
       else root.style.removeProperty('--prism-hole-clip');
     }
-    var stageEl = doc.getElementById(STAGE_ID);
+    var stageEl = state.stageElRef && state.stageElRef.isConnected ? state.stageElRef : doc.getElementById(STAGE_ID);
+    if (stageEl) state.stageElRef = stageEl;
     if (stageEl && (state.lastAppliedStageClip !== nextClip || state.lastAppliedStageEl !== stageEl)) {
       stageEl.style.clipPath = nextClip;
       state.lastAppliedStageClip = nextClip;
       state.lastAppliedStageEl = stageEl;
     }
-    var fxEl = doc.getElementById(FX_CANVAS_ID);
+    var fxEl = state.fxCanvasRef && state.fxCanvasRef.isConnected ? state.fxCanvasRef : doc.getElementById(FX_CANVAS_ID);
+    if (fxEl) state.fxCanvasRef = fxEl;
     if (fxEl && (state.lastAppliedFxClip !== nextClip || state.lastAppliedFxEl !== fxEl)) {
       fxEl.style.clipPath = nextClip;
       state.lastAppliedFxClip = nextClip;
@@ -5068,7 +5383,12 @@
       fxEl.style.display = next ? '' : 'none';
     }
     if (!next) {
+      if (state.fxRaf) {
+        try { W.cancelAnimationFrame(state.fxRaf); } catch (_) {}
+        state.fxRaf = 0;
+      }
       state.fxParticles = [];
+      state.fxTrailPoints = [];
     }
     if (next) {
       syncBrowserHoleCutout();
@@ -5121,13 +5441,12 @@
   // ---------------------------------------------------------------------------
   // Cross-Origin Sidecar Iframe Theme Sync Bridge (`theme-change`)
   // ---------------------------------------------------------------------------
-  function syncSidecarIframes(cfg) {
+  function syncSidecarIframes(cfg, tokOpt) {
     if (!doc.querySelectorAll) return;
     var isLight = state.effectiveTheme === 'light';
-    var schemePair = COLOR_SCHEMES[cfg.colorScheme] || COLOR_SCHEMES['prism-default'];
-    var S = isLight ? schemePair.light : schemePair.dark;
-    var acc = resolveAccent(cfg, S, isLight);
-    var sig = [state.effectiveTheme, cfg.colorScheme, acc.hex, cfg.layoutMode].join('|');
+    var S = tokOpt && tokOpt.S ? tokOpt.S : (isLight ? (COLOR_SCHEMES[cfg.colorScheme] || COLOR_SCHEMES['prism-default']).light : (COLOR_SCHEMES[cfg.colorScheme] || COLOR_SCHEMES['prism-default']).dark);
+    var acc = tokOpt && tokOpt.acc ? tokOpt.acc : resolveAccent(cfg, S, isLight);
+    var sig = state.effectiveTheme + '|' + cfg.colorScheme + '|' + acc.hex + '|' + cfg.layoutMode;
     if (sig === state.lastSidecarSig) return;
     state.lastSidecarSig = sig;
 
@@ -5181,7 +5500,7 @@
   // ---------------------------------------------------------------------------
   function ensureStage() {
     if (!doc.body) return null;
-    var stage = doc.getElementById(STAGE_ID);
+    var stage = state.stageElRef && state.stageElRef.isConnected ? state.stageElRef : doc.getElementById(STAGE_ID);
     if (!stage) {
       stage = doc.createElement('div');
       stage.id = STAGE_ID;
@@ -5197,6 +5516,7 @@
       stage.setAttribute('data-no-translate', 'true');
       stage.setAttribute('data-ag-no-i18n', '1');
     }
+    state.stageElRef = stage;
     stage.inert = true;
     stage.setAttribute('inert', '');
     stage.setAttribute('aria-hidden', 'true');
@@ -6555,6 +6875,7 @@
     var mountSeq = ++state.mediaMountSeq;
     clearInterval(state.slideTimer);
     state.slideTimer = 0;
+    state.slideRestartFn = null;
     clearTimeout(state.pendingMediaTimer);
     state.pendingMediaTimer = 0;
     // Immediately tear down any fading-out media wraps so rapid wallpaper switches never starve the 6-socket plugin:// pool.
@@ -6787,40 +7108,51 @@
         var intervalSec = cfg.pictureSlideSeconds > 0 ? cfg.pictureSlideSeconds : 30;
         preloadUpcomingSlide();
         if (httpList.length > 1) {
-          state.slideTimer = setInterval(function () {
-            if (state.cfg.paused || state.autoPaused) return;
-            var incoming = frontIsA ? imgB : imgA;
-            var outgoing = frontIsA ? imgA : imgB;
-            var attempts = 0;
-            var tryNextSlide = function () {
-              if (destroyed || mountSeq !== state.mediaMountSeq) return;
-              state.slideIdx = (state.slideIdx + 1) % httpList.length;
-              var swapIn = function () {
+          var armSlideInterval = function () {
+            if (destroyed || !state.skinEnabled || mountSeq !== state.mediaMountSeq) return;
+            if (state.slideTimer || doc.hidden || state.cfg.paused || state.autoPaused) return;
+            state.slideTimer = setInterval(function () {
+              if (destroyed || !state.skinEnabled || mountSeq !== state.mediaMountSeq) {
+                clearInterval(state.slideTimer);
+                state.slideTimer = 0;
+                return;
+              }
+              if (doc.hidden || state.cfg.paused || state.autoPaused) return;
+              var incoming = frontIsA ? imgB : imgA;
+              var outgoing = frontIsA ? imgA : imgB;
+              var attempts = 0;
+              var tryNextSlide = function () {
                 if (destroyed || mountSeq !== state.mediaMountSeq) return;
-                if (!(incoming.naturalWidth > 0)) return;
-                incoming.style.opacity = '';
-                outgoing.style.opacity = '0';
-                frontIsA = !frontIsA;
-                preloadUpcomingSlide();
+                state.slideIdx = (state.slideIdx + 1) % httpList.length;
+                var swapIn = function () {
+                  if (destroyed || mountSeq !== state.mediaMountSeq) return;
+                  if (!(incoming.naturalWidth > 0)) return;
+                  incoming.style.opacity = '';
+                  outgoing.style.opacity = '0';
+                  frontIsA = !frontIsA;
+                  preloadUpcomingSlide();
+                };
+                incoming.onload = function () {
+                  var dec = typeof incoming.decode === 'function' ? incoming.decode() : null;
+                  if (dec && typeof dec.then === 'function') dec.then(swapIn, swapIn);
+                  else swapIn();
+                };
+                attachStageImageSrc(
+                  incoming,
+                  httpList[state.slideIdx],
+                  pluginList[state.slideIdx] || '',
+                  nextWrap,
+                  function () {
+                    attempts += 1;
+                    if (attempts < httpList.length) tryNextSlide();
+                  }
+                );
               };
-              incoming.onload = function () {
-                var dec = typeof incoming.decode === 'function' ? incoming.decode() : null;
-                if (dec && typeof dec.then === 'function') dec.then(swapIn, swapIn);
-                else swapIn();
-              };
-              attachStageImageSrc(
-                incoming,
-                httpList[state.slideIdx],
-                pluginList[state.slideIdx] || '',
-                nextWrap,
-                function () {
-                  attempts += 1;
-                  if (attempts < httpList.length) tryNextSlide();
-                }
-              );
-            };
-            tryNextSlide();
-          }, Math.max(5, intervalSec) * 1000);
+              tryNextSlide();
+            }, Math.max(5, intervalSec) * 1000);
+          };
+          state.slideRestartFn = armSlideInterval;
+          armSlideInterval();
         }
       };
       var onSlideDecoded = function () {
@@ -7035,6 +7367,7 @@
 
         nextWrap.appendChild(video);
         state.activeVideo = video;
+        syncLifecycleTimers();
 
         // Freeze outgoing 4K60 decoder immediately so incoming video decodes frame 1 without GPU contention.
         if (prevWrap) pauseWrapMedia(prevWrap);
@@ -7110,7 +7443,10 @@
           video.__prismMseActive = false;
           clearTimeout(state.pendingMediaTimer);
           state.pendingMediaTimer = 0;
-          if (state.activeVideo === video) state.activeVideo = null;
+          if (state.activeVideo === video) {
+            state.activeVideo = null;
+            syncLifecycleTimers();
+          }
           try {
             video.pause();
             video.removeAttribute('src');
@@ -7214,7 +7550,10 @@
             video.__prismPriming = false;
             clearTimeout(state.pendingMediaTimer);
             state.pendingMediaTimer = 0;
-            if (state.activeVideo === video) state.activeVideo = null;
+            if (state.activeVideo === video) {
+            state.activeVideo = null;
+            syncLifecycleTimers();
+          }
             try {
               video.pause();
               video.removeAttribute('src');
@@ -8017,7 +8356,7 @@
       clearLifecycleTimers();
       return;
     }
-    var needBlurPoll = Boolean((state.cfg && state.cfg.pauseOnBlur) || state.autoPaused);
+    var needBlurPoll = Boolean(!doc.hidden && ((state.cfg && state.cfg.pauseOnBlur) || state.pauseReason === 'blur'));
     if (needBlurPoll) {
       if (!state.blurPollTimer) {
         state.blurPollTimer = setInterval(function () {
@@ -8025,7 +8364,8 @@
             clearLifecycleTimers();
             return;
           }
-          if (state.cfg.pauseOnBlur || state.autoPaused) evaluateAutoPause();
+          if (doc.hidden) return;
+          if (state.cfg.pauseOnBlur || state.pauseReason === 'blur') evaluateAutoPause();
         }, 3000);
       }
     } else if (state.blurPollTimer) {
@@ -8052,6 +8392,17 @@
       clearInterval(state.videoWatchTimer);
       state.videoWatchTimer = 0;
     }
+
+    if (state.slideRestartFn) {
+      if (doc.hidden || (state.cfg && state.cfg.paused) || state.autoPaused) {
+        if (state.slideTimer) {
+          clearInterval(state.slideTimer);
+          state.slideTimer = 0;
+        }
+      } else if (!state.slideTimer) {
+        state.slideRestartFn();
+      }
+    }
   }
 
   function evaluateAutoPause() {
@@ -8073,6 +8424,16 @@
       var wokeFromHidden = state.autoPaused && !nextPaused;
       state.autoPaused = nextPaused;
       state.pauseReason = reason;
+      if (nextPaused) {
+        if (state.fxRaf) {
+          try { W.cancelAnimationFrame(state.fxRaf); } catch (_) {}
+          state.fxRaf = 0;
+        }
+        if (state.parallaxRaf) {
+          try { W.cancelAnimationFrame(state.parallaxRaf); } catch (_) {}
+          state.parallaxRaf = 0;
+        }
+      }
       syncMediaPlaybackState();
       syncLifecycleTimers();
       if (wokeFromHidden && state.activeWrap) {
@@ -8106,6 +8467,14 @@
     listen(doc, 'visibilitychange', function () {
       clearTimeout(state.hiddenTimer);
       if (doc.hidden) {
+        if (state.fxRaf) {
+          try { W.cancelAnimationFrame(state.fxRaf); } catch (_) {}
+          state.fxRaf = 0;
+        }
+        if (state.parallaxRaf) {
+          try { W.cancelAnimationFrame(state.parallaxRaf); } catch (_) {}
+          state.parallaxRaf = 0;
+        }
         // 1200ms debounce prevents black-screen flicker during quick virtual-desktop switches.
         state.hiddenTimer = setTimeout(function () {
           state.hiddenDebounced = Boolean(doc.hidden);
@@ -8166,7 +8535,7 @@
   // ---------------------------------------------------------------------------
   function stepParallax() {
     state.parallaxRaf = 0;
-    if (destroyed || !state.skinEnabled || !state.cfg.parallaxEnabled || !state.activeWrap) return;
+    if (destroyed || !state.skinEnabled || doc.hidden || state.autoPaused || !state.cfg.parallaxEnabled || !state.activeWrap) return;
     var now = Date.now();
     if (state.cfg.fpsCap > 0) {
       var minInterval = Math.floor(1000 / state.cfg.fpsCap) - 2;
@@ -8187,13 +8556,58 @@
     }
   }
 
+  function getFxClickMode(cfg) {
+    var m = cfg && cfg.fxClickMode ? String(cfg.fxClickMode).toLowerCase() : 'ripple';
+    return m === 'ripple' || m === 'spark' || m === 'both' || m === 'off' ? m : 'ripple';
+  }
+
+  function getFxTrailMode(cfg) {
+    var m = cfg && cfg.fxTrailMode ? String(cfg.fxTrailMode).toLowerCase() : 'dust';
+    return m === 'comet' || m === 'dust' || m === 'off' ? m : 'dust';
+  }
+
+  function hasActiveFx(cfg) {
+    return Boolean(cfg && cfg.fxEnabled && (getFxClickMode(cfg) !== 'off' || getFxTrailMode(cfg) !== 'off'));
+  }
+
   function ensureFxCanvas() {
-    var c = doc.getElementById(FX_CANVAS_ID);
-    if (!state.skinEnabled || !state.cfg.fxEnabled) {
+    var c = state.fxCanvasRef && state.fxCanvasRef.isConnected ? state.fxCanvasRef : doc.getElementById(FX_CANVAS_ID);
+    if (!state.skinEnabled || !hasActiveFx(state.cfg)) {
+      if (state.fxRaf) {
+        try { W.cancelAnimationFrame(state.fxRaf); } catch (_) {}
+        state.fxRaf = 0;
+      }
+      state.fxParticles.length = 0;
+      state.fxTrailPoints.length = 0;
       if (c && c.parentNode) c.parentNode.removeChild(c);
+      state.fxCanvasRef = null;
+      state.fxCtxRef = null;
       state.lastAppliedFxClip = '';
       state.lastAppliedFxEl = null;
       return null;
+    }
+    var clickMode = getFxClickMode(state.cfg);
+    var trailMode = getFxTrailMode(state.cfg);
+    var prunedFx = false;
+    if (trailMode !== 'comet' && state.fxTrailPoints.length) {
+      state.fxTrailPoints.length = 0;
+      prunedFx = true;
+    }
+    if ((clickMode === 'off' || trailMode === 'off') && state.fxParticles.length) {
+      var keptLen = 0;
+      for (var fi = 0; fi < state.fxParticles.length; fi += 1) {
+        var fp = state.fxParticles[fi];
+        if (trailMode === 'off' && fp.kind === 'dust') {
+          prunedFx = true;
+          continue;
+        }
+        if (clickMode === 'off' && (fp.kind === 'ripple' || fp.kind === 'spark')) {
+          prunedFx = true;
+          continue;
+        }
+        state.fxParticles[keptLen++] = fp;
+      }
+      state.fxParticles.length = keptLen;
     }
     if (!c && doc.body) {
       c = doc.createElement('canvas');
@@ -8203,11 +8617,14 @@
       c.setAttribute('translate', 'no');
       c.setAttribute('data-no-translate', 'true');
       c.setAttribute('data-ag-no-i18n', '1');
-      c.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:43;';
+      c.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:43;contain:strict;';
       doc.body.appendChild(c);
+      state.fxCtxRef = null;
     }
+    state.fxCanvasRef = c || null;
     if (c) {
-      if (c.style) c.style.display = state.wallpaperReady ? '' : 'none';
+      var wantDisp = state.wallpaperReady ? '' : 'none';
+      if (c.style && c.style.display !== wantDisp) c.style.display = wantDisp;
       if (state.lastHoleClip && (state.lastAppliedFxClip !== state.lastHoleClip || state.lastAppliedFxEl !== c)) {
         c.style.clipPath = state.lastHoleClip;
         state.lastAppliedFxClip = state.lastHoleClip;
@@ -8218,6 +8635,13 @@
       if (c.width !== vw || c.height !== vh) {
         c.width = vw;
         c.height = vh;
+        state.fxCtxRef = null;
+      } else if (prunedFx && !state.fxParticles.length && !state.fxTrailPoints.length) {
+        var clearCtx = state.fxCtxRef || (c.getContext && c.getContext('2d'));
+        if (clearCtx) {
+          state.fxCtxRef = clearCtx;
+          clearCtx.clearRect(0, 0, c.width, c.height);
+        }
       }
     }
     return state.wallpaperReady ? c : null;
@@ -8225,8 +8649,26 @@
 
   function stepFx() {
     state.fxRaf = 0;
-    var canvas = ensureFxCanvas();
-    if (!canvas || !state.fxParticles.length) return;
+    if (destroyed || !state.skinEnabled || doc.hidden || state.autoPaused || !state.wallpaperReady || !hasActiveFx(state.cfg)) {
+      if (state.fxParticles.length || state.fxTrailPoints.length) {
+        state.fxParticles.length = 0;
+        state.fxTrailPoints.length = 0;
+        if (state.fxCtxRef && state.fxCanvasRef) {
+          try { state.fxCtxRef.clearRect(0, 0, state.fxCanvasRef.width, state.fxCanvasRef.height); } catch (_) {}
+        }
+      }
+      return;
+    }
+    if (!state.fxParticles.length && !state.fxTrailPoints.length) return;
+    var canvas = state.fxCanvasRef && state.fxCanvasRef.isConnected ? state.fxCanvasRef : ensureFxCanvas();
+    if (!canvas) return;
+    var vw = Math.max(1, Math.round(Number(W.innerWidth) || 1));
+    var vh = Math.max(1, Math.round(Number(W.innerHeight) || 1));
+    if (canvas.width !== vw || canvas.height !== vh) {
+      canvas.width = vw;
+      canvas.height = vh;
+      state.fxCtxRef = null;
+    }
     var now = Date.now();
     if (state.cfg.fpsCap > 0) {
       var minInterval = Math.floor(1000 / state.cfg.fpsCap) - 2;
@@ -8236,31 +8678,96 @@
       }
     }
     state.lastFxFrameAt = now;
-    var ctx = canvas.getContext('2d');
+    var ctx = state.fxCtxRef || (canvas.getContext && canvas.getContext('2d'));
     if (!ctx) return;
+    state.fxCtxRef = ctx;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    var next = [];
-    for (var i = 0; i < state.fxParticles.length; i += 1) {
-      var p = state.fxParticles[i];
+
+    // 1) Comet Ribbon Trail (`fxTrailMode === 'comet'`) — in-place compaction (0 array allocs/frame)
+    var trailArr = state.fxTrailPoints;
+    var tLen = 0;
+    for (var ti = 0; ti < trailArr.length; ti += 1) {
+      var tp = trailArr[ti];
+      tp.life -= 0.055;
+      if (tp.life <= 0) continue;
+      trailArr[tLen++] = tp;
+    }
+    trailArr.length = tLen;
+    if (tLen >= 2) {
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      var tDenom = tLen - 1;
+      for (var si = 1; si < tLen; si += 1) {
+        var prevPt = trailArr[si - 1];
+        var currPt = trailArr[si];
+        if (currPt.break) continue;
+        var ratio = si / tDenom;
+        var segLife = Math.min(prevPt.life, currPt.life);
+        ctx.beginPath();
+        ctx.moveTo(prevPt.x, prevPt.y);
+        ctx.lineTo(currPt.x, currPt.y);
+        ctx.lineWidth = 1.6 + ratio * 5.0;
+        ctx.strokeStyle = 'rgba(' + currPt.rgb + ', ' + (segLife * ratio * 0.22).toFixed(3) + ')';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(prevPt.x, prevPt.y);
+        ctx.lineTo(currPt.x, currPt.y);
+        ctx.lineWidth = 0.7 + ratio * 2.4;
+        ctx.strokeStyle = 'rgba(' + currPt.rgb + ', ' + (segLife * ratio * 0.76).toFixed(3) + ')';
+        ctx.stroke();
+      }
+      var headPt = trailArr[tLen - 1];
+      ctx.beginPath();
+      ctx.arc(headPt.x, headPt.y, 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(' + headPt.rgb + ', ' + (headPt.life * 0.85).toFixed(3) + ')';
+      ctx.fill();
+    }
+
+    // 2) Click Ripples, Radial Sparks & Stardust Particles — in-place compaction
+    var pArr = state.fxParticles;
+    var pLen = 0;
+    for (var i = 0; i < pArr.length; i += 1) {
+      var p = pArr[i];
       p.life -= p.decay;
       if (p.life <= 0) continue;
+      var prevX = p.x;
+      var prevY = p.y;
+      if (p.drag) {
+        p.vx *= p.drag;
+        p.vy *= p.drag;
+      }
       p.x += p.vx;
       p.y += p.vy;
-      p.r += p.grow;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      p.r = Math.max(0.35, p.r + p.grow);
       if (p.ring) {
-        ctx.strokeStyle = 'rgba(' + p.rgb + ', ' + (p.life * 0.55).toFixed(3) + ')';
-        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(' + p.rgb + ', ' + (p.life * 0.58).toFixed(3) + ')';
+        ctx.lineWidth = p.lineWidth || 1.6;
         ctx.stroke();
+      } else if (p.streak) {
+        ctx.beginPath();
+        ctx.moveTo(prevX - p.vx * 1.6, prevY - p.vy * 1.6);
+        ctx.lineTo(p.x, p.y);
+        ctx.lineCap = 'round';
+        ctx.lineWidth = Math.max(1, p.r * 0.9);
+        ctx.strokeStyle = 'rgba(' + p.rgb + ', ' + (p.life * 0.78).toFixed(3) + ')';
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(0.8, p.r * 0.75), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, ' + (p.life * 0.65).toFixed(3) + ')';
+        ctx.fill();
       } else {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(' + p.rgb + ', ' + (p.life * 0.65).toFixed(3) + ')';
         ctx.fill();
       }
-      next.push(p);
+      pArr[pLen++] = p;
     }
-    state.fxParticles = next;
-    if (next.length > 0) {
+    pArr.length = pLen;
+    if (pLen > 0 || tLen > 0) {
       state.fxRaf = W.requestAnimationFrame(stepFx);
     } else {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -8268,7 +8775,7 @@
   }
 
   function onPointerMove(e) {
-    if (destroyed || !state.skinEnabled || state.autoPaused) return;
+    if (destroyed || !state.skinEnabled || doc.hidden || state.autoPaused) return;
     var vw = Math.max(1, W.innerWidth);
     var vh = Math.max(1, W.innerHeight);
 
@@ -8311,24 +8818,53 @@
       if (!state.parallaxRaf) state.parallaxRaf = W.requestAnimationFrame(stepParallax);
     }
 
-    if (state.cfg.fxEnabled && state.wallpaperReady) {
+    var trailMode = getFxTrailMode(state.cfg);
+    if (state.cfg.fxEnabled && state.wallpaperReady && trailMode !== 'off') {
       var now = Date.now();
-      if (now - state.lastTrailAt > 28) {
-        state.lastTrailAt = now;
-        var rgb = state.accentRgbStr || '102, 157, 246';
-        state.fxParticles.push({
-          x: e.clientX,
-          y: e.clientY,
-          vx: (Math.random() - 0.5) * 0.8,
-          vy: (Math.random() - 0.5) * 0.8 - 0.3,
-          r: 2.2,
-          grow: 0.04,
-          life: 0.85,
-          decay: 0.045,
-          rgb: rgb,
-          ring: false,
-        });
-        if (!state.fxRaf) state.fxRaf = W.requestAnimationFrame(stepFx);
+      var rgb = state.accentRgbStr || '102, 157, 246';
+      if (trailMode === 'comet') {
+        if (now - state.lastTrailAt >= 12) {
+          var lastPt = state.fxTrailPoints.length ? state.fxTrailPoints[state.fxTrailPoints.length - 1] : null;
+          var ddx = lastPt ? e.clientX - lastPt.x : 999;
+          var ddy = lastPt ? e.clientY - lastPt.y : 999;
+          var distSq = ddx * ddx + ddy * ddy;
+          if (!lastPt || distSq >= 6.25) {
+            state.lastTrailAt = now;
+            state.fxTrailPoints.push({
+              x: e.clientX,
+              y: e.clientY,
+              life: 1,
+              rgb: rgb,
+              break: Boolean(lastPt && distSq > 67600),
+            });
+            if (state.fxTrailPoints.length > 28) {
+              state.fxTrailPoints.splice(0, state.fxTrailPoints.length - 28);
+            }
+            if (!state.fxRaf) state.fxRaf = W.requestAnimationFrame(stepFx);
+          }
+        }
+      } else if (trailMode === 'dust') {
+        if (now - state.lastTrailAt > 26) {
+          state.lastTrailAt = now;
+          state.fxParticles.push({
+            kind: 'dust',
+            x: e.clientX,
+            y: e.clientY,
+            vx: (Math.random() - 0.5) * 0.8,
+            vy: (Math.random() - 0.5) * 0.8 - 0.3,
+            r: 2.2,
+            grow: 0.04,
+            life: 0.85,
+            decay: 0.045,
+            rgb: rgb,
+            ring: false,
+            streak: false,
+          });
+          if (state.fxParticles.length > 96) {
+            state.fxParticles.splice(0, state.fxParticles.length - 96);
+          }
+          if (!state.fxRaf) state.fxRaf = W.requestAnimationFrame(stepFx);
+        }
       }
     }
   }
@@ -8343,7 +8879,7 @@
       !destroyed &&
       state.skinEnabled &&
       ((state.cfg && state.cfg.parallaxEnabled) ||
-        (state.cfg && state.cfg.fxEnabled) ||
+        (state.cfg && state.cfg.fxEnabled && getFxTrailMode(state.cfg) !== 'off') ||
         isSceneWeb ||
         isActiveSceneLiveIframe() ||
         (state.cfg && state.cfg.interactiveWeb && resolveEffectiveKind(state.item, state.cfg) === 'web'))
@@ -8389,34 +8925,65 @@
             );
           } catch (_) {}
         }
-        if (!state.cfg.fxEnabled || !state.wallpaperReady) return;
+        var clickMode = getFxClickMode(state.cfg);
+        if (!state.cfg.fxEnabled || !state.wallpaperReady || clickMode === 'off') return;
         var rgb = state.accentRgbStr || '102, 157, 246';
-        state.fxParticles.push({
-          x: e.clientX,
-          y: e.clientY,
-          vx: 0,
-          vy: 0,
-          r: 4,
-          grow: 1.8,
-          life: 1,
-          decay: 0.045,
-          rgb: rgb,
-          ring: true,
-        });
-        for (var i = 0; i < 6; i += 1) {
-          var ang = (Math.PI * 2 * i) / 6 + Math.random() * 0.4;
+        if (clickMode === 'ripple' || clickMode === 'both') {
           state.fxParticles.push({
+            kind: 'ripple',
             x: e.clientX,
             y: e.clientY,
-            vx: Math.cos(ang) * 1.9,
-            vy: Math.sin(ang) * 1.9,
-            r: 2.2,
-            grow: -0.02,
-            life: 0.95,
-            decay: 0.05,
+            vx: 0,
+            vy: 0,
+            r: 4,
+            grow: 2.0,
+            life: 1,
+            decay: 0.042,
+            lineWidth: 1.75,
             rgb: rgb,
-            ring: false,
+            ring: true,
+            streak: false,
           });
+          state.fxParticles.push({
+            kind: 'ripple',
+            x: e.clientX,
+            y: e.clientY,
+            vx: 0,
+            vy: 0,
+            r: 2,
+            grow: 1.25,
+            life: 0.72,
+            decay: 0.048,
+            lineWidth: 1.0,
+            rgb: rgb,
+            ring: true,
+            streak: false,
+          });
+        }
+        if (clickMode === 'spark' || clickMode === 'both') {
+          var sparkCount = 8;
+          for (var i = 0; i < sparkCount; i += 1) {
+            var ang = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.45;
+            var spd = 2.3 + Math.random() * 1.5;
+            state.fxParticles.push({
+              kind: 'spark',
+              x: e.clientX,
+              y: e.clientY,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              drag: 0.93,
+              r: 2.1,
+              grow: -0.025,
+              life: 0.95,
+              decay: 0.048,
+              rgb: rgb,
+              ring: false,
+              streak: true,
+            });
+          }
+        }
+        if (state.fxParticles.length > 96) {
+          state.fxParticles.splice(0, state.fxParticles.length - 96);
         }
         if (!state.fxRaf) state.fxRaf = W.requestAnimationFrame(stepFx);
       },
@@ -8604,7 +9171,7 @@
     var best = null;
     for (var i = 0; i < nodes.length; i += 1) {
       var el = nodes[i];
-      if (!el || (el.closest && el.closest(WELCOME_LOGO_EXCLUDE_ANCESTOR))) continue;
+      if (!el) continue;
       var hasDirectText = false;
       for (var c = 0; c < el.childNodes.length; c += 1) {
         if (el.childNodes[c].nodeType === 3 && (el.childNodes[c].nodeValue || '').trim().length > 0) {
@@ -8615,6 +9182,7 @@
       if (!hasDirectText) continue;
       var txt = (el.textContent || '').trim();
       if (txt.length < 3 || txt.length > 140) continue;
+      if (el.closest && el.closest(WELCOME_LOGO_EXCLUDE_ANCESTOR)) continue;
       if (el.querySelector && el.querySelector('h1, h2, h3, [role="heading"], [data-testid="agent-input-box"], .surface-composer-card, .agy-composer')) {
         continue;
       }
@@ -8657,14 +9225,13 @@
   }
 
   function detectWelcomeLogoInScope(scope) {
-    var result = { elMarks: [], pseudoMarks: [] };
+    var result = { elMarks: [], pseudoMarks: [], isNonEmpty: false };
     if (!scope || !scope.getBoundingClientRect) return result;
     var scopeRect = scope.getBoundingClientRect();
     if (scopeRect.width < 240 || scopeRect.height < 200) return result;
 
     // Layer 1: Explicit allowlist fast-path
-    var explicitSel = WELCOME_LOGO_EXPLICIT_SELECTORS.join(', ');
-    var explicitHits = scope.querySelectorAll ? scope.querySelectorAll(explicitSel) : [];
+    var explicitHits = scope.querySelectorAll ? scope.querySelectorAll(WELCOME_LOGO_EXPLICIT_SEL) : [];
     for (var ei = 0; ei < explicitHits.length; ei += 1) {
       var eh = explicitHits[ei];
       if (!eh || (eh.closest && eh.closest(WELCOME_LOGO_EXCLUDE_ANCESTOR))) continue;
@@ -8674,7 +9241,10 @@
 
     // Empty-Conversation Structural Gate (100% Language-Agnostic)
     var gate = evaluateEmptyConversationScope(scope);
-    if (!gate.empty) return result;
+    if (!gate.empty) {
+      result.isNonEmpty = true;
+      return result;
+    }
 
     var comp = resolvePaneComposer(scope, scopeRect);
     var heading = findGreetingHeading(scope, scopeRect, comp);
@@ -8687,8 +9257,12 @@
     var candidates = [];
     for (var i = 0; i < rawNodes.length; i += 1) {
       var el = rawNodes[i];
-      if (!el || (el.closest && el.closest(WELCOME_LOGO_EXCLUDE_ANCESTOR))) continue;
+      if (!el) continue;
       var tag = el.tagName ? el.tagName.toUpperCase() : '';
+      if (tag === 'DIV' || tag === 'SPAN') {
+        if (el.childElementCount !== 0 || (el.textContent || '').trim() !== '') continue;
+      }
+      if (el.closest && el.closest(WELCOME_LOGO_EXCLUDE_ANCESTOR)) continue;
       if (tag === 'SVG') {
         if (el.parentElement && el.parentElement.closest && el.parentElement.closest('svg')) continue;
         var svgTexts = el.querySelectorAll ? el.querySelectorAll('text, tspan') : [];
@@ -8708,7 +9282,6 @@
         if (!alreadyMarked && cs.visibility === 'hidden') continue;
         var isMaskedOrBgLeaf = false;
         if (tag === 'DIV' || tag === 'SPAN') {
-          if (el.childElementCount !== 0 || (el.textContent || '').trim() !== '') continue;
           var hasMaskImg = Boolean((cs.maskImage && cs.maskImage !== 'none') || (cs.webkitMaskImage && cs.webkitMaskImage !== 'none'));
           var hasBgUrl = Boolean(cs.backgroundImage && /url\(/i.test(cs.backgroundImage));
           if (!hasMaskImg && !hasBgUrl) continue;
@@ -8828,19 +9401,33 @@
   }
 
   function clearWelcomeLogoMarks() {
-    if (doc.querySelectorAll) {
+    var i;
+    for (i = 0; i < state.welcomeLogoMarkedEls.length; i += 1) {
+      try { state.welcomeLogoMarkedEls[i].removeAttribute(WELCOME_LOGO_MARK); } catch (_) {}
+    }
+    for (i = 0; i < state.welcomeLogoMarkedPseudos.length; i += 1) {
+      try { state.welcomeLogoMarkedPseudos[i].el.removeAttribute(WELCOME_LOGO_PSEUDO_MARK); } catch (_) {}
+    }
+    if (state.welcomeLogoEverMarked && doc.querySelectorAll) {
       var prev = doc.querySelectorAll('[' + WELCOME_LOGO_MARK + '], [' + WELCOME_LOGO_PSEUDO_MARK + ']');
-      for (var i = 0; i < prev.length; i += 1) {
+      for (i = 0; i < prev.length; i += 1) {
         prev[i].removeAttribute(WELCOME_LOGO_MARK);
         prev[i].removeAttribute(WELCOME_LOGO_PSEUDO_MARK);
       }
     }
+    state.welcomeLogoMarkedEls = [];
+    state.welcomeLogoMarkedPseudos = [];
+    state.welcomeLogoEverMarked = false;
     state.welcomeLogoHiddenCount = 0;
   }
 
   function disconnectWelcomeLogoObserver() {
     clearTimeout(state.welcomeLogoTimer);
     state.welcomeLogoTimer = 0;
+    if (state.welcomeLogoRaf) {
+      try { W.cancelAnimationFrame(state.welcomeLogoRaf); } catch (_) {}
+      state.welcomeLogoRaf = 0;
+    }
     if (welcomeLogoObs) {
       try { welcomeLogoObs.disconnect(); } catch (_) {}
       welcomeLogoObs = null;
@@ -8862,7 +9449,9 @@
       state.welcomeLogoTimer = 0;
       if (destroyed || !state.skinEnabled || !state.cfg.hideWelcomeLogo) return;
       if (typeof W.requestAnimationFrame === 'function') {
-        W.requestAnimationFrame(function () {
+        if (state.welcomeLogoRaf) return;
+        state.welcomeLogoRaf = W.requestAnimationFrame(function () {
+          state.welcomeLogoRaf = 0;
           if (!destroyed && state.skinEnabled && state.cfg.hideWelcomeLogo) syncWelcomeLogo();
         });
       } else {
@@ -8871,30 +9460,58 @@
     }, 120);
   }
 
-  function isInsideKnownNonEmptyWelcomeScope(el) {
-    if (!el || !state.welcomeLogoNonEmptyScopes || !state.welcomeLogoNonEmptyScopes.length) return false;
-    for (var i = 0; i < state.welcomeLogoNonEmptyScopes.length; i += 1) {
-      var sc = state.welcomeLogoNonEmptyScopes[i];
-      if (sc && sc.isConnected && typeof sc.contains === 'function' && sc.contains(el)) {
-        return true;
+  function hasNonEmptyChatMarker(sc) {
+    if (!sc || !sc.isConnected) return false;
+    if (sc.querySelectorAll) {
+      var hits = sc.querySelectorAll(NON_EMPTY_CHAT_SEL);
+      for (var i = 0; i < hits.length; i += 1) {
+        if (!hits[i].closest || !hits[i].closest(COMPOSER_SUBTREE_SEL)) return true;
       }
     }
     return false;
   }
 
-  function invalidateNonEmptyWelcomeScopes(el) {
-    if (!state.welcomeLogoNonEmptyScopes || !state.welcomeLogoNonEmptyScopes.length) return;
-    var next = [];
+  function findKnownNonEmptyWelcomeScope(el) {
+    if (!el || !state.welcomeLogoNonEmptyScopes || !state.welcomeLogoNonEmptyScopes.length) return null;
     for (var i = 0; i < state.welcomeLogoNonEmptyScopes.length; i += 1) {
       var sc = state.welcomeLogoNonEmptyScopes[i];
-      if (!sc || !sc.isConnected) continue;
-      if (el && ((typeof sc.contains === 'function' && sc.contains(el)) || (typeof el.contains === 'function' && el.contains(sc)))) {
+      if (sc && sc.isConnected && typeof sc.contains === 'function' && sc.contains(el)) {
+        return sc;
+      }
+    }
+    return null;
+  }
+
+  function isInsideKnownNonEmptyWelcomeScope(el) {
+    return Boolean(findKnownNonEmptyWelcomeScope(el));
+  }
+
+  function invalidateNonEmptyWelcomeScopes(el) {
+    if (!state.welcomeLogoNonEmptyScopes || !state.welcomeLogoNonEmptyScopes.length) return false;
+    var next = [];
+    var evicted = false;
+    for (var i = 0; i < state.welcomeLogoNonEmptyScopes.length; i += 1) {
+      var sc = state.welcomeLogoNonEmptyScopes[i];
+      if (!sc || !sc.isConnected) {
+        evicted = true;
         continue;
       }
-      if (sc.querySelector && !sc.querySelector(NON_EMPTY_CHAT_SEL)) continue;
+      if (el && ((typeof sc.contains === 'function' && sc.contains(el)) || (typeof el.contains === 'function' && el.contains(sc)))) {
+        if (hasNonEmptyChatMarker(sc)) {
+          next.push(sc);
+        } else {
+          evicted = true;
+        }
+        continue;
+      }
+      if (!hasNonEmptyChatMarker(sc) && evaluateEmptyConversationScope(sc).empty) {
+        evicted = true;
+        continue;
+      }
       next.push(sc);
     }
     state.welcomeLogoNonEmptyScopes = next;
+    return evicted;
   }
 
   function syncWelcomeLogo() {
@@ -8916,13 +9533,37 @@
           var m = muts[i];
           var mt = m && m.target;
           var mtEl = mt && mt.nodeType === 1 ? mt : mt && mt.parentElement;
-          if (mtEl && mtEl.closest && mtEl.closest(WELCOME_LOGO_OBS_IGNORE_ANCESTOR)) continue;
+          var knownSc = mtEl ? findKnownNonEmptyWelcomeScope(mtEl) : null;
+          if (knownSc) {
+            if (!m || !m.removedNodes || m.removedNodes.length === 0) continue;
+            var removedHasElement = false;
+            for (var ri = 0; ri < m.removedNodes.length; ri += 1) {
+              if (m.removedNodes[ri] && m.removedNodes[ri].nodeType === 1) {
+                removedHasElement = true;
+                break;
+              }
+            }
+            if (!removedHasElement) continue;
+            if (!invalidateNonEmptyWelcomeScopes(mtEl)) continue;
+            relevant = true;
+            break;
+          }
+          if (mtEl && (isPrismOwnNode(mtEl) || (mtEl.closest && mtEl.closest(WELCOME_LOGO_OBS_IGNORE_ANCESTOR)))) continue;
           if (m && m.removedNodes && m.removedNodes.length > 0) {
             invalidateNonEmptyWelcomeScopes(mtEl);
             relevant = true;
             break;
           }
-          if (mtEl && isInsideKnownNonEmptyWelcomeScope(mtEl)) continue;
+          if (m && m.addedNodes && m.addedNodes.length > 0) {
+            var hasNonPrismAdded = false;
+            for (var ai = 0; ai < m.addedNodes.length; ai += 1) {
+              var an = m.addedNodes[ai];
+              if (!an || (an.nodeType === 1 && isPrismOwnNode(an))) continue;
+              hasNonPrismAdded = true;
+              break;
+            }
+            if (!hasNonPrismAdded) continue;
+          }
           relevant = true;
           break;
         }
@@ -8942,7 +9583,7 @@
       var sc = scopes[s];
       if (state.welcomeLogoNonEmptyScopes.indexOf(sc) >= 0) continue;
       var res = detectWelcomeLogoInScope(sc);
-      if (!res.elMarks.length && !res.pseudoMarks.length && sc && sc.querySelector && sc.querySelector(NON_EMPTY_CHAT_SEL)) {
+      if (!res.elMarks.length && !res.pseudoMarks.length && res.isNonEmpty) {
         state.welcomeLogoNonEmptyScopes.push(sc);
       }
       for (var e = 0; e < res.elMarks.length; e += 1) {
@@ -8953,21 +9594,23 @@
       }
     }
 
-    if (doc.querySelectorAll) {
-      var oldEls = doc.querySelectorAll('[' + WELCOME_LOGO_MARK + ']');
-      for (var oi = 0; oi < oldEls.length; oi += 1) {
-        if (nextEls.indexOf(oldEls[oi]) < 0) oldEls[oi].removeAttribute(WELCOME_LOGO_MARK);
+    var prevEls = state.welcomeLogoMarkedEls;
+    for (var oi = 0; oi < prevEls.length; oi += 1) {
+      if (nextEls.indexOf(prevEls[oi]) < 0) {
+        try { prevEls[oi].removeAttribute(WELCOME_LOGO_MARK); } catch (_) {}
       }
-      var oldPseudos = doc.querySelectorAll('[' + WELCOME_LOGO_PSEUDO_MARK + ']');
-      for (var op = 0; op < oldPseudos.length; op += 1) {
-        var keepP = false;
-        for (var np = 0; np < nextPseudos.length; np += 1) {
-          if (nextPseudos[np].el === oldPseudos[op] && nextPseudos[np].pseudo === oldPseudos[op].getAttribute(WELCOME_LOGO_PSEUDO_MARK)) {
-            keepP = true;
-            break;
-          }
+    }
+    var prevPseudos = state.welcomeLogoMarkedPseudos;
+    for (var op = 0; op < prevPseudos.length; op += 1) {
+      var keepP = false;
+      for (var np = 0; np < nextPseudos.length; np += 1) {
+        if (nextPseudos[np].el === prevPseudos[op].el && nextPseudos[np].pseudo === prevPseudos[op].pseudo) {
+          keepP = true;
+          break;
         }
-        if (!keepP) oldPseudos[op].removeAttribute(WELCOME_LOGO_PSEUDO_MARK);
+      }
+      if (!keepP) {
+        try { prevPseudos[op].el.removeAttribute(WELCOME_LOGO_PSEUDO_MARK); } catch (_) {}
       }
     }
     for (var ni = 0; ni < nextEls.length; ni += 1) {
@@ -8980,6 +9623,9 @@
         nextPseudos[nj].el.setAttribute(WELCOME_LOGO_PSEUDO_MARK, nextPseudos[nj].pseudo);
       }
     }
+    state.welcomeLogoMarkedEls = nextEls;
+    state.welcomeLogoMarkedPseudos = nextPseudos;
+    if (nextEls.length > 0 || nextPseudos.length > 0) state.welcomeLogoEverMarked = true;
     state.welcomeLogoHiddenCount = nextEls.length + nextPseudos.length;
     return state.welcomeLogoHiddenCount;
   }
@@ -9004,6 +9650,15 @@
   ].join(', ');
 
   function findTopbarHost() {
+    if (
+      state.observedTopbarEl &&
+      state.observedTopbarEl.isConnected &&
+      state.topbarMatchedBy === 'testid' &&
+      state.observedTopbarEl.getAttribute &&
+      state.observedTopbarEl.getAttribute('data-testid') === 'title-menu-bar'
+    ) {
+      return { el: state.observedTopbarEl, matchedBy: 'testid' };
+    }
     if (!doc.querySelector) return null;
     var el = doc.querySelector('[data-testid="title-menu-bar"]');
     if (el) return { el: el, matchedBy: 'testid' };
@@ -9040,6 +9695,7 @@
   function collectTopbarContentRects(topbarEl, barRect) {
     var rects = [];
     if (!topbarEl || !barRect) return rects;
+    var sharedRange = typeof doc.createRange === 'function' ? doc.createRange() : null;
     var walk = function (node) {
       if (!node || node.nodeType !== 1) return;
       if (node !== topbarEl) {
@@ -9074,11 +9730,10 @@
       for (var i = 0; i < cn.length; i += 1) {
         var child = cn[i];
         if (child.nodeType === 3) {
-          if ((child.nodeValue || '').trim().length > 0 && typeof doc.createRange === 'function') {
+          if (sharedRange && (child.nodeValue || '').trim().length > 0) {
             try {
-              var rng = doc.createRange();
-              rng.selectNodeContents(child);
-              var tr = rng.getBoundingClientRect();
+              sharedRange.selectNodeContents(child);
+              var tr = sharedRange.getBoundingClientRect();
               if (tr && tr.width >= 1 && tr.height >= 1 && tr.right > barRect.left && tr.left < barRect.right) {
                 rects.push({ left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom });
               }
@@ -9110,11 +9765,22 @@
   }
 
   function clearTopbarHostMarks() {
-    if (!doc.querySelectorAll) return;
-    var marked = doc.querySelectorAll('[' + TOPBAR_ANC_ATTR + '], [' + TOPBAR_HOST_ATTR + ']');
-    for (var i = 0; i < marked.length; i += 1) {
-      marked[i].removeAttribute(TOPBAR_ANC_ATTR);
-      marked[i].removeAttribute(TOPBAR_HOST_ATTR);
+    if (state.topbarMarkedHost) {
+      try { state.topbarMarkedHost.removeAttribute(TOPBAR_HOST_ATTR); } catch (_) {}
+      state.topbarMarkedHost = null;
+    }
+    if (state.topbarMarkedAncs && state.topbarMarkedAncs.length) {
+      for (var m = 0; m < state.topbarMarkedAncs.length; m += 1) {
+        try { state.topbarMarkedAncs[m].removeAttribute(TOPBAR_ANC_ATTR); } catch (_) {}
+      }
+      state.topbarMarkedAncs = [];
+    }
+    if (state.topbarAncCount > 0 && doc.querySelectorAll) {
+      var marked = doc.querySelectorAll('[' + TOPBAR_ANC_ATTR + '], [' + TOPBAR_HOST_ATTR + ']');
+      for (var i = 0; i < marked.length; i += 1) {
+        marked[i].removeAttribute(TOPBAR_ANC_ATTR);
+        marked[i].removeAttribute(TOPBAR_HOST_ATTR);
+      }
     }
     state.topbarAncCount = 0;
   }
@@ -9122,8 +9788,9 @@
   function removeTopbarGlassPills() {
     disconnectTopbarObservers();
     clearTopbarHostMarks();
-    var container = doc.getElementById(TOPBAR_PILLS_ID);
+    var container = state.topbarPillsElRef && state.topbarPillsElRef.isConnected ? state.topbarPillsElRef : doc.getElementById(TOPBAR_PILLS_ID);
     if (container && container.parentNode) container.parentNode.removeChild(container);
+    state.topbarPillsElRef = null;
     state.lastTopbarPillSig = '';
     state.topbarPillRects = [];
     state.topbarMatchedBy = 'none';
@@ -9153,15 +9820,15 @@
       state.topbarMatchedBy = 'none';
       state.topbarPillRects = [];
       state.lastTopbarPillSig = '';
-      var emptyWrap = doc.getElementById(TOPBAR_PILLS_ID);
-      if (emptyWrap) emptyWrap.textContent = '';
+      var emptyWrap = state.topbarPillsElRef && state.topbarPillsElRef.isConnected ? state.topbarPillsElRef : doc.getElementById(TOPBAR_PILLS_ID);
+      if (emptyWrap && emptyWrap.textContent) emptyWrap.textContent = '';
       return;
     }
 
     var topbarEl = found.el;
     state.topbarMatchedBy = found.matchedBy;
 
-    // Stamp host + intermediate ancestors strictly inside .agy-shell (NEVER .agy-shell / #root / body!)
+    // Resolve ancestors and stamp host/ancestor attributes ONLY when identity changes (0 writes on steady-state syncs!)
     var nextAncs = [];
     var cur = topbarEl.parentElement;
     var hops = 0;
@@ -9171,62 +9838,36 @@
       cur = cur.parentElement;
       hops += 1;
     }
-    if (doc.querySelectorAll) {
-      var prevHosts = doc.querySelectorAll('[' + TOPBAR_HOST_ATTR + ']');
-      for (var ph = 0; ph < prevHosts.length; ph += 1) {
-        if (prevHosts[ph] !== topbarEl) prevHosts[ph].removeAttribute(TOPBAR_HOST_ATTR);
+    if (state.topbarMarkedHost !== topbarEl) {
+      if (state.topbarMarkedHost) {
+        try { state.topbarMarkedHost.removeAttribute(TOPBAR_HOST_ATTR); } catch (_) {}
       }
-      var prevAncs = doc.querySelectorAll('[' + TOPBAR_ANC_ATTR + ']');
-      for (var pa = 0; pa < prevAncs.length; pa += 1) {
-        if (nextAncs.indexOf(prevAncs[pa]) < 0) prevAncs[pa].removeAttribute(TOPBAR_ANC_ATTR);
+      if (topbarEl.getAttribute(TOPBAR_HOST_ATTR) !== '1') topbarEl.setAttribute(TOPBAR_HOST_ATTR, '1');
+      state.topbarMarkedHost = topbarEl;
+    }
+    var ancsChanged = state.topbarMarkedAncs.length !== nextAncs.length;
+    if (!ancsChanged) {
+      for (var ac = 0; ac < nextAncs.length; ac += 1) {
+        if (state.topbarMarkedAncs[ac] !== nextAncs[ac]) {
+          ancsChanged = true;
+          break;
+        }
       }
     }
-    if (topbarEl.getAttribute(TOPBAR_HOST_ATTR) !== '1') topbarEl.setAttribute(TOPBAR_HOST_ATTR, '1');
-    for (var ai = 0; ai < nextAncs.length; ai += 1) {
-      if (nextAncs[ai].getAttribute(TOPBAR_ANC_ATTR) !== '1') nextAncs[ai].setAttribute(TOPBAR_ANC_ATTR, '1');
+    if (ancsChanged) {
+      for (var pa = 0; pa < state.topbarMarkedAncs.length; pa += 1) {
+        if (nextAncs.indexOf(state.topbarMarkedAncs[pa]) < 0) {
+          try { state.topbarMarkedAncs[pa].removeAttribute(TOPBAR_ANC_ATTR); } catch (_) {}
+        }
+      }
+      for (var ai = 0; ai < nextAncs.length; ai += 1) {
+        if (nextAncs[ai].getAttribute(TOPBAR_ANC_ATTR) !== '1') nextAncs[ai].setAttribute(TOPBAR_ANC_ATTR, '1');
+      }
+      state.topbarMarkedAncs = nextAncs;
     }
     state.topbarAncCount = nextAncs.length;
 
-    // Observe topbarEl (re-attach ONLY when DOM identity changes — zero D2 loop!)
-    if (state.observedTopbarEl !== topbarEl) {
-      if (topbarResizeObs) {
-        try { topbarResizeObs.disconnect(); } catch (_) {}
-        topbarResizeObs = null;
-      }
-      if (topbarMutObs) {
-        try { topbarMutObs.disconnect(); } catch (_) {}
-        topbarMutObs = null;
-      }
-      state.observedTopbarEl = topbarEl;
-      if (W.ResizeObserver) {
-        topbarResizeObs = new ResizeObserver(function () {
-          if (!destroyed && state.skinEnabled) scheduleTopbarPillSync();
-        });
-        try { topbarResizeObs.observe(topbarEl); } catch (_) {}
-      }
-      if (W.MutationObserver) {
-        topbarMutObs = new MutationObserver(function (muts) {
-          if (destroyed || !state.skinEnabled) return;
-          for (var mi = 0; mi < muts.length; mi += 1) {
-            var mt = muts[mi] && muts[mi].target;
-            var mtEl = mt && mt.nodeType === 1 ? mt : mt && mt.parentElement;
-            if (mtEl && mtEl.closest && mtEl.closest('[data-browser-occluder="true"], [role="menu"]')) continue;
-            scheduleTopbarPillSync();
-            break;
-          }
-        });
-        try {
-          topbarMutObs.observe(topbarEl, { childList: true, subtree: true, characterData: true });
-        } catch (_) {}
-      }
-      if (!topbarFontsHooked && doc.fonts && doc.fonts.ready && typeof doc.fonts.ready.then === 'function') {
-        topbarFontsHooked = true;
-        doc.fonts.ready.then(function () {
-          if (!destroyed && state.skinEnabled) scheduleTopbarPillSync();
-        });
-      }
-    }
-
+    // PHASE 1 — ALL LAYOUT READS BATCHED BEFORE PILL DOM WRITES
     var barRect = topbarEl.getBoundingClientRect();
     var vw = Math.max(1, Number(W.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0);
     var wco = W.navigator && W.navigator.windowControlsOverlay;
@@ -9287,7 +9928,49 @@
       }
     }
 
-    var container = doc.getElementById(TOPBAR_PILLS_ID);
+    // PHASE 2 — OBSERVERS & BATCHED PILL DOM WRITES (only mutate when geometry changed!)
+
+    // Observe topbarEl (re-attach ONLY when DOM identity changes — zero D2 loop!)
+    if (state.observedTopbarEl !== topbarEl) {
+      if (topbarResizeObs) {
+        try { topbarResizeObs.disconnect(); } catch (_) {}
+        topbarResizeObs = null;
+      }
+      if (topbarMutObs) {
+        try { topbarMutObs.disconnect(); } catch (_) {}
+        topbarMutObs = null;
+      }
+      state.observedTopbarEl = topbarEl;
+      if (W.ResizeObserver) {
+        topbarResizeObs = new ResizeObserver(function () {
+          if (!destroyed && state.skinEnabled && !doc.hidden) scheduleTopbarPillSync();
+        });
+        try { topbarResizeObs.observe(topbarEl); } catch (_) {}
+      }
+      if (W.MutationObserver) {
+        topbarMutObs = new MutationObserver(function (muts) {
+          if (destroyed || !state.skinEnabled || doc.hidden) return;
+          for (var mi = 0; mi < muts.length; mi += 1) {
+            var mt = muts[mi] && muts[mi].target;
+            var mtEl = mt && mt.nodeType === 1 ? mt : mt && mt.parentElement;
+            if (mtEl && (isPrismOwnNode(mtEl) || (mtEl.closest && mtEl.closest('[data-browser-occluder="true"], [role="menu"]')))) continue;
+            scheduleTopbarPillSync();
+            break;
+          }
+        });
+        try {
+          topbarMutObs.observe(topbarEl, { childList: true, subtree: true, characterData: true });
+        } catch (_) {}
+      }
+      if (!topbarFontsHooked && doc.fonts && doc.fonts.ready && typeof doc.fonts.ready.then === 'function') {
+        topbarFontsHooked = true;
+        doc.fonts.ready.then(function () {
+          if (!destroyed && state.skinEnabled) scheduleTopbarPillSync();
+        });
+      }
+    }
+
+    var container = state.topbarPillsElRef && state.topbarPillsElRef.isConnected ? state.topbarPillsElRef : doc.getElementById(TOPBAR_PILLS_ID);
     if (!container) {
       container = doc.createElement('div');
       container.id = TOPBAR_PILLS_ID;
@@ -9299,6 +9982,7 @@
       container.setAttribute('data-ag-no-i18n', '1');
       doc.body.appendChild(container);
     }
+    state.topbarPillsElRef = container;
 
     var sigParts = [];
     for (var si = 0; si < pills.length; si += 1) {
@@ -9330,19 +10014,347 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Usage & Speed Monitor Shadow DOM Overlay Styling & Sidecar Iframe Discovery
+  // ---------------------------------------------------------------------------
+  function buildUsageMonitorPortalShadowCss(isLight, typoFlags) {
+    var flags = typoFlags || {};
+    var rules = [
+      '/* agy-wallpaper-prism v' + VERSION + ' usage-monitor portal shadow css (' + (isLight ? 'light' : 'dark') + ') */',
+      ':host,',
+      ':host([data-modern-ui="true"]),',
+      ':host([data-modern-ui="true"][data-color-scheme="light"]),',
+      ':host([data-modern-ui="true"][data-color-scheme="dark"]),',
+      '[data-modern-ui="true"],',
+      '[data-modern-ui="true"][data-color-scheme="light"],',
+      '[data-modern-ui="true"][data-color-scheme="dark"] {',
+      '  --surface-bg: transparent !important;',
+      '  --surface-panel: var(--prism-um-card-bg) !important;',
+      '  --surface-subtle: var(--prism-um-subtle-bg) !important;',
+      '  --surface-hover: var(--prism-um-hover-bg) !important;',
+      '  --modern-canvas-bg: transparent !important;',
+      '  --modern-surface-card: var(--prism-um-card-bg) !important;',
+      '  --modern-surface-subtle: var(--prism-um-subtle-bg) !important;',
+      '  --modern-surface-hover: var(--prism-um-hover-bg) !important;',
+      '  --modern-nav-track-bg: var(--prism-um-subtle-bg) !important;',
+      '  --border-hairline: var(--prism-border-usage-monitor) !important;',
+      '  --accent-primary: var(--user-accent-primary, var(--prism-accent));',
+      '}',
+      '.wm-popover-panel,',
+      '.wm-hover-tip:not(.is-preview),',
+      '.wm-multi-panel,',
+      ':host([data-modern-ui="true"]) .wm-popover-panel,',
+      ':host([data-modern-ui="true"]) .wm-hover-tip:not(.is-preview),',
+      ':host([data-modern-ui="true"]) .wm-multi-panel,',
+      '[data-modern-ui="true"].wm-popover-panel,',
+      '[data-modern-ui="true"].wm-hover-tip:not(.is-preview),',
+      '[data-modern-ui="true"].wm-multi-panel {',
+      '  background-color: var(--prism-surface-usage-monitor) !important;',
+      '  background-image: var(--prism-sheen-usage-monitor) !important;',
+      '  backdrop-filter: var(--prism-usage-monitor-backdrop) !important;',
+      '  -webkit-backdrop-filter: var(--prism-usage-monitor-backdrop) !important;',
+      '  border-style: solid !important;',
+      '  border-color: var(--prism-border-usage-monitor) !important;',
+      '  border-width: var(--prism-bw-usage-monitor-top, 1px) var(--prism-bw-usage-monitor-right, 1px) var(--prism-bw-usage-monitor-bottom, 1px) var(--prism-bw-usage-monitor-left, 1px) !important;',
+      '  border-radius: var(--prism-r-usage-monitor) !important;',
+      '  box-shadow: var(--prism-box-shadow-usage-monitor, var(--prism-shadow-usage-monitor)) !important;',
+      '}',
+      '.wm-popover-panel .app-shell,',
+      '[data-modern-ui="true"] .app-shell,',
+      ':host([data-modern-ui="true"]) .app-shell {',
+      '  background: transparent !important;',
+      '  background-color: transparent !important;',
+      '}',
+      '.panel,',
+      '.session-header,',
+      '.matrix-cell,',
+      '.live-task-card,',
+      '[data-modern-ui="true"] .panel,',
+      '[data-modern-ui="true"] .session-header,',
+      '[data-modern-ui="true"] .matrix-cell,',
+      '[data-modern-ui="true"] .live-task-card {',
+      '  background: var(--prism-um-card-bg) !important;',
+      '}',
+      '.panel .panel,',
+      '[data-modern-ui="true"] .panel .panel {',
+      '  background: var(--prism-um-subtle-bg) !important;',
+      '}',
+      '.dual-grid > .matrix-cell,',
+      '[data-modern-ui="true"] .dual-grid > .matrix-cell,',
+      '.wm-multi-panel .live-task-card,',
+      '[data-modern-ui="true"].wm-multi-panel .live-task-card,',
+      ':host([data-modern-ui="true"]) .wm-multi-panel .live-task-card {',
+      '  background: transparent !important;',
+      '}',
+      '.table-viewport,',
+      '.data-table th,',
+      '[data-modern-ui="true"] .table-viewport,',
+      '[data-modern-ui="true"] .data-table th {',
+      '  background: var(--prism-um-card-bg) !important;',
+      '}',
+      '.select-menu,',
+      '.action-menu-popover,',
+      '.app-toast,',
+      '.dt-popover,',
+      '.sstep-tooltip,',
+      '.trend-tooltip,',
+      '.cons-breakdown-popover,',
+      '.turn-prompt-tip,',
+      '.step-anomaly-tip,',
+      '.quota-rate-popover,',
+      '[data-modern-ui="true"] .select-menu,',
+      '[data-modern-ui="true"] .action-menu-popover,',
+      '[data-modern-ui="true"] .app-toast,',
+      '[data-modern-ui="true"] .dt-popover,',
+      '[data-modern-ui="true"] .sstep-tooltip,',
+      '[data-modern-ui="true"] .trend-tooltip,',
+      '[data-modern-ui="true"] .cons-breakdown-popover,',
+      '[data-modern-ui="true"] .turn-prompt-tip,',
+      '[data-modern-ui="true"] .step-anomaly-tip,',
+      '[data-modern-ui="true"] .quota-rate-popover,',
+      ':host([data-modern-ui="true"]) .quota-rate-popover {',
+      '  background: var(--prism-um-popover-bg) !important;',
+      '  border: 1px solid var(--prism-border-usage-monitor) !important;',
+      '  backdrop-filter: var(--prism-usage-monitor-backdrop) !important;',
+      '  -webkit-backdrop-filter: var(--prism-usage-monitor-backdrop) !important;',
+      '}',
+    ];
+    if (flags.hasFg) {
+      rules.push(
+        ':host,',
+        ':host([data-modern-ui="true"]),',
+        '[data-modern-ui="true"] {',
+        '  --text-primary: var(--prism-region-usageMonitor-fg) !important;',
+        '}',
+        '.wm-popover-panel,',
+        '.wm-hover-tip:not(.is-preview),',
+        '.wm-multi-panel {',
+        '  color: var(--prism-region-usageMonitor-fg) !important;',
+        '}'
+      );
+    }
+    if (flags.hasFf) {
+      rules.push(
+        ':host,',
+        ':host([data-modern-ui="true"]),',
+        '[data-modern-ui="true"] {',
+        '  --font-sans: var(--prism-region-usageMonitor-ff) !important;',
+        '}',
+        ':host,',
+        '.wm-popover-panel,',
+        '.wm-hover-tip:not(.is-preview),',
+        '.wm-multi-panel {',
+        '  font-family: var(--prism-region-usageMonitor-ff) !important;',
+        '}'
+      );
+    }
+    if (flags.hasFs) {
+      rules.push(
+        ':host,',
+        ':host([data-font-scale]),',
+        '[data-font-scale] {',
+        '  --ui-font-scale: var(--prism-um-font-scale) !important;',
+        '}'
+      );
+    }
+    return rules.join('\n');
+  }
+
+  function buildUsageMonitorCapsuleShadowCss(typoFlags) {
+    var flags = typoFlags || {};
+    var rules = [
+      '/* agy-wallpaper-prism v' + VERSION + ' usage-monitor capsule shadow css */',
+      ':host(.wm-capsule-host) {',
+      '  --accent-primary: var(--user-accent-primary, var(--prism-accent));',
+      '}',
+      ':host(.wm-capsule-host[data-dock="fixed"]) {',
+      '  background-color: var(--prism-surface-usage-monitor) !important;',
+      '  background-image: var(--prism-sheen-usage-monitor) !important;',
+      '  backdrop-filter: var(--prism-usage-monitor-backdrop) !important;',
+      '  -webkit-backdrop-filter: var(--prism-usage-monitor-backdrop) !important;',
+      '  border-style: solid !important;',
+      '  border-color: var(--prism-border-usage-monitor) !important;',
+      '  border-width: var(--prism-bw-usage-monitor-top, 1px) var(--prism-bw-usage-monitor-right, 1px) var(--prism-bw-usage-monitor-bottom, 1px) var(--prism-bw-usage-monitor-left, 1px) !important;',
+      '  border-radius: var(--prism-r-usage-monitor) !important;',
+      '  box-shadow: var(--prism-box-shadow-usage-monitor, var(--prism-shadow-usage-monitor)) !important;',
+      '  padding: 0 4px !important;',
+      '}',
+      ':host(.wm-capsule-host:not([data-dock="fixed"])) :is(.wm-multi-btn, .wm-capsule-btn) {',
+      '  background-color: var(--prism-um-capsule-bg) !important;',
+      '  backdrop-filter: var(--prism-um-capsule-backdrop) !important;',
+      '  -webkit-backdrop-filter: var(--prism-um-capsule-backdrop) !important;',
+      '  border: 1px solid var(--prism-um-capsule-border) !important;',
+      '  border-radius: var(--prism-um-capsule-radius) !important;',
+      '  box-shadow: var(--prism-um-capsule-shadow) !important;',
+      '}',
+    ];
+    if (!flags.hasCustomRadius) {
+      rules.push(
+        ':host(.wm-capsule-host[data-dock="composer"]) :is(.wm-multi-btn, .wm-capsule-btn) {',
+        '  border-radius: var(--radius-pill, 999px) !important;',
+        '}'
+      );
+    }
+    if (flags.hasFf) {
+      rules.push(
+        ':host,',
+        ':host(.wm-capsule-host) {',
+        '  --font-sans: var(--prism-region-usageMonitor-ff) !important;',
+        '  font-family: var(--prism-region-usageMonitor-ff) !important;',
+        '}'
+      );
+    }
+    if (flags.hasFg) {
+      rules.push(
+        ':host,',
+        ':host(.wm-capsule-host),',
+        ':host(.wm-capsule-host[data-dock="ide-titlebar"]) {',
+        '  --text-primary: var(--prism-region-usageMonitor-fg) !important;',
+        '  color: var(--prism-region-usageMonitor-fg) !important;',
+        '}'
+      );
+    }
+    return rules.join('\n');
+  }
+
+  function removeStyleFromShadowRoot(sr) {
+    if (!sr) return;
+    try {
+      var st =
+        typeof sr.getElementById === 'function'
+          ? sr.getElementById(UM_SHADOW_STYLE_ID)
+          : typeof sr.querySelector === 'function'
+            ? sr.querySelector('#' + UM_SHADOW_STYLE_ID)
+            : null;
+      if (st && st.parentNode) st.parentNode.removeChild(st);
+    } catch (_) {}
+  }
+
+  function removeUsageMonitorOverlayStyles() {
+    var portalHost = doc.getElementById(UM_PORTAL_ID);
+    if (portalHost && portalHost.shadowRoot) removeStyleFromShadowRoot(portalHost.shadowRoot);
+    if (state.umPortalShadowRef && (!portalHost || portalHost.shadowRoot !== state.umPortalShadowRef)) {
+      removeStyleFromShadowRoot(state.umPortalShadowRef);
+    }
+    var capsuleHost = doc.getElementById(UM_CAPSULE_ID);
+    if (capsuleHost && capsuleHost.shadowRoot) removeStyleFromShadowRoot(capsuleHost.shadowRoot);
+    if (state.umCapsuleShadowRef && (!capsuleHost || capsuleHost.shadowRoot !== state.umCapsuleShadowRef)) {
+      removeStyleFromShadowRoot(state.umCapsuleShadowRef);
+    }
+    state.umPortalShadowRef = null;
+    state.umPortalStyleSig = '';
+    state.umCapsuleShadowRef = null;
+    state.umCapsuleStyleSig = '';
+    state.umReportedSidecarSrcs = Object.create(null);
+  }
+
+  function syncUsageMonitorOverlays(typoFlagsArg) {
+    if (destroyed || !state.skinEnabled) {
+      removeUsageMonitorOverlayStyles();
+      return;
+    }
+    if (typoFlagsArg && typeof typoFlagsArg === 'object') {
+      state.umLastTypoFlags = typoFlagsArg;
+    }
+    var flags = state.umLastTypoFlags || { hasFg: false, hasFf: false, hasFs: false, hasCustomRadius: false };
+    var isLight = state.effectiveTheme === 'light';
+    var portalSig = (isLight ? 'L' : 'D') + '|' + (flags.hasFg ? 1 : 0) + (flags.hasFf ? 1 : 0) + (flags.hasFs ? 1 : 0);
+    var capsuleSig = (flags.hasFg ? 1 : 0) + '|' + (flags.hasFf ? 1 : 0) + '|' + (flags.hasCustomRadius ? 1 : 0);
+
+    var portalHost = doc.getElementById(UM_PORTAL_ID);
+    if (portalHost && portalHost.shadowRoot) {
+      var pSr = portalHost.shadowRoot;
+      var pStyle =
+        typeof pSr.getElementById === 'function'
+          ? pSr.getElementById(UM_SHADOW_STYLE_ID)
+          : typeof pSr.querySelector === 'function'
+            ? pSr.querySelector('#' + UM_SHADOW_STYLE_ID)
+            : null;
+      if (!pStyle || state.umPortalShadowRef !== pSr || state.umPortalStyleSig !== portalSig) {
+        if (!pStyle) {
+          pStyle = doc.createElement('style');
+          pStyle.id = UM_SHADOW_STYLE_ID;
+          pSr.appendChild(pStyle);
+        }
+        pStyle.textContent = buildUsageMonitorPortalShadowCss(isLight, flags);
+        state.umPortalShadowRef = pSr;
+        state.umPortalStyleSig = portalSig;
+      }
+    } else if (state.umPortalShadowRef) {
+      state.umPortalShadowRef = null;
+      state.umPortalStyleSig = '';
+    }
+
+    var capsuleHost = doc.getElementById(UM_CAPSULE_ID);
+    if (capsuleHost && capsuleHost.shadowRoot) {
+      var cSr = capsuleHost.shadowRoot;
+      var cStyle =
+        typeof cSr.getElementById === 'function'
+          ? cSr.getElementById(UM_SHADOW_STYLE_ID)
+          : typeof cSr.querySelector === 'function'
+            ? cSr.querySelector('#' + UM_SHADOW_STYLE_ID)
+            : null;
+      if (!cStyle || state.umCapsuleShadowRef !== cSr || state.umCapsuleStyleSig !== capsuleSig) {
+        if (!cStyle) {
+          cStyle = doc.createElement('style');
+          cStyle.id = UM_SHADOW_STYLE_ID;
+          cSr.appendChild(cStyle);
+        }
+        cStyle.textContent = buildUsageMonitorCapsuleShadowCss(flags);
+        state.umCapsuleShadowRef = cSr;
+        state.umCapsuleStyleSig = capsuleSig;
+      }
+    } else if (state.umCapsuleShadowRef) {
+      state.umCapsuleShadowRef = null;
+      state.umCapsuleStyleSig = '';
+    }
+  }
+
+  function checkUmSidecarIframeNode(ifr) {
+    if (!ifr) return;
+    var src = String((ifr.getAttribute && ifr.getAttribute('src')) || ifr.src || '').trim();
+    if (!src || src.indexOf('usage-monitor') < 0 || state.umReportedSidecarSrcs[src]) return;
+    state.umReportedSidecarSrcs[src] = 1;
+    callHostRpc('usageMonitor.sidecarDetected', { src: src });
+  }
+
+  function detectUsageMonitorSidecarIframes(candidatesOpt) {
+    if (destroyed || !state.skinEnabled) return;
+    var iframes = candidatesOpt;
+    if (!iframes) {
+      try {
+        if (typeof doc.getElementsByTagName === 'function') {
+          iframes = doc.getElementsByTagName('iframe');
+          state.umKnownIframeCount = iframes ? iframes.length : 0;
+        } else if (typeof doc.querySelectorAll === 'function') {
+          iframes = doc.querySelectorAll('iframe[src*="usage-monitor"]');
+        } else {
+          return;
+        }
+      } catch (_) {
+        return;
+      }
+    }
+    if (!iframes || !iframes.length) return;
+    for (var i = 0; i < iframes.length; i += 1) {
+      checkUmSidecarIframeNode(iframes[i]);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Root Attribute Sync, Style Rebuild & Self-Healing
   // ---------------------------------------------------------------------------
   function ensureStyleElement() {
-    var el = doc.getElementById(STYLE_ID);
+    var el = state.styleElRef && state.styleElRef.isConnected ? state.styleElRef : doc.getElementById(STYLE_ID);
     if (!el) {
       el = doc.createElement('style');
       el.id = STYLE_ID;
       (doc.head || doc.documentElement).appendChild(el);
     }
+    state.styleElRef = el;
     return el;
   }
 
-  function refreshSkinStyles() {
+  function refreshSkinStyles(opts) {
     if (destroyed) return;
     var root = doc.documentElement;
     if (!root) return;
@@ -9352,12 +10364,21 @@
       return;
     }
 
-    var staticStyleEl = doc.getElementById(STATIC_STYLE_ID);
-    if (staticStyleEl && staticStyleEl.parentNode) {
-      staticStyleEl.parentNode.removeChild(staticStyleEl);
+    var isFast = Boolean(opts && opts.fastOptical);
+    var fastPatch = isFast && opts.patch && typeof opts.patch === 'object' ? opts.patch : null;
+
+    if (!state.staticStyleRemoved) {
+      var staticStyleEl = doc.getElementById(STATIC_STYLE_ID);
+      if (staticStyleEl && staticStyleEl.parentNode) {
+        staticStyleEl.parentNode.removeChild(staticStyleEl);
+      }
+      state.staticStyleRemoved = true;
     }
 
-    state.hostTheme = detectHostTheme();
+    if (!isFast || !state.hostThemeDetected) {
+      state.hostTheme = detectHostTheme();
+      state.hostThemeDetected = true;
+    }
     state.effectiveTheme = resolveEffectiveTheme(state.cfg);
 
     var effKind = resolveEffectiveKind(state.item, state.cfg);
@@ -9389,12 +10410,14 @@
     }
     if (state.cfg.hideWelcomeLogo) {
       if (root.getAttribute(WELCOME_LOGO_ATTR) !== 'hidden') root.setAttribute(WELCOME_LOGO_ATTR, 'hidden');
-    } else {
+    } else if (root.hasAttribute && root.hasAttribute(WELCOME_LOGO_ATTR)) {
+      root.removeAttribute(WELCOME_LOGO_ATTR);
+    } else if (!root.hasAttribute && root.getAttribute(WELCOME_LOGO_ATTR) !== null) {
       root.removeAttribute(WELCOME_LOGO_ATTR);
     }
     if (state.wallpaperReady) {
       if (root.getAttribute(WALLPAPER_ATTR) !== 'ready') root.setAttribute(WALLPAPER_ATTR, 'ready');
-    } else {
+    } else if ((root.hasAttribute && root.hasAttribute(WALLPAPER_ATTR)) || (!root.hasAttribute && root.getAttribute(WALLPAPER_ATTR) !== null)) {
       root.removeAttribute(WALLPAPER_ATTR);
     }
 
@@ -9408,8 +10431,8 @@
       state.parallaxTargetX = 0;
       state.parallaxTargetY = 0;
       if (state.activeWrap && state.activeWrap.style) {
-        state.activeWrap.style.removeProperty('--prism-px');
-        state.activeWrap.style.removeProperty('--prism-py');
+        if (state.activeWrap.style.getPropertyValue('--prism-px')) state.activeWrap.style.removeProperty('--prism-px');
+        if (state.activeWrap.style.getPropertyValue('--prism-py')) state.activeWrap.style.removeProperty('--prism-py');
       }
     }
 
@@ -9425,37 +10448,104 @@
         var varName = '--prism-region-' + rid + '-' + f;
         var val = rt[f] ? String(rt[f]) : '';
         if (val) {
-          if (root.getAttribute(attrName) !== '1') root.setAttribute(attrName, '1');
+          if (!state.appliedTypoAttrs[attrName] || root.getAttribute(attrName) !== '1') {
+            root.setAttribute(attrName, '1');
+            state.appliedTypoAttrs[attrName] = 1;
+          }
           tok.vars[varName] = val;
         } else {
-          root.removeAttribute(attrName);
-          if (root.style) root.style.removeProperty(varName);
-          delete state.appliedVars[varName];
+          if (state.appliedTypoAttrs[attrName] || (!isFast && root.hasAttribute && root.hasAttribute(attrName))) {
+            root.removeAttribute(attrName);
+            delete state.appliedTypoAttrs[attrName];
+          }
+          if (hasOwn(state.appliedVars, varName)) {
+            if (root.style) root.style.removeProperty(varName);
+            delete state.appliedVars[varName];
+          }
+        }
+      }
+    }
+    if (tok.umFontScale) {
+      tok.vars['--prism-um-font-scale'] = tok.umFontScale;
+    } else if (hasOwn(state.appliedVars, '--prism-um-font-scale')) {
+      if (root.style) root.style.removeProperty('--prism-um-font-scale');
+      delete state.appliedVars['--prism-um-font-scale'];
+    }
+    var holeGeomVarsChanged = false;
+    if (isFast && (state.lastHoleClip !== '' || holeSubObs !== null)) {
+      for (var gi = 0; gi < HOLE_GEOM_VAR_KEYS.length; gi += 1) {
+        var gk = HOLE_GEOM_VAR_KEYS[gi];
+        if (tok.vars[gk] !== state.appliedVars[gk]) {
+          holeGeomVarsChanged = true;
+          break;
         }
       }
     }
     applyFastCssVars(tok.vars);
 
-    var styleEl = doc.getElementById(STYLE_ID);
+    var styleEl = state.styleElRef && state.styleElRef.isConnected ? state.styleElRef : doc.getElementById(STYLE_ID);
     if (!styleEl || tok.structuralSig !== state.lastStructuralSig) {
       styleEl = ensureStyleElement();
       styleEl.textContent = buildStructuralPrismCss(state.cfg, tok);
       state.lastStructuralSig = tok.structuralSig;
+    } else {
+      state.styleElRef = styleEl;
     }
 
-    applyCaretStyle(state.cfg);
-    ensureFxCanvas();
-    syncBrowserHoleCutout();
-    installContextMeterOverlayGuard();
-    var prevWcoSig = state.lastWcoSig;
-    syncWindowControlsOverlay(false, false);
-    if (state.lastWcoSig !== prevWcoSig) {
-      scheduleWcoConfirmTimers();
+    if (!isFast) {
+      applyCaretStyle(state.cfg);
+      ensureFxCanvas();
+      syncBrowserHoleCutout();
+      installContextMeterOverlayGuard();
+    } else {
+      if (fastPatch && (hasOwn(fastPatch, 'fxEnabled') || hasOwn(fastPatch, 'fxClickMode') || hasOwn(fastPatch, 'fxTrailMode'))) {
+        ensureFxCanvas();
+      }
+      if (holeGeomVarsChanged) {
+        syncBrowserHoleCutout();
+      }
+      if (!state.contextMeterGuarded) {
+        installContextMeterOverlayGuard();
+      }
     }
-    syncWcoGlassPill();
-    syncTopbarGlassPills();
-    syncWelcomeLogo();
-    syncSidecarIframes(state.cfg);
+
+    var needFastWcoSync =
+      !isFast ||
+      !state.lastWcoSig ||
+      Boolean((state.cfg.regions && state.cfg.regions.wco && state.cfg.regions.wco.fontColor) || state.cfg.globalFontColor);
+    if (needFastWcoSync) {
+      var prevWcoSig = state.lastWcoSig;
+      syncWindowControlsOverlay(false, false);
+      if (state.lastWcoSig !== prevWcoSig) {
+        scheduleWcoConfirmTimers();
+      }
+    }
+
+    if (!isFast) {
+      syncWcoGlassPill();
+      syncTopbarGlassPills();
+      if (state.cfg.hideWelcomeLogo) {
+        syncWelcomeLogo();
+      } else if (welcomeLogoObs || state.welcomeLogoHiddenCount > 0 || state.welcomeLogoTimer || state.welcomeLogoEverMarked) {
+        teardownWelcomeLogoGuard();
+      }
+      syncUsageMonitorOverlays(tok.umMeta);
+      detectUsageMonitorSidecarIframes();
+    } else {
+      if (!state.wcoPillSyncedOnce) syncWcoGlassPill();
+      if (
+        fastPatch &&
+        (hasOwn(fastPatch, 'globalFontSize') ||
+          hasOwn(fastPatch, 'globalFontFamily') ||
+          (isPlainObj(fastPatch.regions) &&
+            isPlainObj(fastPatch.regions.topbar) &&
+            (hasOwn(fastPatch.regions.topbar, 'fontSize') || hasOwn(fastPatch.regions.topbar, 'fontFamily'))))
+      ) {
+        scheduleTopbarPillSync();
+      }
+      syncUsageMonitorOverlays(tok.umMeta);
+    }
+    syncSidecarIframes(state.cfg, tok);
     if (state.activeVideoStageFrame) sendVideoStageControl();
   }
 
@@ -9542,6 +10632,7 @@
   }
 
   function installContextMeterOverlayGuard() {
+    state.contextMeterGuarded = true;
     var api = W.contextMeterAPI;
     if (!api || typeof api.syncOverlay !== 'function') return;
     if (api.syncOverlay === state.wrappedContextMeterFn) return;
@@ -9615,8 +10706,9 @@
   }
 
   function removeWcoGlassPill() {
-    var pill = doc.getElementById(WCO_PILL_ID);
+    var pill = state.wcoPillElRef && state.wcoPillElRef.isConnected ? state.wcoPillElRef : doc.getElementById(WCO_PILL_ID);
     if (pill && pill.parentNode) pill.parentNode.removeChild(pill);
+    state.wcoPillElRef = null;
     var wasActive = state.wcoPillActive || state.lastWcoPillSig !== '';
     state.wcoPillActive = false;
     state.wcoPillLeft = 0;
@@ -9642,6 +10734,7 @@
   }
 
   function syncWcoGlassPill() {
+    state.wcoPillSyncedOnce = true;
     var root = doc.documentElement;
     if (!root || !doc.body || destroyed || !state.skinEnabled || state.cfg.transparentWindowControls === false) {
       removeWcoGlassPill();
@@ -9717,8 +10810,9 @@
     state.wcoPillLeft = wcoPillLeft;
     if (root.getAttribute(WCO_ACTIVE_ATTR) !== '1') root.setAttribute(WCO_ACTIVE_ATTR, '1');
 
-    var pill = doc.getElementById(WCO_PILL_ID);
+    var pill = state.wcoPillElRef && state.wcoPillElRef.isConnected ? state.wcoPillElRef : doc.getElementById(WCO_PILL_ID);
     if (pill && state.lastWcoPillSig === nextSig) {
+      state.wcoPillElRef = pill;
       return;
     }
     state.lastWcoPillSig = nextSig;
@@ -9740,6 +10834,7 @@
       pill.setAttribute('data-ag-no-i18n', '1');
       doc.body.appendChild(pill);
     }
+    state.wcoPillElRef = pill;
     pill.style.top = pillTopPx;
     pill.style.right = pillRightPx;
     pill.style.width = pillWPx;
@@ -9751,8 +10846,11 @@
     var wco = getPrismWcoColors(forceRestore);
     var root = doc.documentElement;
     if (root) {
-      if (wco.wantTransparent) root.setAttribute(WCO_ATTR, 'transparent');
-      else root.removeAttribute(WCO_ATTR);
+      if (wco.wantTransparent) {
+        if (root.getAttribute(WCO_ATTR) !== 'transparent') root.setAttribute(WCO_ATTR, 'transparent');
+      } else if ((root.hasAttribute && root.hasAttribute(WCO_ATTR)) || (!root.hasAttribute && root.getAttribute(WCO_ATTR) !== null)) {
+        root.removeAttribute(WCO_ATTR);
+      }
     }
     var nav = W.electronNative;
     if (!nav || typeof nav.setTitleBarOverlay !== 'function') return false;
@@ -9785,6 +10883,8 @@
       try { W.cancelAnimationFrame(state.fxRaf); } catch (_) {}
       state.fxRaf = 0;
     }
+    state.fxParticles = [];
+    state.fxTrailPoints = [];
     if (state.unmuteGestureCleanup) {
       try { state.unmuteGestureCleanup(); } catch (_) {}
       state.unmuteGestureCleanup = null;
@@ -9794,6 +10894,10 @@
     removeTopbarGlassPills();
     clearInterval(state.slideTimer);
     state.slideTimer = 0;
+    state.slideRestartFn = null;
+    clearTimeout(state.umDomScanTimer);
+    state.umDomScanTimer = 0;
+    state.umKnownIframeCount = -1;
     clearTimeout(state.pendingMediaTimer);
     state.pendingMediaTimer = 0;
     clearTimeout(state.transitionTimer);
@@ -9803,6 +10907,16 @@
     clearTimeout(state.wcoThemeTimer);
     state.wcoThemeTimer = 0;
     uninstallContextMeterOverlayGuard();
+    state.contextMeterGuarded = false;
+    state.wcoPillSyncedOnce = false;
+    state.staticStyleRemoved = false;
+    state.hostThemeDetected = false;
+    state.styleElRef = null;
+    state.stageElRef = null;
+    state.caretStyleElRef = null;
+    state.fxCanvasRef = null;
+    state.fxCtxRef = null;
+    state.appliedTypoAttrs = Object.create(null);
     clearWcoGeometryListener();
     if (state.pendingWrap) {
       disposeWrap(state.pendingWrap);
@@ -9832,6 +10946,7 @@
     state.lastSidecarSig = '';
     syncPointerHooks();
     clearFastCssVars();
+    removeUsageMonitorOverlayStyles();
     removeWcoGlassPill();
     syncWindowControlsOverlay(true, true);
 
@@ -9889,13 +11004,78 @@
 
   function attachWatchers() {
     if (W.MutationObserver && !domObs && doc.body) {
-      domObs = new MutationObserver(function () {
+      domObs = new W.MutationObserver(function (mutations) {
         if (destroyed || !state.skinEnabled) return;
-        if (!doc.getElementById(STYLE_ID)) refreshSkinStyles();
-        if (!doc.getElementById(STAGE_ID)) mountStageMedia(true);
+        if (!(state.styleElRef && state.styleElRef.isConnected) && !doc.getElementById(STYLE_ID)) refreshSkinStyles();
+        if (!(state.stageElRef && state.stageElRef.isConnected) && !doc.getElementById(STAGE_ID)) mountStageMedia(true);
+        var umOverlayDirect = false;
+        var directIframes = null;
+        var umContainerAdded = false;
+        if (Array.isArray(mutations)) {
+          for (var mi = 0; mi < mutations.length; mi += 1) {
+            var mut = mutations[mi];
+            if (!mut) continue;
+            var mt = mut.target;
+            if (mt && mt.nodeType === 1 && isPrismOwnNode(mt)) continue;
+            var added = mut.addedNodes;
+            if (!added || !added.length) continue;
+            for (var ai = 0; ai < added.length; ai += 1) {
+              var an = added[ai];
+              if (!an || an.nodeType !== 1) continue;
+              if (isPrismOwnNode(an)) continue;
+              var aid = an.id || '';
+              if (aid === UM_PORTAL_ID || aid === UM_CAPSULE_ID) {
+                umOverlayDirect = true;
+                continue;
+              }
+              var atag = an.tagName ? String(an.tagName).toUpperCase() : '';
+              if (atag === 'IFRAME') {
+                if (!directIframes) directIframes = [];
+                directIframes.push(an);
+                continue;
+              }
+              if (!umContainerAdded && an.firstElementChild && UM_CONTAINER_TAGS[atag]) {
+                umContainerAdded = true;
+              }
+            }
+          }
+        } else {
+          umOverlayDirect = true;
+          umContainerAdded = true;
+        }
+        if (directIframes) {
+          detectUsageMonitorSidecarIframes(directIframes);
+          if (typeof doc.getElementsByTagName === 'function') {
+            try { state.umKnownIframeCount = doc.getElementsByTagName('iframe').length; } catch (_) {}
+          }
+        }
+        if (umOverlayDirect) {
+          syncUsageMonitorOverlays();
+        } else if (umContainerAdded) {
+          // O(1) Document ID lookup for newly mounted portal/capsule + live HTMLCollection count check for nested iframes (0 querySelectorAll during streaming!)
+          var needPortal = !(state.umPortalShadowRef && state.umPortalShadowRef.host && state.umPortalShadowRef.host.isConnected);
+          var needCapsule = !(state.umCapsuleShadowRef && state.umCapsuleShadowRef.host && state.umCapsuleShadowRef.host.isConnected);
+          if ((needPortal && doc.getElementById(UM_PORTAL_ID)) || (needCapsule && doc.getElementById(UM_CAPSULE_ID))) {
+            syncUsageMonitorOverlays();
+          }
+          if (typeof doc.getElementsByTagName === 'function') {
+            try {
+              var allIfrs = doc.getElementsByTagName('iframe');
+              if (allIfrs.length !== state.umKnownIframeCount) {
+                state.umKnownIframeCount = allIfrs.length;
+                if (allIfrs.length > 0) detectUsageMonitorSidecarIframes(allIfrs);
+              }
+            } catch (_) {}
+          } else if (!state.umDomScanTimer) {
+            state.umDomScanTimer = setTimeout(function () {
+              state.umDomScanTimer = 0;
+              if (!destroyed && state.skinEnabled) detectUsageMonitorSidecarIframes();
+            }, 120);
+          }
+        }
       });
       try {
-        domObs.observe(doc.body, { childList: true });
+        domObs.observe(doc.body, { childList: true, subtree: true });
       } catch (_) {}
     }
 
@@ -10346,10 +11526,11 @@
         mediaOrigin: state.mediaOrigin,
         slides: state.slides,
       });
-      refreshSkinStyles();
-      syncLifecycleTimers();
-      syncPointerHooks();
-      return status();
+      refreshSkinStyles({ fastOptical: true, patch: patch });
+      if (patch && (hasOwn(patch, 'fxEnabled') || hasOwn(patch, 'fxTrailMode'))) {
+        syncPointerHooks();
+      }
+      return status(true);
     }
 
     state.rawCfg = merged;
@@ -10411,14 +11592,16 @@
       syncWcoGlassPill();
       syncTopbarGlassPills();
       syncWelcomeLogo();
+      syncUsageMonitorOverlays();
+      detectUsageMonitorSidecarIframes();
     }
     return status();
   }
 
-  function status() {
+  function status(skipChecks) {
     var body = doc.body;
     var checks = {};
-    if (body) {
+    if (body && !skipChecks) {
       try {
         var cs = getComputedStyle(body);
         checks = {

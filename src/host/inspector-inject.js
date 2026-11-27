@@ -1,7 +1,7 @@
 // Ephemeral CDP Live Host Region Picker for Antigravity (agy-wallpaper-prism v2.4.0).
 //
 // Self-contained ES2020 browser IIFE loaded on demand via `/host/<capToken>/inspector.js`.
-// Strictly read-only geometric hit-testing across all 12 Prism regions in BOTH `live`
+// Strictly read-only geometric hit-testing across all 13 Prism regions in BOTH `live`
 // and `static-css` / `manual` / `skinEnabled: false` modes (zero text selectors,
 // `<html>`-only state attribute, zero `<body>` mutations, Guardrail V2 DOM-connected check).
 //
@@ -38,6 +38,7 @@
     composer: 1,
     rightPane: 1,
     popover: 1,
+    usageMonitor: 1,
   };
 
   var REGION_LABELS = {
@@ -53,6 +54,7 @@
     composer: { zh: '对话输入框', en: 'Composer' },
     rightPane: { zh: '右侧辅助面板', en: 'Right Pane' },
     popover: { zh: '浮窗 / 菜单 / 提示', en: 'Popover / Menu' },
+    usageMonitor: { zh: 'Usage Monitor 面板', en: 'Usage Monitor' },
   };
 
   var POPOVER_SELECTORS = [
@@ -291,6 +293,7 @@
   var destroyed = false;
   var mounted = false;
   var rpcSeq = 0;
+  var lastHighlightSig = '';
   var rafId = 0;
   var timeoutTimer = 0;
   var pendingCoords = null;
@@ -415,16 +418,6 @@
   function getVisibleRect(el, vp) {
     if (!el || el.nodeType !== 1 || isInspectorNode(el)) return null;
     if (typeof el.getBoundingClientRect !== 'function') return null;
-    if (typeof W.getComputedStyle === 'function') {
-      try {
-        var cs = W.getComputedStyle(el);
-        if (cs) {
-          if (cs.display === 'none' || cs.visibility === 'hidden') return null;
-          var op = parseFloat(cs.opacity);
-          if (Number.isFinite(op) && op <= 0.01) return null;
-        }
-      } catch (_) {}
-    }
     var r;
     try {
       r = el.getBoundingClientRect();
@@ -441,6 +434,49 @@
     var bottom = Number.isFinite(Number(r.bottom)) ? Number(r.bottom) : top + h;
     if (right <= 0 || bottom <= 0) return null;
     if (vp && vp.hasDims && (left >= vp.vw || top >= vp.vh)) return null;
+    if (typeof W.getComputedStyle === 'function') {
+      try {
+        var cs = W.getComputedStyle(el);
+        if (cs) {
+          if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+          var op = parseFloat(cs.opacity);
+          if (Number.isFinite(op) && op <= 0.01) return null;
+        }
+      } catch (_) {}
+    }
+    return { left: left, top: top, width: w, height: h, right: right, bottom: bottom };
+  }
+
+  function getVisibleRectAt(el, x, y, vp) {
+    if (!el || el.nodeType !== 1 || isInspectorNode(el)) return null;
+    if (typeof el.getBoundingClientRect !== 'function') return null;
+    var r;
+    try {
+      r = el.getBoundingClientRect();
+    } catch (_) {
+      return null;
+    }
+    if (!r) return null;
+    var w = Number(r.width);
+    var h = Number(r.height);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 2 || h < 2) return null;
+    var left = Number(r.left) || 0;
+    var top = Number(r.top) || 0;
+    var right = Number.isFinite(Number(r.right)) ? Number(r.right) : left + w;
+    var bottom = Number.isFinite(Number(r.bottom)) ? Number(r.bottom) : top + h;
+    if (x < left || x > right || y < top || y > bottom) return null;
+    if (right <= 0 || bottom <= 0) return null;
+    if (vp && vp.hasDims && (left >= vp.vw || top >= vp.vh)) return null;
+    if (typeof W.getComputedStyle === 'function') {
+      try {
+        var cs = W.getComputedStyle(el);
+        if (cs) {
+          if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+          var op = parseFloat(cs.opacity);
+          if (Number.isFinite(op) && op <= 0.01) return null;
+        }
+      } catch (_) {}
+    }
     return { left: left, top: top, width: w, height: h, right: right, bottom: bottom };
   }
 
@@ -464,8 +500,8 @@
       for (var j = 0; j < list.length; j += 1) {
         var el = list[j];
         if (filterFn && !filterFn(el)) continue;
-        var rect = getVisibleRect(el, vp);
-        if (rect && pointInRect(x, y, rect)) {
+        var rect = getVisibleRectAt(el, x, y, vp);
+        if (rect) {
           return { el: el, rect: rect, selectorIndex: i };
         }
       }
@@ -481,8 +517,8 @@
       for (var j = 0; j < list.length; j += 1) {
         var el = list[j];
         if (filterFn && !filterFn(el)) continue;
-        var rect = getVisibleRect(el, vp);
-        if (!rect || !pointInRect(x, y, rect)) continue;
+        var rect = getVisibleRectAt(el, x, y, vp);
+        if (!rect) continue;
         var area = rect.width * rect.height;
         if (area < bestArea) {
           bestArea = area;
@@ -584,11 +620,64 @@
     return true;
   }
 
-  // Pure read-only geometric hit-testing across all 12 regions:
-  // popover > wco > topbar > controls > composer > codeBlock > userBubble > assistantBubble > card > sidebar > rightPane > workspace
+  // Pure read-only geometric hit-testing across all 13 regions:
+  // usageMonitor > popover > wco > topbar > controls > composer > codeBlock > userBubble > assistantBubble > card > sidebar > rightPane > workspace
   function hitTestAt(x, y) {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
     var vp = getViewport();
+
+    // 0. usageMonitor (portal Shadow DOM panels > capsule > sidecar iframe)
+    var umPortal = doc.getElementById('ag-usage-monitor-portal');
+    if (umPortal && umPortal.shadowRoot && typeof umPortal.shadowRoot.querySelectorAll === 'function') {
+      try {
+        var umPanels = umPortal.shadowRoot.querySelectorAll(
+          '.wm-popover-panel, .wm-hover-tip:not(.is-preview), .wm-multi-panel'
+        );
+        for (var umi = umPanels.length - 1; umi >= 0; umi -= 1) {
+          var umPanelEl = umPanels[umi];
+          if (!umPanelEl || umPanelEl.hidden || (umPanelEl.hasAttribute && umPanelEl.hasAttribute('hidden'))) continue;
+          var umPanelRect = getVisibleRectAt(umPanelEl, x, y, vp);
+          if (umPanelRect) {
+            return {
+              regionId: 'usageMonitor',
+              rect: umPanelRect,
+              matchedBy: 'usageMonitor:portal',
+              selector: describeEl(umPanelEl),
+            };
+          }
+        }
+      } catch (_) {}
+    }
+    var umCapsule = doc.getElementById('ag-usage-monitor-capsule');
+    if (umCapsule && !umCapsule.hidden && !(umCapsule.hasAttribute && umCapsule.hasAttribute('hidden'))) {
+      var umCapRect = getVisibleRectAt(umCapsule, x, y, vp);
+      if (umCapRect) {
+        return {
+          regionId: 'usageMonitor',
+          rect: umCapRect,
+          matchedBy: 'usageMonitor:capsule',
+          selector: '#ag-usage-monitor-capsule',
+        };
+      }
+    }
+    var umIframes =
+      typeof doc.getElementsByTagName === 'function'
+        ? doc.getElementsByTagName('iframe')
+        : safeQueryAll('iframe[src*="usage-monitor"]');
+    for (var ufi = 0; ufi < umIframes.length; ufi += 1) {
+      var umIfr = umIframes[ufi];
+      var umSrc = String((umIfr && umIfr.getAttribute && umIfr.getAttribute('src')) || (umIfr && umIfr.src) || '');
+      if (umSrc.indexOf('usage-monitor') < 0) continue;
+      var umIfrRect = getVisibleRectAt(umIfr, x, y, vp);
+      if (umIfrRect) {
+        return {
+          regionId: 'usageMonitor',
+          rect: umIfrRect,
+          matchedBy: 'usageMonitor:sidecar-iframe',
+          selector: 'iframe[src*="usage-monitor"]',
+        };
+      }
+    }
 
     // 1. popover
     if (typeof doc.elementsFromPoint === 'function') {
@@ -815,6 +904,9 @@
     if (!el || el.nodeType !== 1 || isInspectorNode(el)) return null;
     var vp = getViewport();
     var m;
+    if ((m = safeClosest(el, '#ag-usage-monitor-portal, #ag-usage-monitor-capsule, iframe[src*="usage-monitor"]'))) {
+      return { regionId: 'usageMonitor', rect: getVisibleRect(m, vp), matchedBy: 'usageMonitor:el', selector: describeEl(m) };
+    }
     if ((m = safeClosest(el, POPOVER_SELECTOR_STR))) {
       return { regionId: 'popover', rect: getVisibleRect(m, vp), matchedBy: 'popover:el', selector: describeEl(m) };
     }
@@ -912,6 +1004,8 @@
   function renderHighlight(hit) {
     if (!overlayEl || !hudEl || !isOverlayConnected()) return;
     if (!hit || !hit.rect) {
+      if (lastHighlightSig === 'none') return;
+      lastHighlightSig = 'none';
       hoveredRegion = null;
       overlayEl.style.opacity = '0';
       overlayEl.style.width = '0px';
@@ -922,16 +1016,24 @@
       hudEl.style.bottom = 'auto';
       return;
     }
-    hoveredRegion = hit.regionId;
     var r = hit.rect;
-    overlayEl.style.left = Math.round(r.left) + 'px';
-    overlayEl.style.top = Math.round(r.top) + 'px';
-    overlayEl.style.width = Math.max(2, Math.round(r.width)) + 'px';
-    overlayEl.style.height = Math.max(2, Math.round(r.height)) + 'px';
+    var rl = Math.round(r.left);
+    var rt = Math.round(r.top);
+    var rw = Math.max(2, Math.round(r.width));
+    var rh = Math.max(2, Math.round(r.height));
+    var hudBottom = r.top < 84 && r.bottom > 40;
+    var nextSig = hit.regionId + '|' + rl + '|' + rt + '|' + rw + '|' + rh + '|' + (hudBottom ? 1 : 0);
+    if (nextSig === lastHighlightSig) return;
+    lastHighlightSig = nextSig;
+    hoveredRegion = hit.regionId;
+    overlayEl.style.left = rl + 'px';
+    overlayEl.style.top = rt + 'px';
+    overlayEl.style.width = rw + 'px';
+    overlayEl.style.height = rh + 'px';
     overlayEl.style.opacity = '1';
     overlayEl.setAttribute('data-region', hit.regionId);
     hudEl.textContent = formatHudText(hit.regionId);
-    if (r.top < 84 && r.bottom > 40) {
+    if (hudBottom) {
       hudEl.style.top = 'auto';
       hudEl.style.bottom = '18px';
     } else {
@@ -946,6 +1048,7 @@
     destroyed = true;
     mounted = false;
     hoveredRegion = null;
+    lastHighlightSig = '';
     pendingCoords = null;
     if (rafId) {
       try {
