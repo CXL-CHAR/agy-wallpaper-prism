@@ -15,7 +15,9 @@ import {
   tx,
   esc,
   withStaticPreviewParam,
+  isStudioDormantOrHidden,
   isStudioViewportActive,
+  apiFetch,
   getActiveId,
   hasPerWallpaperPin,
   computeLibraryModel,
@@ -30,6 +32,9 @@ import {
 import { renderMediaHealthAlertsHtml } from '../controls.mjs';
 
 const HOVER_DEBOUNCE_MS = 180;
+const WARM_HOVER_DEBOUNCE_MS = 120;
+const WARM_DEDUP_TTL_MS = 8000;
+const WARM_DEDUP_MAX_ENTRIES = 128;
 const PLAYLIST_VIRTUAL_THRESHOLD = 24;
 const PLAYLIST_ROW_HEIGHT_PX = 96;
 const PROBED_STATIC_URLS_LIMIT = 256;
@@ -38,6 +43,63 @@ const probedStaticUrls = new Set();
 const pendingStaticProbeUrls = new Set();
 const pendingStaticProbeQueue = [];
 const freezeProbeState = { inFlight: false };
+const warmSentAtById = new Map();
+const warmHoverState = { timer: null, id: '' };
+
+function clearWarmHoverTimer() {
+  if (warmHoverState.timer) {
+    clearTimeout(warmHoverState.timer);
+    warmHoverState.timer = null;
+  }
+  warmHoverState.id = '';
+}
+
+function isVideoCardElement(card, id) {
+  const domKind = String(card?.dataset?.kind || card?.dataset?.type || '').trim().toLowerCase();
+  if (domKind) return domKind === 'video';
+  if (!id || !Array.isArray(store.items)) return false;
+  const item = store.items.find((x) => x && x.id === id);
+  const itemKind = String(item?.kind || item?.type || '').trim().toLowerCase();
+  return itemKind === 'video';
+}
+
+function fireMediaWarm(id) {
+  const targetId = String(id || '').trim();
+  if (!targetId || isStudioDormantOrHidden() || !isStudioViewportActive()) return false;
+  const now = Date.now();
+  const prevAt = warmSentAtById.get(targetId) || 0;
+  if (prevAt && now - prevAt < WARM_DEDUP_TTL_MS) return false;
+  if (warmSentAtById.size >= WARM_DEDUP_MAX_ENTRIES) {
+    for (const [k, ts] of warmSentAtById.entries()) {
+      if (now - ts >= WARM_DEDUP_TTL_MS) warmSentAtById.delete(k);
+    }
+    while (warmSentAtById.size >= WARM_DEDUP_MAX_ENTRIES) {
+      const oldest = warmSentAtById.keys().next().value;
+      if (oldest === undefined) break;
+      warmSentAtById.delete(oldest);
+    }
+  }
+  warmSentAtById.set(targetId, now);
+  try {
+    void Promise.resolve(
+      apiFetch('/api/media/warm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: targetId }),
+        keepalive: true,
+      }),
+    )
+      .then((res) => {
+        if (res && typeof res.body?.cancel === 'function') {
+          res.body.cancel().catch(() => {});
+        }
+      })
+      .catch(() => {});
+  } catch {
+    /* swallow pre-warm transport errors silently */
+  }
+  return true;
+}
 
 function markStaticUrlProbed(staticUrl) {
   if (!staticUrl) return;
@@ -158,6 +220,7 @@ export function maybeFreezeAnimatedThumbImg(img) {
 }
 
 export function resetLibraryHoverThumb() {
+  clearWarmHoverTimer();
   const rt = store.runtime;
   if (rt.activeHoverThumbTimer) {
     clearTimeout(rt.activeHoverThumbTimer);
@@ -192,11 +255,26 @@ export function attachLibraryThumbHoverController(rootEl = null) {
   );
 
   host.addEventListener('pointerover', (e) => {
-    if (store.config.libraryAnimatedThumbs !== 'hover') return;
-    if (store.runtime.isDormant || !isStudioViewportActive()) return;
     const card = e.target instanceof Element ? e.target.closest('.prism-wall-card') : null;
     if (!card) return;
     if (e.relatedTarget instanceof Node && card.contains(e.relatedTarget)) return;
+
+    // Video pre-warm hover debounce (120ms, independent of libraryAnimatedThumbs)
+    clearWarmHoverTimer();
+    const warmId = String(card.dataset.id || '').trim();
+    if (warmId && !isStudioDormantOrHidden() && isStudioViewportActive() && isVideoCardElement(card, warmId)) {
+      warmHoverState.id = warmId;
+      warmHoverState.timer = setTimeout(() => {
+        warmHoverState.timer = null;
+        warmHoverState.id = '';
+        if (isStudioDormantOrHidden() || !isStudioViewportActive()) return;
+        if (!card.isConnected) return;
+        fireMediaWarm(warmId);
+      }, WARM_HOVER_DEBOUNCE_MS);
+    }
+
+    if (store.config.libraryAnimatedThumbs !== 'hover') return;
+    if (store.runtime.isDormant || !isStudioViewportActive()) return;
 
     const img = card.querySelector('img[data-live-src]');
     if (!(img instanceof HTMLImageElement)) return;
@@ -231,6 +309,8 @@ export function attachLibraryThumbHoverController(rootEl = null) {
     if (!card) return;
     if (e.relatedTarget instanceof Node && card.contains(e.relatedTarget)) return;
 
+    clearWarmHoverTimer();
+
     if (store.runtime.activeHoverThumbTimer) {
       clearTimeout(store.runtime.activeHoverThumbTimer);
       store.runtime.activeHoverThumbTimer = null;
@@ -239,6 +319,22 @@ export function attachLibraryThumbHoverController(rootEl = null) {
     if (img && store.runtime.activeHoverThumbImg === img) {
       resetLibraryHoverThumb();
     }
+  });
+
+  host.addEventListener('pointerleave', () => {
+    clearWarmHoverTimer();
+  });
+
+  host.addEventListener('pointerdown', (e) => {
+    if (typeof e.button === 'number' && e.button !== 0) return;
+    const card = e.target instanceof Element ? e.target.closest('.prism-wall-card') : null;
+    if (!card) return;
+    if (e.target instanceof Element && e.target.closest('.prism-card-act')) return;
+    clearWarmHoverTimer();
+    if (store.batchMode || isStudioDormantOrHidden() || !isStudioViewportActive()) return;
+    const warmId = String(card.dataset.id || '').trim();
+    if (!warmId || !isVideoCardElement(card, warmId)) return;
+    fireMediaWarm(warmId);
   });
 }
 
@@ -317,16 +413,18 @@ export function computePlaylistPickerSlice(totalCount, pickerEl = null) {
 }
 
 function computeCardStateSig(item, activeId, favSet) {
+  const itemKind = String(item?.kind || item?.type || '').toLowerCase();
   const isActive = item.id === activeId ? 1 : 0;
   const isFav = favSet.has(item.id) ? 1 : 0;
   const isPicked = store.batchMode && store.batchSelected.has(item.id) ? 1 : 0;
   const hasPin = hasPerWallpaperPin(item.id) ? 1 : 0;
   const animMode = store.config.libraryAnimatedThumbs || 'hover';
   const rawThumb = item.thumbUrl || (item.kind === 'image' ? item.mediaUrl : '');
-  return `${isActive}|${isFav}|${isPicked}|${hasPin}|${store.batchMode ? 1 : 0}|${animMode}|${curLocale()}|${rawThumb}`;
+  return `${itemKind}|${isActive}|${isFav}|${isPicked}|${hasPin}|${store.batchMode ? 1 : 0}|${animMode}|${curLocale()}|${rawThumb}`;
 }
 
 export function renderWallpaperCardHtml(item, activeId, favSet, stateSig = null) {
+  const itemKind = String(item?.kind || item?.type || '').toLowerCase();
   const isActive = item.id === activeId;
   const isFav = favSet.has(item.id);
   const isPicked = store.batchMode && store.batchSelected.has(item.id);
@@ -343,7 +441,7 @@ export function renderWallpaperCardHtml(item, activeId, favSet, stateSig = null)
 
   return `
     <article class="prism-wall-card ${isActive ? 'is-active' : ''} ${isPicked ? 'is-batch-selected' : ''}"
-             tabindex="0" data-action="card-click" data-id="${esc(item.id)}" data-card-state-sig="${esc(sig)}">
+             tabindex="0" data-action="card-click" data-id="${esc(item.id)}" data-kind="${esc(itemKind)}" data-card-state-sig="${esc(sig)}">
       <div class="prism-wall-thumb" style="background:linear-gradient(135deg, ${esc(bgFallback)}66, rgba(12,14,22,0.95))">
         ${
           displaySrc
@@ -383,6 +481,8 @@ export function renderWallpaperCardHtml(item, activeId, favSet, stateSig = null)
 }
 
 function syncCardStateInPlace(card, item, activeId, favSet, nextSig) {
+  const itemKind = String(item?.kind || item?.type || '').toLowerCase();
+  if (card.dataset.kind !== itemKind) card.dataset.kind = itemKind;
   const isActive = item.id === activeId;
   const isFav = favSet.has(item.id);
   const isPicked = store.batchMode && store.batchSelected.has(item.id);

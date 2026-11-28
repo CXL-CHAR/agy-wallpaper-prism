@@ -4191,6 +4191,85 @@ export function extractSceneImagePayload(fileOrDirAbs, opts = {}) {
   };
 }
 
+/**
+ * Asynchronously extract the scene preview/background static image with AbortSignal cancellation
+ * and in-flight coalescing so rapid wallpaper switching never blocks the event loop or writes stale cache.
+ */
+export async function extractSceneImagePayloadAsync(fileOrDirAbs, opts = {}) {
+  const signal = opts?.signal || null;
+  if (signal?.aborted) return null;
+  const abs = resolve(String(fileOrDirAbs || ''));
+  const cacheDir = typeof opts?.cacheDir === 'string' ? opts.cacheDir.trim() : '';
+  const inflightKey = `scene-img:${abs}|${cacheDir}`;
+  return coalesceInflightAsync(inflightKey, async (sharedSignal) => {
+    if (sharedSignal?.aborted) return null;
+    const containerHash = cacheDir ? computeSceneContainerHash(abs) : '';
+    const cachedExts = [
+      { ext: '.png', mime: 'image/png' },
+      { ext: '.jpg', mime: 'image/jpeg' },
+      { ext: '.webp', mime: 'image/webp' },
+    ];
+
+    if (cacheDir && containerHash) {
+      for (const item of cachedExts) {
+        const p = join(cacheDir, 'scene-media', `${containerHash}.img${item.ext}`);
+        try {
+          const st = await statAsync(p);
+          if (sharedSignal?.aborted) return null;
+          if (st.isFile() && st.size >= 64) {
+            return { kind: 'file', absPath: p, mime: item.mime, cached: true };
+          }
+        } catch { /* cache miss */ }
+      }
+    }
+
+    if (sharedSignal?.aborted) return null;
+    const info = inspectSceneContainer(abs);
+    if (sharedSignal?.aborted || !info.hasImage || !info.imageSource) return null;
+    const is = info.imageSource;
+
+    let raw = null;
+    try {
+      if (is.kind === 'loose-tex-img' && is.absPath) {
+        const st = await statAsync(is.absPath);
+        if (sharedSignal?.aborted) return null;
+        if (st.isFile() && st.size <= MAX_PKG_ENTRY_BYTES) {
+          raw = await readFileRangeAsync(is.absPath, 0, st.size, { signal: sharedSignal });
+        }
+      } else if (is.kind === 'pkg-tex-img' && is.entry) {
+        raw = await readPkgFileEntryAsync(abs, is.entry, { signal: sharedSignal });
+      }
+    } catch {
+      return null;
+    }
+
+    if (sharedSignal?.aborted || !raw || raw.byteLength < 48) return null;
+    const extracted = await extractImageFromTexBytesAsync(raw, { signal: sharedSignal });
+    if (sharedSignal?.aborted || !extracted || !extracted.bytes || extracted.bytes.byteLength < 64) return null;
+
+    if (cacheDir && containerHash) {
+      const outPath = join(cacheDir, 'scene-media', `${containerHash}.img${extracted.ext}`);
+      if (await persistBufferAtomicallyAsync(outPath, extracted.bytes)) {
+        return {
+          kind: 'file',
+          absPath: outPath,
+          mime: extracted.mime,
+          width: extracted.width,
+          height: extracted.height,
+          cached: false,
+        };
+      }
+    }
+    return {
+      kind: 'buffer',
+      bytes: extracted.bytes,
+      mime: extracted.mime,
+      width: extracted.width,
+      height: extracted.height,
+    };
+  }, signal);
+}
+
 /** Extract packaged audio bytes (persisted to `<cacheDir>/scene-media/<hash>-audio<ext>` when `cacheDir` is set). */
 export function extractSceneAudioPayload(fileOrDirAbs, opts = {}) {
   const cacheDir = typeof opts?.cacheDir === 'string' ? opts.cacheDir.trim() : '';

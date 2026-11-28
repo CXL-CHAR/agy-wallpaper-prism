@@ -33,8 +33,13 @@ import {
 // Re-export low-level engine primitives for direct module consumers & verification tests
 export {
   createMediaServer,
+  GPU_FRAME_AREA_TOL,
+  GPU_FRAME_MAX_BYTES,
+  GPU_FRAME_MAX_DIM,
   hasRawTraversalAttempt,
   parseByteRange,
+  parsePngIhdr,
+  PAYLOAD_LEDGER_MAX,
   probeMseVideoMime,
   resolveWebWallGLPkgDir,
 } from './media-server.mjs';
@@ -75,7 +80,12 @@ export {
   buildBuiltinAuroraSvg,
   buildFocusGuardScript,
   buildLiveSceneHtml,
+  buildSeedPropsScript,
+  buildVsyncRafAndBridgeScript,
   buildWebShimScript,
+  evaluateFrameLumaGate,
+  extractWebShim,
+  getWebWallGLWebShim,
   injectWebWallpaperHtml,
 } from './runtime/web-shim.mjs';
 export {
@@ -161,6 +171,7 @@ export async function createWallpaperPrismEngine(opts = {}) {
       return {
         config: cfg,
         wireProps: mergedWire,
+        userOverrides: itemOverrides,
       };
     },
   });
@@ -510,6 +521,13 @@ export async function createWallpaperPrismEngine(opts = {}) {
         await performScan(false);
       }
 
+      const bootCfg = store.getConfig();
+      if (typeof mediaServer?.setActiveWallpaper === 'function') {
+        mediaServer.setActiveWallpaper(
+          bootCfg.skinEnabled !== false ? String(bootCfg.activeWallpaperId || bootCfg.wallpaperId || '').trim() : '',
+        );
+      }
+
       playlist.syncTimer();
       initialized = true;
       return getActivePayload();
@@ -695,6 +713,12 @@ export async function createWallpaperPrismEngine(opts = {}) {
       ...opts,
       wallpaperExists: (wid) => publicLibraryItems.some((it) => it.id === wid),
     });
+    const nextPresetCfg = store.getConfig();
+    if (typeof mediaServer?.setActiveWallpaper === 'function') {
+      mediaServer.setActiveWallpaper(
+        nextPresetCfg.skinEnabled !== false ? String(nextPresetCfg.activeWallpaperId || nextPresetCfg.wallpaperId || '').trim() : '',
+      );
+    }
     syncPublicLibrary();
     playlist.syncTimer();
     const payload = emitStateChange(true);

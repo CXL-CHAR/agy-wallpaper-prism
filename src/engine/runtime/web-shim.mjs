@@ -12,6 +12,206 @@
  * - Live Scene & Built-in Prism Aurora HTML generator for `/scene-live/<token>`.
  */
 
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseWeProjectProperties } from '../pkg-scene.mjs';
+
+const require = createRequire(import.meta.url);
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+let cachedWebWallGLShim = '';
+
+function cookTemplateLiteral(raw) {
+  const simple = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v', 0: '\0' };
+  return raw.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\r\n|[\s\S])/g, (_, e) => {
+    if (e[0] === 'u' && e.length > 1) {
+      return String.fromCodePoint(parseInt(e[1] === '{' ? e.slice(2, -1) : e.slice(1), 16));
+    }
+    if (e[0] === 'x' && e.length === 3) {
+      return String.fromCharCode(parseInt(e.slice(1), 16));
+    }
+    if (e === '\n' || e === '\r\n' || e === '\r') return '';
+    return e in simple ? simple[e] : e;
+  });
+}
+
+function resolveWebWallGLBundlePath() {
+  try {
+    const pkgJson = require.resolve('webwallgl/package.json');
+    const candidate = join(dirname(pkgJson), 'webwallgl.mjs');
+    if (existsSync(candidate)) return candidate;
+  } catch { /* fall through to relative lookup */ }
+  const fallback = resolve(THIS_DIR, '../../../node_modules/webwallgl/webwallgl.mjs');
+  return existsSync(fallback) ? fallback : '';
+}
+
+/**
+ * Extract the real Wallpaper Engine Web API shim (`const shimSource = \`...\`;`)
+ * from `node_modules/webwallgl/webwallgl.mjs` (or a caller-supplied bundle string).
+ * Rejects templates containing uninterpolated `${...}` expressions.
+ */
+export function extractWebShim(bundleSource) {
+  let src = '';
+  if (bundleSource !== undefined) {
+    src = typeof bundleSource === 'string' ? bundleSource : '';
+  } else {
+    const bundlePath = resolveWebWallGLBundlePath();
+    if (!bundlePath) return '';
+    try {
+      src = readFileSync(bundlePath, 'utf8');
+    } catch {
+      return '';
+    }
+  }
+  if (!src) return '';
+  const m = /const shimSource = `((?:\\[\s\S]|[^`\\])*)`;/.exec(src);
+  if (!m) return '';
+  if (/(^|[^\\])\$\{/.test(m[1])) return '';
+  return cookTemplateLiteral(m[1]);
+}
+
+/**
+ * Returns the cached `webwallgl` Web API shim source.
+ * Caches ONLY non-empty results so runtime dependency installs recover automatically.
+ */
+export function getWebWallGLWebShim() {
+  if (cachedWebWallGLShim) return cachedWebWallGLShim;
+  const extracted = extractWebShim();
+  if (extracted) cachedWebWallGLShim = extracted;
+  return extracted;
+}
+
+function unwrapOverrideMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined || v === null) continue;
+    out[k] = (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+  }
+  return out;
+}
+
+/**
+ * Emit `window.__weSeedProps(...)` seeded from `project.json` `general.properties`
+ * plus user overrides. Returns empty string when no properties exist.
+ */
+export function buildSeedPropsScript(projectJson, userOverrides = {}) {
+  let projectObj = projectJson;
+  if (typeof projectObj === 'string') {
+    try {
+      projectObj = JSON.parse(projectObj);
+    } catch {
+      projectObj = null;
+    }
+  }
+  const flatOverrides = unwrapOverrideMap(userOverrides);
+  const wire = {};
+
+  if (projectObj && typeof projectObj === 'object' && projectObj.general?.properties) {
+    const parsed = parseWeProjectProperties(projectObj, flatOverrides);
+    for (const [k, v] of Object.entries(parsed.wire || {})) {
+      if (v && v.value !== undefined && v.value !== null) {
+        wire[k] = { value: v.value };
+      }
+    }
+  } else if (projectObj && typeof projectObj === 'object' && !Array.isArray(projectObj)) {
+    for (const [k, v] of Object.entries(projectObj)) {
+      if (v === undefined || v === null) continue;
+      const val = (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+      if (val !== undefined && val !== null) wire[k] = { value: val };
+    }
+  }
+
+  for (const [k, v] of Object.entries(flatOverrides)) {
+    if (v !== undefined && v !== null) wire[k] = { value: v };
+  }
+
+  if (Object.keys(wire).length === 0) return '';
+  return `window.__weSeedProps(${safeInlineJson(wire)});`;
+}
+
+/**
+ * Pure 64x64 luma & variance black-frame gate for GPU scene frame backfill.
+ * Passes iff `litRatio >= 0.02`, `variance >= 4`, and
+ * `blobSize >= Math.max(4096, Math.floor(canvasW * canvasH * 0.02))`.
+ */
+export function evaluateFrameLumaGate(rgbaPixels, width, height, blobSize, canvasW, canvasH) {
+  const w = Math.floor(Number(width) || 0);
+  const h = Math.floor(Number(height) || 0);
+  const n = w * h;
+  const effCanvasW = Number.isFinite(Number(canvasW)) && Number(canvasW) > 0 ? Number(canvasW) : w;
+  const effCanvasH = Number.isFinite(Number(canvasH)) && Number(canvasH) > 0 ? Number(canvasH) : h;
+  const minBlobBytes = Math.max(4096, Math.floor(effCanvasW * effCanvasH * 0.02));
+  const bytes = Number(blobSize) || 0;
+
+  if (!rgbaPixels || w <= 0 || h <= 0 || rgbaPixels.length < n * 4) {
+    return {
+      ok: false,
+      passed: false,
+      reason: 'invalid-pixels',
+      litRatio: 0,
+      meanLuma: 0,
+      variance: 0,
+      blobSize: bytes,
+      minBlobBytes,
+    };
+  }
+
+  let litCount = 0;
+  let mean = 0;
+  let m2 = 0;
+  for (let i = 0; i < n; i += 1) {
+    const idx = i * 4;
+    const y = 0.2126 * (Number(rgbaPixels[idx]) || 0)
+      + 0.7152 * (Number(rgbaPixels[idx + 1]) || 0)
+      + 0.0722 * (Number(rgbaPixels[idx + 2]) || 0);
+    if (y >= 12) litCount += 1;
+    const delta = y - mean;
+    mean += delta / (i + 1);
+    m2 += delta * (y - mean);
+  }
+
+  const litRatio = litCount / n;
+  const variance = m2 / n;
+  const sizeOk = bytes >= minBlobBytes;
+  const litOk = litRatio >= 0.02;
+  const varOk = variance >= 4;
+  const ok = Boolean(sizeOk && litOk && varOk);
+  const reason = ok
+    ? 'ok'
+    : !sizeOk
+      ? 'blob-too-small'
+      : !litOk
+        ? 'frame-too-dark'
+        : 'low-variance';
+
+  return {
+    ok,
+    passed: ok,
+    reason,
+    litRatio,
+    meanLuma: mean,
+    variance,
+    blobSize: bytes,
+    minBlobBytes,
+  };
+}
+
+function escapeInlineScript(code) {
+  return String(code || '').replace(/<\/script/gi, '<\\/script');
+}
+
+function siteRootPathFromBaseHref(baseHref) {
+  if (!baseHref) return '';
+  try {
+    const parsed = new URL(baseHref, 'http://127.0.0.1');
+    return parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`;
+  } catch {
+    return baseHref.startsWith('/') ? (baseHref.endsWith('/') ? baseHref : `${baseHref}/`) : '';
+  }
+}
+
 /** Escape JSON safely for inline `<script>` embedding (`</script>` -> `<\/script>`). */
 export function safeInlineJson(value) {
   return JSON.stringify(value ?? {})
@@ -35,6 +235,12 @@ function escapeHtmlAttr(str) {
 export function buildFocusGuardScript() {
   return `(function () {
   try { window.__agyDomTranslatorInitialized = true; } catch (_) {}
+  try {
+    if (!window.__agyNativeRaf && typeof window.requestAnimationFrame === 'function') {
+      window.__agyNativeRaf = window.requestAnimationFrame.bind(window);
+      window.__agyNativeCaf = window.cancelAnimationFrame.bind(window);
+    }
+  } catch (_) {}
   if (window.__weFocusGuard) return;
   var stats = { blocked: 0, elBlocked: 0, gestureIgnored: 0, lastGestureAt: -1e9 };
   Object.defineProperty(window, '__weFocusGuard', {
@@ -210,6 +416,13 @@ export function buildWebShimScript(seedProps = {}, options = {}) {
     syncAudioLoop();
   };
 
+  if (!window.wallpaperMediaIntegration) {
+    window.wallpaperMediaIntegration = {
+      PLAYBACK_STOPPED: 0,
+      PLAYBACK_PLAYING: 1,
+      PLAYBACK_PAUSED: 2
+    };
+  }
   if (typeof window.wallpaperRequestRandomFileForProperty !== 'function') {
     window.wallpaperRequestRandomFileForProperty = function (propName, cb) {
       if (typeof cb === 'function') {
@@ -239,6 +452,7 @@ export function buildWebShimScript(seedProps = {}, options = {}) {
       try { state.listener.applyUserProperties(norm); } catch (_) {}
     }
   };
+  window.__weApplyProps = window.__weUpdateProps;
 
   window.__weSetPaused = function (paused) {
     state.paused = Boolean(paused);
@@ -307,33 +521,334 @@ export function buildWebShimScript(seedProps = {}, options = {}) {
 
   window.addEventListener('message', function (event) {
     var msg = event && event.data;
-    if (!msg || msg.source !== 'agy-prism-stage') return;
-    if (msg.type === 'props' && msg.props) window.__weUpdateProps(msg.props);
-    else if (msg.type === 'seedProps' && msg.props) window.__weSeedProps(msg.props);
-    else if (msg.type === 'pause') window.__weSetPaused(Boolean(msg.paused));
-    else if (msg.type === 'occlusion') window.__weSetOcclusion(Boolean(msg.occluded));
-    else if (msg.type === 'fps') window.__weSetFps(msg.fps);
-    else if (msg.type === 'pointer' && msg.pointer) window.__wePushPointer(msg.pointer);
-    else if (msg.type === 'audio' && msg.bins) window.__wePushAudio(msg.bins);
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.source !== 'agy-prism-stage' && msg.type !== 'we-pointer') return;
+    if ((msg.type === 'props' || msg.type === 'we-props') && (msg.props || msg.properties || msg.wire)) {
+      window.__weUpdateProps(msg.props || msg.properties || msg.wire);
+    } else if (msg.type === 'seedProps' && (msg.props || msg.properties || msg.wire)) {
+      window.__weSeedProps(msg.props || msg.properties || msg.wire);
+    } else if (msg.type === 'pause' || msg.type === 'we-pause') {
+      window.__weSetPaused(Boolean(msg.paused));
+    } else if (msg.type === 'occlusion') {
+      window.__weSetOcclusion(Boolean(msg.occluded));
+    } else if (msg.type === 'fps' || msg.type === 'we-fps-cap') {
+      window.__weSetFps(msg.fps);
+    } else if (msg.type === 'pointer' && msg.pointer) {
+      window.__wePushPointer(msg.pointer);
+    } else if (msg.type === 'we-pointer') {
+      window.__wePushPointer(msg);
+    } else if (msg.type === 'audio' && msg.bins) {
+      window.__wePushAudio(msg.bins);
+    }
   });
 })();`;
 }
 
 /**
- * Injects `<base href>`, `window.__weFocusGuard`, and the Wallpaper Engine Web API shim
- * into an HTML wallpaper document before any author script runs.
+ * Prism postMessage bridge + vsync `requestAnimationFrame` timestamp-accumulator frame-skipper
+ * layered atop the extracted `webwallgl` Web Shim (or built-in fallback shim).
  */
-export function injectWebWallpaperHtml(rawHtml, { baseHref = '', seedProps = {}, fps = 30, paused = false } = {}) {
+export function buildVsyncRafAndBridgeScript({ fps = 30, paused = false } = {}) {
+  const initialFps = Number.isFinite(Number(fps)) && Number(fps) > 0
+    ? Math.min(120, Math.max(5, Math.round(Number(fps))))
+    : 30;
+  const initialPaused = Boolean(paused);
+
+  return `(function () {
+  if (window.__agyPrismWebBridgeInstalled) return;
+  window.__agyPrismWebBridgeInstalled = true;
+
+  var clampFps = function (v) {
+    var n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return ${initialFps};
+    return Math.min(120, Math.max(5, Math.round(n)));
+  };
+
+  var state = {
+    fpsCap: clampFps(${initialFps}),
+    paused: ${initialPaused},
+    occluded: false
+  };
+
+  if (!window.wallpaperMediaIntegration) {
+    window.wallpaperMediaIntegration = {
+      PLAYBACK_STOPPED: 0,
+      PLAYBACK_PLAYING: 1,
+      PLAYBACK_PAUSED: 2
+    };
+  }
+  if (typeof window.wallpaperRequestRandomFileForProperty !== 'function') {
+    window.wallpaperRequestRandomFileForProperty = function (propName, cb) {
+      if (typeof cb === 'function') { try { cb(propName, ''); } catch (_) {} }
+    };
+  }
+  if (typeof window.wallpaperRegisterAudioListener !== 'function') {
+    window.wallpaperRegisterAudioListener = function () {};
+  }
+
+  var origSetFps = typeof window.__weSetFps === 'function' ? window.__weSetFps : null;
+  var origSetPaused = typeof window.__weSetPaused === 'function' ? window.__weSetPaused : null;
+  var origPushPointer = typeof window.__wePushPointer === 'function' ? window.__wePushPointer : null;
+  var origPointerLeave = typeof window.__wePointerLeave === 'function' ? window.__wePointerLeave : null;
+  var origPushWheel = typeof window.__wePushWheel === 'function' ? window.__wePushWheel : null;
+
+  var normalizeWireProps = function (raw) {
+    var out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    var keys = Object.keys(raw);
+    for (var i = 0; i < keys.length; i += 1) {
+      var k = keys[i];
+      var v = raw[k];
+      out[k] = (v && typeof v === 'object' && 'value' in v) ? { value: v.value } : { value: v };
+    }
+    return out;
+  };
+
+  if (typeof window.__weUpdateProps !== 'function') {
+    window.__weUpdateProps = function (patch) {
+      var norm = normalizeWireProps(patch);
+      if (typeof window.__weApplyProps === 'function') {
+        try { window.__weApplyProps(norm); } catch (_) {}
+      } else if (typeof window.__weSeedProps === 'function') {
+        try { window.__weSeedProps(norm); } catch (_) {}
+      }
+    };
+  }
+
+  // Vsync requestAnimationFrame frame-skipper with timestamp accumulator
+  var nativeRaf = typeof window.__agyNativeRaf === 'function'
+    ? window.__agyNativeRaf
+    : (typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null);
+  var nativeCaf = typeof window.__agyNativeCaf === 'function'
+    ? window.__agyNativeCaf
+    : (typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null);
+
+  var rafQueue = [];
+  var rafById = Object.create(null);
+  var rafNextId = 1;
+  var pumpId = 0;
+  var accLastTs = -1;
+  var accCarry = 0;
+
+  var isHalted = function () {
+    return Boolean(state.paused || state.occluded || document.hidden);
+  };
+
+  var pump = function (ts) {
+    pumpId = 0;
+    if (isHalted() || rafQueue.length === 0) return;
+    var interval = 1000 / Math.max(5, Math.min(120, state.fpsCap));
+    if (accLastTs >= 0) {
+      var dt = ts - accLastTs;
+      if (dt < 0) dt = 0;
+      if (dt > interval * 4) dt = interval;
+      accCarry += dt;
+      accLastTs = ts;
+      if (accCarry + 0.5 < interval) {
+        pumpId = nativeRaf(pump);
+        return;
+      }
+      accCarry = accCarry % interval;
+    } else {
+      accLastTs = ts;
+      accCarry = 0;
+    }
+    var batch = rafQueue;
+    rafQueue = [];
+    for (var i = 0; i < batch.length; i += 1) {
+      var item = batch[i];
+      if (!item || item.canceled) continue;
+      delete rafById[item.id];
+      try { item.cb(ts); } catch (_) {}
+    }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ op: 'we-frame', t: ts }, '*');
+      }
+    } catch (_) {}
+    if (rafQueue.length > 0 && !isHalted() && !pumpId) {
+      pumpId = nativeRaf(pump);
+    }
+  };
+
+  var ensurePump = function () {
+    if (!nativeRaf || isHalted() || rafQueue.length === 0 || pumpId) return;
+    accLastTs = -1;
+    accCarry = 0;
+    pumpId = nativeRaf(pump);
+  };
+
+  if (nativeRaf) {
+    var wrappedRaf = function (cb) {
+      if (typeof cb !== 'function') return 0;
+      var id = rafNextId++;
+      var entry = { id: id, cb: cb, canceled: false };
+      rafById[id] = entry;
+      rafQueue.push(entry);
+      if (!isHalted() && !pumpId) {
+        pumpId = nativeRaf(pump);
+      }
+      return id;
+    };
+    wrappedRaf.__agyVsyncSkipper = true;
+    wrappedRaf.__weThrottled = true;
+    window.requestAnimationFrame = wrappedRaf;
+    window.cancelAnimationFrame = function (id) {
+      var entry = rafById[id];
+      if (entry) {
+        entry.canceled = true;
+        delete rafById[id];
+        return;
+      }
+      if (nativeCaf) {
+        try { nativeCaf(id); } catch (_) {}
+      }
+    };
+  }
+
+  var applyFpsCap = function (nextFps) {
+    var clamped = clampFps(nextFps);
+    state.fpsCap = clamped;
+    accCarry = 0;
+    if (origSetFps) {
+      try { origSetFps(clamped); } catch (_) {}
+    }
+  };
+
+  var syncPauseState = function () {
+    var halted = isHalted();
+    if (origSetPaused) {
+      try { origSetPaused(halted); } catch (_) {}
+    }
+    if (!halted) ensurePump();
+  };
+
+  window.__weSetFps = applyFpsCap;
+  window.__weGetFpsCap = function () { return state.fpsCap; };
+  window.__weSetPaused = function (p) {
+    state.paused = Boolean(p);
+    syncPauseState();
+  };
+  window.__weSetOcclusion = function (occ) {
+    state.occluded = Boolean(occ);
+    syncPauseState();
+  };
+  document.addEventListener('visibilitychange', syncPauseState);
+
+  applyFpsCap(state.fpsCap);
+  if (state.paused) syncPauseState();
+
+  var forwardPointerMessage = function (msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.event === 'leave') {
+      if (origPointerLeave) { try { origPointerLeave(); } catch (_) {} }
+      return;
+    }
+    var src = (msg.pointer && typeof msg.pointer === 'object') ? msg.pointer : msg;
+    var vw = Math.max(1, window.innerWidth || 1);
+    var vh = Math.max(1, window.innerHeight || 1);
+    var px = Number.isFinite(Number(src.clientX))
+      ? Number(src.clientX)
+      : Number.isFinite(Number(src.rx))
+        ? Number(src.rx) * vw
+        : Number.isFinite(Number(src.x))
+          ? ((Number(src.x) >= 0 && Number(src.x) <= 1 && !src.inPixels) ? Number(src.x) * vw : Number(src.x))
+          : 0;
+    var py = Number.isFinite(Number(src.clientY))
+      ? Number(src.clientY)
+      : Number.isFinite(Number(src.ry))
+        ? Number(src.ry) * vh
+        : Number.isFinite(Number(src.y))
+          ? ((Number(src.y) >= 0 && Number(src.y) <= 1 && !src.inPixels) ? Number(src.y) * vh : Number(src.y))
+          : 0;
+    var mods = (src.ctrl ? 1 : 0) | (src.shift ? 2 : 0) | (src.alt ? 4 : 0) | (src.meta ? 8 : 0);
+    if (msg.event === 'wheel') {
+      if (origPushWheel) {
+        try { origPushWheel(px, py, Number(src.dx) || 0, Number(src.dy) || 0, Number(src.mode) || 0, mods); } catch (_) {}
+      }
+      return;
+    }
+    var btns = Number.isFinite(Number(src.buttons))
+      ? Number(src.buttons)
+      : (msg.event === 'down' || src.type === 'mousedown' || src.type === 'pointerdown' ? 1 : 0);
+    if (origPushPointer) {
+      try {
+        if (origPushPointer.length <= 1) origPushPointer(src);
+        else origPushPointer(px, py, btns, mods);
+      } catch (_) {}
+    }
+  };
+
+  window.addEventListener('message', function (ev) {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.source !== 'agy-prism-stage' && msg.type !== 'we-pointer') return;
+    if (msg.type === 'we-fps-cap' || msg.type === 'fps') {
+      if (Number.isFinite(Number(msg.fps)) && Number(msg.fps) > 0) applyFpsCap(msg.fps);
+    } else if (msg.type === 'we-props' || msg.type === 'props') {
+      var patch = msg.props || msg.properties || msg.wire;
+      if (patch && typeof patch === 'object') window.__weUpdateProps(patch);
+    } else if (msg.type === 'seedProps') {
+      var seed = msg.props || msg.properties || msg.wire;
+      if (seed && typeof seed === 'object' && typeof window.__weSeedProps === 'function') {
+        try { window.__weSeedProps(normalizeWireProps(seed)); } catch (_) {}
+      }
+    } else if (msg.type === 'we-pause' || msg.type === 'pause') {
+      window.__weSetPaused(Boolean(msg.paused));
+    } else if (msg.type === 'occlusion') {
+      window.__weSetOcclusion(Boolean(msg.occluded));
+    } else if (msg.type === 'we-pointer' || msg.type === 'pointer') {
+      forwardPointerMessage(msg);
+    } else if (msg.type === 'audio' && msg.bins && typeof window.__wePushAudio === 'function') {
+      try { window.__wePushAudio(msg.bins); } catch (_) {}
+    }
+  });
+})();`;
+}
+
+/**
+ * Injects `<base href>`, `window.__weFocusGuard`, full extracted `webwallgl` Web API shim
+ * (with graceful built-in fallback), vsync rAF frame-skipper + Prism bridge, and
+ * `window.__weSeedProps(...)` into an HTML wallpaper document before any author script runs.
+ */
+export function injectWebWallpaperHtml(
+  rawHtml,
+  {
+    baseHref = '',
+    seedProps = {},
+    projectJson = null,
+    userOverrides = null,
+    fps = 30,
+    sceneLiveFps = 0,
+    paused = false,
+  } = {},
+) {
   const html = typeof rawHtml === 'string' ? rawHtml : String(rawHtml ?? '');
   const hasBase = /<base\s/i.test(html);
   const hasViewport = /<meta\s[^>]*name\s*=\s*["']?viewport/i.test(html);
   const baseTag = baseHref && !hasBase ? `<base href="${escapeHtmlAttr(baseHref)}">` : '';
   const viewportTag = !hasViewport ? '<meta name="viewport" content="width=device-width,initial-scale=1">' : '';
+  const effFps = Number(sceneLiveFps) > 0 ? Number(sceneLiveFps) : (Number(fps) > 0 ? Number(fps) : 30);
+  const siteRootPath = siteRootPathFromBaseHref(baseHref);
+  const extractedShim = getWebWallGLWebShim();
+  const mergedOverrides = {
+    ...unwrapOverrideMap(seedProps),
+    ...unwrapOverrideMap(userOverrides),
+  };
+  const seedScript = projectJson
+    ? buildSeedPropsScript(projectJson, mergedOverrides)
+    : buildSeedPropsScript(seedProps, userOverrides || {});
+
   const injectedBlock = [
     baseTag,
     viewportTag,
-    `<script data-agy-prism="focus-guard">${buildFocusGuardScript()}</script>`,
-    `<script data-agy-prism="we-shim">${buildWebShimScript(seedProps, { fps, paused })}</script>`,
+    `<script data-agy-prism="focus-guard">${escapeInlineScript(buildFocusGuardScript())}</script>`,
+    siteRootPath ? `<script data-agy-prism="we-site-root">window.__weSiteRoot=${safeInlineJson(siteRootPath)};</script>` : '',
+    extractedShim
+      ? `<script data-agy-prism="we-shim">${escapeInlineScript(extractedShim)}</script>`
+      : `<script data-agy-prism="we-shim">${escapeInlineScript(buildWebShimScript(seedProps, { fps: effFps, paused }))}</script>`,
+    `<script data-agy-prism="we-bridge">${escapeInlineScript(buildVsyncRafAndBridgeScript({ fps: effFps, paused }))}</script>`,
+    seedScript ? `<script data-agy-prism="we-seed">${escapeInlineScript(seedScript)}</script>` : '',
   ].filter(Boolean).join('\n');
 
   const headMatch = /<head(?:\s[^>]*)?>/i.exec(html);
@@ -402,7 +917,7 @@ function buildWebWallGLSceneHtml(
   } = {},
 ) {
   const onBattery = Boolean(config.onBattery);
-  const baseFps = Math.max(10, Math.min(60, Number(config.sceneLiveFps) || Number(config.fpsCap) || 30));
+  const baseFps = Math.max(5, Math.min(120, Number(config.sceneLiveFps) || Number(config.fpsCap) || 30));
   const paused = Boolean(config.paused);
   const muted = config.muted !== false;
   const volume = Number.isFinite(Number(config.volume)) ? Math.min(1, Math.max(0, Number(config.volume))) : 0.5;
@@ -540,7 +1055,7 @@ function buildWebWallGLSceneHtml(
     paused: Boolean(cfg.paused),
     occluded: false,
     onBattery: Boolean(cfg.onBattery),
-    baseFps: clampNum(cfg.baseFps, 10, 60),
+    baseFps: clampNum(Math.round(Number(cfg.baseFps) || 30), 5, 120),
     muted: Boolean(cfg.muted),
     volume: clampNum(cfg.volume, 0, 1),
     fit: mapFit(cfg.fit || cfg.rawFit),
@@ -567,8 +1082,167 @@ function buildWebWallGLSceneHtml(
     underlay.classList.add('hidden');
   }
 
+  var guardFps = null;
   var effFps = function () {
+    if (guardFps !== null) return clampNum(Math.round(guardFps), 5, 120);
     return runtime.onBattery ? Math.min(15, runtime.baseFps) : runtime.baseFps;
+  };
+  var currentFps = clampNum(Math.round(effFps()), 5, 120);
+
+  var applySceneFps = function (targetFps) {
+    var nextFps = clampNum(Math.round(Number(targetFps)), 5, 120);
+    if (nextFps === currentFps) return false;
+    currentFps = nextFps;
+    applied.fps = nextFps;
+    if (inst && !disposed && !fallbackActive && typeof inst.setFps === 'function') {
+      try { inst.setFps(nextFps); } catch (_) {}
+    }
+    return true;
+  };
+
+  var hbFrames = 0;
+  var hbRafId = 0;
+  var hbTimer = 0;
+  var captureInflight = false;
+
+  var stopHeartbeatLoop = function () {
+    if (hbTimer) {
+      clearInterval(hbTimer);
+      hbTimer = 0;
+    }
+    if (hbRafId) {
+      try { cancelAnimationFrame(hbRafId); } catch (_) {}
+      hbRafId = 0;
+    }
+  };
+
+  var tickHeartbeatFrames = function () {
+    hbRafId = 0;
+    if (disposed || fallbackActive || !loadSettled || shouldPause()) return;
+    hbFrames += 1;
+    hbRafId = requestAnimationFrame(tickHeartbeatFrames);
+  };
+
+  var syncHeartbeatLoop = function () {
+    if (disposed || fallbackActive || !loadSettled || shouldPause()) {
+      stopHeartbeatLoop();
+      return;
+    }
+    if (!hbRafId && typeof requestAnimationFrame === 'function') {
+      hbRafId = requestAnimationFrame(tickHeartbeatFrames);
+    }
+    if (!hbTimer) {
+      hbTimer = setInterval(function () {
+        if (disposed || fallbackActive || !loadSettled || shouldPause()) {
+          stopHeartbeatLoop();
+          return;
+        }
+        var reportedFrames = (inst && inst.stats && Number.isFinite(Number(inst.stats.frames)))
+          ? Number(inst.stats.frames)
+          : hbFrames;
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({
+              source: 'agy-prism-scene',
+              type: 'heartbeat',
+              frames: reportedFrames,
+              fps: currentFps,
+              ts: Date.now()
+            }, '*');
+          }
+        } catch (_) {}
+      }, 1000);
+    }
+  };
+
+  var evaluateCanvasLuma64 = function (srcCanvas, blobSize) {
+    var off = document.createElement('canvas');
+    off.width = 64;
+    off.height = 64;
+    var octx = off.getContext('2d', { willReadFrequently: true });
+    if (!octx) return { ok: false, reason: 'no-2d-ctx' };
+    octx.drawImage(srcCanvas, 0, 0, 64, 64);
+    var data = octx.getImageData(0, 0, 64, 64).data;
+    var n = 64 * 64;
+    var lit = 0;
+    var mean = 0;
+    var m2 = 0;
+    for (var i = 0; i < n; i += 1) {
+      var idx = i * 4;
+      var y = 0.2126 * data[idx] + 0.7152 * data[idx + 1] + 0.0722 * data[idx + 2];
+      if (y >= 12) lit += 1;
+      var d = y - mean;
+      mean += d / (i + 1);
+      m2 += d * (y - mean);
+    }
+    var litRatio = lit / n;
+    var variance = m2 / n;
+    var minBytes = Math.max(4096, Math.floor(srcCanvas.width * srcCanvas.height * 0.02));
+    var ok = litRatio >= 0.02 && variance >= 4 && blobSize >= minBytes;
+    return {
+      ok: ok,
+      reason: ok ? 'ok' : (blobSize < minBytes ? 'blob-too-small' : (litRatio < 0.02 ? 'frame-too-dark' : 'low-variance')),
+      litRatio: litRatio,
+      variance: variance,
+      minBytes: minBytes
+    };
+  };
+
+  var handleCaptureFrameRequest = function (frameUrl, cacheUrl) {
+    if (disposed || fallbackActive || captureInflight || !loadSettled) return;
+    var encTok = cfg.token ? encodeURIComponent(cfg.token) : '';
+    var targetFrameUrl = String(frameUrl || (encTok ? ('../scene-frame/' + encTok) : ''));
+    var targetCacheUrl = String(cacheUrl || (encTok ? ('../scene-frame-cache/' + encTok) : ''));
+    if (!targetFrameUrl || !targetCacheUrl) return;
+    var srcCanvas = (inst && inst.canvas instanceof HTMLCanvasElement)
+      ? inst.canvas
+      : (host ? host.querySelector('canvas') : null);
+    if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) return;
+    captureInflight = true;
+    var finish = function () { captureInflight = false; };
+    fetch(targetFrameUrl, { method: 'HEAD', cache: 'no-store' })
+      .then(function (headRes) {
+        if (disposed || fallbackActive) { finish(); return; }
+        if (headRes && headRes.status === 204) {
+          var ew = Number(headRes.headers.get('X-WE-GPU-W')) || 0;
+          var eh = Number(headRes.headers.get('X-WE-GPU-H')) || 0;
+          if (ew > 0 && eh > 0 && (ew * eh) >= (srcCanvas.width * srcCanvas.height * 0.95)) {
+            notifyParent('frame-capture', { ok: true, skipped: true, reason: 'existing-sufficient', width: ew, height: eh });
+            finish();
+            return;
+          }
+        }
+        requestAnimationFrame(function () {
+          if (disposed || fallbackActive || !srcCanvas.width || !srcCanvas.height) { finish(); return; }
+          try {
+            srcCanvas.toBlob(function (blob) {
+              if (!blob || disposed || fallbackActive) { finish(); return; }
+              var gate;
+              try {
+                gate = evaluateCanvasLuma64(srcCanvas, blob.size);
+              } catch (_) {
+                finish();
+                return;
+              }
+              if (!gate.ok) {
+                notifyParent('frame-capture', { ok: false, rejected: true, reason: gate.reason, litRatio: gate.litRatio, variance: gate.variance, bytes: blob.size });
+                finish();
+                return;
+              }
+              fetch(targetCacheUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'image/png' },
+                body: blob
+              }).then(function (putRes) {
+                notifyParent('frame-capture', { ok: Boolean(putRes && putRes.ok), status: putRes ? putRes.status : 0, width: srcCanvas.width, height: srcCanvas.height, bytes: blob.size });
+              }).catch(function () {}).finally(finish);
+            }, 'image/png');
+          } catch (_) {
+            finish();
+          }
+        });
+      })
+      .catch(finish);
   };
 
   var effRenderDpr = function () {
@@ -675,13 +1349,30 @@ function buildWebWallGLSceneHtml(
     fallbackBg.src = primary;
   };
 
+  var isSuperseded503Error = function (errOrReason) {
+    if (!errOrReason) return false;
+    if (typeof errOrReason === 'object') {
+      var st = Number(errOrReason.status || errOrReason.statusCode || 0);
+      if (st === 503) return true;
+    }
+    var txt = typeof errOrReason === 'string'
+      ? errOrReason
+      : String((errOrReason && (errOrReason.message || errOrReason.error)) || errOrReason || '');
+    return /\\b503\\b|superseded|service unavailable/i.test(txt);
+  };
+
   var activateFallback = function (reason) {
     if (disposed || fallbackActive) return;
+    if (isSuperseded503Error(reason)) {
+      disposeAll();
+      return;
+    }
     fallbackActive = true;
     fallbackReason = String(reason || 'load-failed');
     loadSettled = false;
     loadGen += 1;
     disarmWatchdog();
+    stopHeartbeatLoop();
     pushDiag('WebWallGL fallback (' + fallbackReason + ')', 'warn');
     if (host) host.classList.remove('ready');
     if (inst) {
@@ -743,10 +1434,7 @@ function buildWebWallGLSceneHtml(
       try { inst.setFit(runtime.fit); } catch (_) {}
     }
     var wantFps = effFps();
-    if (applied.fps !== wantFps) {
-      applied.fps = wantFps;
-      try { inst.setFps(wantFps); } catch (_) {}
-    }
+    applySceneFps(wantFps);
     var wantDpr = effRenderDpr();
     if (applied.renderDpr !== wantDpr) {
       applied.renderDpr = wantDpr;
@@ -759,6 +1447,7 @@ function buildWebWallGLSceneHtml(
         try { inst.setProperties(runtime.props); } catch (_) {}
       }
     }
+    syncHeartbeatLoop();
   };
 
   var disposeAll = function () {
@@ -767,6 +1456,7 @@ function buildWebWallGLSceneHtml(
     loadSettled = false;
     loadGen += 1;
     disarmWatchdog();
+    stopHeartbeatLoop();
     if (inst) {
       try { inst.destroy({ releasePkgCache: true }); } catch (_) {}
       inst = null;
@@ -805,6 +1495,8 @@ function buildWebWallGLSceneHtml(
 
   window.__wpStats = {
     frame: function () { return inst ? inst.stats : null; },
+    fps: function () { return currentFps; },
+    frames: function () { return hbFrames; },
     ready: function () { return Boolean(loadSettled && !fallbackActive && !disposed); },
     info: function () { return (inst && inst.info) || sceneInfo || null; },
     diag: function () { return diagTail.slice(); },
@@ -833,8 +1525,8 @@ function buildWebWallGLSceneHtml(
       syncControls();
     },
     setSceneFps: function (fpsVal) {
-      runtime.baseFps = clampNum(fpsVal, 10, 60);
-      syncControls();
+      runtime.baseFps = clampNum(Math.round(Number(fpsVal) || 30), 5, 120);
+      if (guardFps === null) applySceneFps(effFps());
     },
     updateWebProps: function (wire) {
       runtime.props = Object.assign({}, runtime.props, flattenProps(wire));
@@ -883,7 +1575,8 @@ function buildWebWallGLSceneHtml(
         volume: effVol(),
         muted: runtime.muted,
         fallback: fallbackReason || null,
-        fps: inst && inst.stats ? inst.stats.fps : 0,
+        fps: inst && inst.stats ? inst.stats.fps : currentFps,
+        currentFps: currentFps,
         running: inst && inst.stats ? inst.stats.running : false
       };
     }
@@ -927,10 +1620,39 @@ function buildWebWallGLSceneHtml(
       } else if (msg.payload !== undefined && inst && !disposed && !fallbackActive) {
         try { inst.setOcclusion(msg.payload ?? null); } catch (_) {}
       }
-    } else if (msg.type === 'fps') {
+    } else if (msg.type === 'prism-live-guard') {
       if (Number.isFinite(Number(msg.fps)) && Number(msg.fps) > 0) {
-        runtime.baseFps = clampNum(msg.fps, 10, 60);
-        syncControls();
+        var nextGuardFps = clampNum(Math.round(Number(msg.fps)), 5, 120);
+        if (msg.active === false) {
+          guardFps = null;
+          runtime.baseFps = nextGuardFps;
+        } else {
+          guardFps = nextGuardFps;
+        }
+        applySceneFps(nextGuardFps);
+      } else if (msg.active === false) {
+        guardFps = null;
+        applySceneFps(effFps());
+      }
+    } else if (msg.type === 'prism-scene-resume') {
+      if (!disposed && !fallbackActive && inst) {
+        runtime.paused = false;
+        applied.paused = false;
+        try {
+          if (typeof inst.resume === 'function') inst.resume();
+          else if (typeof inst.play === 'function') inst.play();
+        } catch (_) {}
+        syncHeartbeatLoop();
+      } else if (!disposed && fallbackActive) {
+        runtime.paused = false;
+        syncFallbackMedia();
+      }
+    } else if (msg.type === 'prism-capture-frame') {
+      handleCaptureFrameRequest(msg.frameUrl, msg.cacheUrl);
+    } else if (msg.type === 'fps' || msg.type === 'we-fps-cap') {
+      if (Number.isFinite(Number(msg.fps)) && Number(msg.fps) > 0) {
+        runtime.baseFps = clampNum(Math.round(Number(msg.fps)), 5, 120);
+        if (guardFps === null) applySceneFps(effFps());
       }
     } else if (msg.type === 'audioConfig') {
       if (typeof msg.muted === 'boolean') runtime.muted = msg.muted;
@@ -1076,6 +1798,11 @@ function buildWebWallGLSceneHtml(
     });
     inst.on('error', function (err) {
       if (disposed || curGen !== loadGen || fallbackActive) return;
+      if (isSuperseded503Error(err)) {
+        disarmWatchdog();
+        disposeAll();
+        return;
+      }
       if (loadSettled) activateFallback(err && err.message ? err.message : 'runtime-error');
     });
 
@@ -1095,6 +1822,10 @@ function buildWebWallGLSceneHtml(
     }).catch(function (err) {
       if (disposed || curGen !== loadGen || fallbackActive) return;
       disarmWatchdog();
+      if (isSuperseded503Error(err)) {
+        disposeAll();
+        return;
+      }
       activateFallback(err && err.message ? err.message : 'load-rejected');
     });
   } catch (bootErr) {
@@ -1246,14 +1977,18 @@ export function buildLiveSceneHtml(
   var useLayeredMode = false;
   var audioSrcAttached = false;
 
-  var initBaseFps = Math.max(10, Math.min(60, Number(cfg.baseFps || cfg.fps) || 30));
+  var initBaseFps = Math.max(5, Math.min(120, Number(cfg.baseFps || cfg.fps) || 30));
   var initOnBattery = Boolean(cfg.onBattery);
+  var currentFps = initOnBattery ? Math.min(15, initBaseFps) : initBaseFps;
+  var guardFps = null;
+  var hbTimer = 0;
+  var captureInflight = false;
   var runtime = {
     paused: Boolean(cfg.paused),
     occluded: false,
     baseFps: initBaseFps,
     onBattery: initOnBattery,
-    fps: initOnBattery ? Math.min(15, initBaseFps) : initBaseFps,
+    fps: currentFps,
     frames: 0,
     lastFrameAt: 0,
     pointerX: 0.5,
@@ -1621,6 +2356,10 @@ export function buildLiveSceneHtml(
   function disposeSceneRuntime() {
     if (disposed) return;
     disposed = true;
+    if (hbTimer) {
+      clearInterval(hbTimer);
+      hbTimer = 0;
+    }
     stopRenderLoop();
     try { if (loadAc) loadAc.abort(); } catch (_) {}
     for (var ti = 0; ti < trackedImgs.length; ti++) {
@@ -1856,7 +2595,9 @@ export function buildLiveSceneHtml(
   function applyBatteryState(isOnBattery) {
     var next = Boolean(isOnBattery);
     runtime.onBattery = next;
-    runtime.fps = next ? Math.min(15, runtime.baseFps) : runtime.baseFps;
+    var nextFps = guardFps !== null ? guardFps : (next ? Math.min(15, runtime.baseFps) : runtime.baseFps);
+    currentFps = nextFps;
+    runtime.fps = nextFps;
     resize();
   }
 
@@ -1904,11 +2645,106 @@ export function buildLiveSceneHtml(
     syncAudioPlayback();
   }
 
+  function applySceneFpsLocal(targetFps) {
+    var nextFps = Math.max(5, Math.min(120, Math.round(Number(targetFps) || 30)));
+    if (nextFps === currentFps) return false;
+    currentFps = nextFps;
+    runtime.fps = nextFps;
+    return true;
+  }
+
+  function startHeartbeatTimer() {
+    if (hbTimer || disposed) return;
+    hbTimer = setInterval(function () {
+      if (disposed) {
+        clearInterval(hbTimer);
+        hbTimer = 0;
+        return;
+      }
+      if (!shouldRender()) return;
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({
+            source: 'agy-prism-scene',
+            type: 'heartbeat',
+            frames: runtime.frames,
+            fps: currentFps,
+            ts: Date.now()
+          }, '*');
+        }
+      } catch (_) {}
+    }, 1000);
+  }
+  startHeartbeatTimer();
+
+  function captureFallbackCanvasFrame(frameUrl, cacheUrl) {
+    if (disposed || captureInflight || !canvas || !canvas.width || !canvas.height) return;
+    if (!frameUrl || !cacheUrl) return;
+    captureInflight = true;
+    var done = function () { captureInflight = false; };
+    fetch(frameUrl, { method: 'HEAD', cache: 'no-store' })
+      .then(function (headRes) {
+        if (disposed) { done(); return; }
+        if (headRes && headRes.status === 204) {
+          var ew = Number(headRes.headers.get('X-WE-GPU-W')) || 0;
+          var eh = Number(headRes.headers.get('X-WE-GPU-H')) || 0;
+          if (ew > 0 && eh > 0 && (ew * eh) >= (canvas.width * canvas.height * 0.95)) {
+            done();
+            return;
+          }
+        }
+        requestAnimationFrame(function () {
+          if (disposed || !canvas.width || !canvas.height) { done(); return; }
+          try {
+            canvas.toBlob(function (blob) {
+              if (!blob || disposed) { done(); return; }
+              var off = document.createElement('canvas');
+              off.width = 64;
+              off.height = 64;
+              var octx = off.getContext('2d', { willReadFrequently: true });
+              if (!octx) { done(); return; }
+              octx.drawImage(canvas, 0, 0, 64, 64);
+              var data = octx.getImageData(0, 0, 64, 64).data;
+              var n = 64 * 64;
+              var lit = 0;
+              var mean = 0;
+              var m2 = 0;
+              for (var i = 0; i < n; i += 1) {
+                var idx = i * 4;
+                var y = 0.2126 * data[idx] + 0.7152 * data[idx + 1] + 0.0722 * data[idx + 2];
+                if (y >= 12) lit += 1;
+                var d = y - mean;
+                mean += d / (i + 1);
+                m2 += d * (y - mean);
+              }
+              var litRatio = lit / n;
+              var variance = m2 / n;
+              var minBytes = Math.max(4096, Math.floor(canvas.width * canvas.height * 0.02));
+              if (litRatio < 0.02 || variance < 4 || blob.size < minBytes) {
+                done();
+                return;
+              }
+              fetch(cacheUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'image/png' },
+                body: blob
+              }).catch(function () {}).finally(done);
+            }, 'image/png');
+          } catch (_) {
+            done();
+          }
+        });
+      })
+      .catch(done);
+  }
+
   window.wallpaperPropertyListener = {
     applyGeneralProperties: function (p) {
       if (p && p.fps) {
-        runtime.baseFps = Math.max(10, Math.min(60, Number(p.fps) || 30));
-        runtime.fps = runtime.onBattery ? Math.min(15, runtime.baseFps) : runtime.baseFps;
+        runtime.baseFps = Math.max(5, Math.min(120, Math.round(Number(p.fps) || 30)));
+        if (guardFps === null) {
+          applySceneFpsLocal(runtime.onBattery ? Math.min(15, runtime.baseFps) : runtime.baseFps);
+        }
       }
     },
     setPaused: function (p) {
@@ -1920,7 +2756,36 @@ export function buildLiveSceneHtml(
   window.addEventListener('message', function (ev) {
     var msg = ev && ev.data;
     if (!msg || msg.source !== 'agy-prism-stage') return;
-    if (msg.type === 'audioConfig') {
+    if (msg.type === 'prism-live-guard') {
+      if (Number.isFinite(Number(msg.fps)) && Number(msg.fps) > 0) {
+        var nextGuard = Math.max(5, Math.min(120, Math.round(Number(msg.fps))));
+        if (msg.active === false) {
+          guardFps = null;
+          runtime.baseFps = nextGuard;
+        } else {
+          guardFps = nextGuard;
+        }
+        applySceneFpsLocal(nextGuard);
+      } else if (msg.active === false) {
+        guardFps = null;
+        applySceneFpsLocal(runtime.onBattery ? Math.min(15, runtime.baseFps) : runtime.baseFps);
+      }
+    } else if (msg.type === 'prism-scene-resume') {
+      if (!disposed) {
+        runtime.paused = false;
+        runtime.occluded = false;
+        syncMediaPlayback();
+      }
+    } else if (msg.type === 'prism-capture-frame') {
+      captureFallbackCanvasFrame(msg.frameUrl, msg.cacheUrl);
+    } else if (msg.type === 'fps' || msg.type === 'we-fps-cap') {
+      if (Number.isFinite(Number(msg.fps)) && Number(msg.fps) > 0) {
+        runtime.baseFps = Math.max(5, Math.min(120, Math.round(Number(msg.fps))));
+        if (guardFps === null) {
+          applySceneFpsLocal(runtime.onBattery ? Math.min(15, runtime.baseFps) : runtime.baseFps);
+        }
+      }
+    } else if (msg.type === 'audioConfig') {
       var m = msg.muted !== false;
       var v = Math.min(1, Math.max(0, Number(msg.volume ?? 0.5)));
       vid.muted = m; vid.volume = v;

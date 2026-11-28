@@ -649,6 +649,39 @@
   var domObserver = null;
   var themeObserver = null;
   var housekeepTimer = 0;
+  var WARM_HOVER_DEBOUNCE_MS = 120;
+  var warmHoverTimer = 0;
+  var warmHoverCard = null;
+
+  function cancelWarmHoverTimer() {
+    if (warmHoverTimer) {
+      clearTimeout(warmHoverTimer);
+      warmHoverTimer = 0;
+    }
+    warmHoverCard = null;
+  }
+
+  function resolveCardWarmVideoUrl(it) {
+    if (!it || typeof it !== 'object') return '';
+    var kind = String(it.kind || '').toLowerCase();
+    var sm = String(it.sceneMode || '').toLowerCase();
+    var isVideo = kind === 'video' || (kind === 'scene' && (sm === 'video' || sm === 'scene-video' || Boolean(it.sceneVideoUrl)));
+    if (!isVideo) return '';
+    var isHttps = Boolean(W.location && W.location.protocol === 'https:');
+    if (isHttps && it.pluginMediaUrl && /^plugin:\/\//i.test(String(it.pluginMediaUrl))) {
+      return String(it.pluginMediaUrl).trim();
+    }
+    return String(it.sceneVideoUrl || it.mediaUrl || it.pluginMediaUrl || '').trim();
+  }
+
+  function triggerHostWarmVideo(url) {
+    if (destroyed || !ui.open || doc.hidden || !url) return;
+    try {
+      if (W[SKIN_KEY] && typeof W[SKIN_KEY].warmVideo === 'function') {
+        W[SKIN_KEY].warmVideo(url);
+      }
+    } catch (_) {}
+  }
 
   function clamp(v, lo, hi) {
     return Math.min(hi, Math.max(lo, v));
@@ -3266,6 +3299,7 @@
     lastGridSig = gridSig;
 
     var prevScrollTop = els.body ? els.body.scrollTop : 0;
+    cancelWarmHoverTimer();
     clearThumbObserverTargets();
     while (els.grid.firstChild) els.grid.removeChild(els.grid.firstChild);
 
@@ -3329,12 +3363,16 @@
       thumb.appendChild(favBtn);
 
       var hoverTimer = 0;
+      var warmUrl = resolveCardWarmVideoUrl(it);
       var cardProps = {
         class: 'pp-card',
         role: 'button',
         tabindex: '0',
+        'data-prism-id': String(it.id || ''),
+        'data-prism-kind': String(it.kind || ''),
         'aria-current': isCur ? 'true' : 'false',
         onclick: function () {
+          cancelWarmHoverTimer();
           store.skinEnabled = true;
           store.activeItem = it;
           if (W[SKIN_KEY] && typeof W[SKIN_KEY].applyPayload === 'function') {
@@ -3352,6 +3390,7 @@
           }
         },
       };
+      var thumbLeaveFn = null;
       if (thumbImg && animMode === 'hover' && staticThumbUrl && staticThumbUrl !== origThumbUrl) {
         cardProps.onpointerenter = function () {
           if (destroyed || !ui.open || !thumbImg.parentNode) return;
@@ -3366,7 +3405,7 @@
           }, 180);
           thumbHoverTimers.push(hoverTimer);
         };
-        cardProps.onpointerleave = function () {
+        thumbLeaveFn = function () {
           if (hoverTimer) {
             clearTimeout(hoverTimer);
             hoverTimer = 0;
@@ -3374,6 +3413,35 @@
           if (!destroyed && thumbImg.parentNode) {
             loadSafeThumbNow(thumbImg, staticThumbUrl);
           }
+        };
+        cardProps.onpointerleave = thumbLeaveFn;
+      }
+      if (warmUrl) {
+        cardProps.onpointerover = function () {
+          if (destroyed || !ui.open || doc.hidden) return;
+          if (warmHoverCard === card && warmHoverTimer) return;
+          cancelWarmHoverTimer();
+          warmHoverCard = card;
+          warmHoverTimer = setTimeout(function () {
+            warmHoverTimer = 0;
+            warmHoverCard = null;
+            triggerHostWarmVideo(warmUrl);
+          }, WARM_HOVER_DEBOUNCE_MS);
+        };
+        cardProps.onpointerout = function (e) {
+          if (e && e.relatedTarget && card && typeof card.contains === 'function' && card.contains(e.relatedTarget)) {
+            return;
+          }
+          if (warmHoverCard === card) cancelWarmHoverTimer();
+        };
+        cardProps.onpointerleave = function () {
+          if (warmHoverCard === card) cancelWarmHoverTimer();
+          if (thumbLeaveFn) thumbLeaveFn();
+        };
+        cardProps.onpointerdown = function (e) {
+          if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('.pp-fav')) return;
+          cancelWarmHoverTimer();
+          triggerHostWarmVideo(warmUrl);
         };
       }
       var card = h('div', cardProps, [thumb, h('div', { class: 'pp-ctitle', text: it.title || it.id })]);
@@ -3737,6 +3805,7 @@
       return status();
     }
     disarmRestore();
+    cancelWarmHoverTimer();
     clearThumbObserverTargets();
     lastGridSig = '';
     stopHousekeepTimer();
@@ -3951,6 +4020,7 @@
   function destroy() {
     if (destroyed) return { installed: false };
     destroyed = true;
+    cancelWarmHoverTimer();
     clearLazyKeepAlive();
     clearThumbBlobCache();
     thumbIo = null;

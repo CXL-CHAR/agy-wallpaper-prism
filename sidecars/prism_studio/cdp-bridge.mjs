@@ -2746,6 +2746,37 @@ export function createPassiveCdpBridge({
     return { sseDeliveredCount };
   };
 
+  /** Broadcast a named SSE event (e.g. `warm`) to all live Host SSE clients without touching stateRev or CDP. */
+  const broadcastHostEvent = (eventName, payload = {}) => {
+    if (!checkOwnership('owner_changed_on_broadcast')) {
+      return { ok: false, deliveredCount: 0 };
+    }
+    const safeName = String(eventName || '').replace(/[\r\n]+/g, '').trim();
+    if (!safeName) {
+      return { ok: false, deliveredCount: 0 };
+    }
+    const json = JSON.stringify(payload === undefined ? {} : payload);
+    const frameBuf = Buffer.from(`event: ${safeName}\ndata: ${json}\n\n`, 'utf8');
+    let deliveredCount = 0;
+    for (const res of [...sseClients]) {
+      if (!isSseResponseAlive(res)) {
+        const fn = sseCleanups.get(res);
+        if (fn) fn({ skipRecovery: true });
+        else sseClients.delete(res);
+        continue;
+      }
+      try {
+        res.write(frameBuf);
+        deliveredCount += 1;
+      } catch {
+        const fn = sseCleanups.get(res);
+        if (fn) fn({ skipRecovery: true });
+        else sseClients.delete(res);
+      }
+    }
+    return { ok: true, event: safeName, deliveredCount };
+  };
+
   const bootedAtMs = Date.now();
   let idleTickCount = 0;
 
@@ -3237,6 +3268,7 @@ export function createPassiveCdpBridge({
     cancelInspectorPick,
     syncUsageMonitorSidecar: (opts) => syncUsageMonitorSidecar({ discover: true, ...opts }),
     registerSseClient,
+    broadcastHostEvent,
     async start() {
       stopped = false;
       await tick();

@@ -26,7 +26,10 @@ import {
   open as openAsync,
   readFile as readFileAsync,
   realpath as realpathAsync,
+  rename as renameAsync,
   stat as statAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
 } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -38,6 +41,7 @@ import {
   extractSceneAudioPayloadAsync,
   extractSceneBackgroundImageAsync,
   extractSceneImagePayload,
+  extractSceneImagePayloadAsync,
   extractSceneLayerMaskAsync,
   extractScenePuppetMeshAsync,
   extractSceneVideoPayloadAsync,
@@ -159,6 +163,129 @@ const MSE_MAX_CONCURRENCY = 2;
 const ANIMATABLE_PREVIEW_EXTS = new Set(['.gif', '.webp']);
 const DEFAULT_OPEN_ENDED_RANGE_CAP_BYTES = 1024 * 1024; // 1 MiB bounded 206 chunks
 const MAX_HEADER_RANGE_CAP_BYTES = 4 * 1024 * 1024;
+export const PAYLOAD_LEDGER_MAX = 64;
+export const GPU_FRAME_MAX_BYTES = 12 * 1024 * 1024;
+export const GPU_FRAME_AREA_TOL = 0.05;
+export const GPU_FRAME_MAX_DIM = 16384;
+const GPU_FRAME_BODY_IDLE_TIMEOUT_MS = 15_000;
+
+/**
+ * Validate PNG signature (`89 50 4E 47 0D 0A 1A 0A`) and IHDR chunk dimensions (`[1..16384]`).
+ * Pure 24-byte header check — returns `{ width, height, area, ar }` or `null`.
+ */
+export function parsePngIhdr(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) return null;
+  if (
+    buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47
+    || buf[4] !== 0x0d || buf[5] !== 0x0a || buf[6] !== 0x1a || buf[7] !== 0x0a
+  ) {
+    return null;
+  }
+  const ihdrLen = buf.readUInt32BE(8);
+  if (ihdrLen !== 13) return null;
+  if (buf[12] !== 0x49 || buf[13] !== 0x48 || buf[14] !== 0x44 || buf[15] !== 0x52) {
+    return null;
+  }
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  if (width < 1 || width > GPU_FRAME_MAX_DIM || height < 1 || height > GPU_FRAME_MAX_DIM) {
+    return null;
+  }
+  return {
+    width,
+    height,
+    area: width * height,
+    ar: (width / height).toFixed(4),
+  };
+}
+
+async function readPngIhdrFromFileAsync(absPath) {
+  let fh = null;
+  try {
+    fh = await openAsync(absPath, 'r');
+    const head = Buffer.allocUnsafe(24);
+    const { bytesRead } = await fh.read(head, 0, 24, 0);
+    if (bytesRead < 24) return null;
+    return parsePngIhdr(head);
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
+function readRequestBodyBounded(req, maxBytes = GPU_FRAME_MAX_BYTES, timeoutMs = GPU_FRAME_BODY_IDLE_TIMEOUT_MS) {
+  return new Promise((resolveBody) => {
+    const rawCl = req.headers?.['content-length'];
+    if (rawCl !== undefined) {
+      const cl = Number(rawCl);
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        try { req.resume?.(); } catch { /* ignore */ }
+        resolveBody({ ok: false, status: 413, error: 'frame-too-large' });
+        return;
+      }
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    let timer = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onErr);
+      req.removeListener('aborted', onAbort);
+      resolveBody(result);
+    };
+
+    const bumpTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish({ ok: false, status: 408, error: 'request-timeout' });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      bumpTimer();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        try { req.resume?.(); } catch { /* ignore */ }
+        finish({ ok: false, status: 413, error: 'frame-too-large' });
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      finish({ ok: true, body: Buffer.concat(chunks, total) });
+    };
+
+    const onErr = () => {
+      finish({ ok: false, status: 400, error: 'body-read-error' });
+    };
+
+    const onAbort = () => {
+      finish({ ok: false, status: 499, error: 'client-aborted' });
+    };
+
+    bumpTimer();
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onErr);
+    req.on('aborted', onAbort);
+  });
+}
 
 let cachedBuiltinAuroraSvgBuf = null;
 function getBuiltinAuroraSvgBuffer() {
@@ -960,6 +1087,125 @@ export async function createMediaServer(opts = {}) {
   const scenePayloadCache = new Map();
   let sceneCacheBytes = 0;
 
+  // Bounded LRU payload transfer progress ledger for `/scene-files/<token>/*` (max 64 tokens)
+  const payloadLedger = new Map();
+  const payloadOpen = new Map();
+  let payloadTransferSeq = 0;
+
+  function payloadEntry(tok) {
+    const key = String(tok || '');
+    let entry = payloadLedger.get(key);
+    if (!entry) {
+      entry = {
+        served: 0,
+        size: 0,
+        active: 0,
+        transfers: 0,
+        completed: 0,
+        startedAt: 0,
+        lastByteAt: 0,
+        lastEndAt: 0,
+      };
+      payloadLedger.set(key, entry);
+      while (payloadLedger.size > PAYLOAD_LEDGER_MAX) {
+        const oldest = payloadLedger.keys().next();
+        if (oldest.done) break;
+        payloadLedger.delete(oldest.value);
+      }
+    } else {
+      payloadLedger.delete(key);
+      payloadLedger.set(key, entry);
+    }
+    return entry;
+  }
+
+  function payloadBegin(tok, size) {
+    const entry = payloadEntry(tok);
+    const id = ++payloadTransferSeq;
+    entry.active += 1;
+    entry.transfers += 1;
+    entry.size = Math.max(entry.size, Number(size) || 0);
+    if (!entry.startedAt) entry.startedAt = Date.now();
+    payloadOpen.set(id, { entry, settled: false });
+    return id;
+  }
+
+  function payloadBytes(id, n) {
+    const open = payloadOpen.get(id);
+    if (!open || !n) return;
+    open.entry.served += n;
+    open.entry.lastByteAt = Date.now();
+  }
+
+  function payloadSettle(id, completed) {
+    const open = payloadOpen.get(id);
+    if (!open || open.settled) return;
+    open.settled = true;
+    payloadOpen.delete(id);
+    open.entry.active = Math.max(0, open.entry.active - 1);
+    open.entry.lastEndAt = Date.now();
+    if (completed) open.entry.completed += 1;
+  }
+
+  function getPayloadProgress(tok) {
+    const key = String(tok || '');
+    const entry = key ? payloadLedger.get(key) : null;
+    if (!entry) {
+      return {
+        ok: false,
+        token: key,
+        served: 0,
+        size: 0,
+        active: 0,
+        transfers: 0,
+        completed: 0,
+        startedAt: 0,
+        lastByteAt: 0,
+        lastEndAt: 0,
+      };
+    }
+    return {
+      ok: true,
+      token: key,
+      served: entry.served,
+      size: entry.size,
+      active: entry.active,
+      transfers: entry.transfers,
+      completed: entry.completed,
+      startedAt: entry.startedAt,
+      lastByteAt: entry.lastByteAt,
+      lastEndAt: entry.lastEndAt,
+    };
+  }
+
+  // Serialized per-slot write/delete lock for `<cacheDir>/scene-frames/<hash>_gpu.png`
+  const gpuFrameLocks = new Map();
+
+  function resolveGpuFrameSlot(tok, entry) {
+    const baseCache = cacheDirGetter() || join(tmpdir(), 'agy-wallpaper-prism-cache');
+    const frameDir = join(baseCache, 'scene-frames');
+    const anchor = String(entry?._fs?.sceneContainerAbs || entry?._fs?.projectDir || entry?.id || tok);
+    const hash = createHash('sha256').update(`lf2|${tok}|${anchor}`).digest('hex').slice(0, 24);
+    return {
+      frameDir,
+      hash,
+      gpuPath: join(frameDir, `${hash}_gpu.png`),
+    };
+  }
+
+  function runSerializedGpuSlot(gpuPath, taskFn) {
+    const prev = gpuFrameLocks.get(gpuPath) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => taskFn());
+    gpuFrameLocks.set(gpuPath, next);
+    return next.finally(() => {
+      if (gpuFrameLocks.get(gpuPath) === next) {
+        gpuFrameLocks.delete(gpuPath);
+      }
+    });
+  }
+
   // On-demand disk-cached video frame thumbnails via ffmpeg (concurrency-capped & deduplicated)
   const THUMB_MAX_CONCURRENCY = 3;
   const THUMB_FAIL_TTL_MS = 5 * 60 * 1000;
@@ -1503,9 +1749,9 @@ export async function createMediaServer(opts = {}) {
 
   function setCorsHeaders(res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, If-None-Match, If-Modified-Since');
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-Prism-Mse-Mime, X-Prism-Animated-Preview');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-Prism-Mse-Mime, X-Prism-Animated-Preview, X-WE-GPU, X-WE-GPU-W, X-WE-GPU-H, X-WE-GPU-AR');
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Timing-Allow-Origin', '*');
@@ -1523,7 +1769,7 @@ export async function createMediaServer(opts = {}) {
     else res.end(body);
   }
 
-  function pipeTrackedStream(stream, req, res, { token = '', isPreview = false } = {}) {
+  function pipeTrackedStream(stream, req, res, { token = '', isPreview = false, payloadId = 0 } = {}) {
     activeStreams.add(stream);
     if (token) activeStreamTokens.set(stream, { token, isPreview: Boolean(isPreview) });
     let cleaned = false;
@@ -1551,6 +1797,13 @@ export async function createMediaServer(opts = {}) {
     });
     stream.on('end', dropStream);
     stream.pipe(res);
+    if (payloadId) {
+      stream.on('data', (chunk) => {
+        try {
+          if (chunk && chunk.length) payloadBytes(payloadId, chunk.length);
+        } catch { /* ledger errors never break streaming */ }
+      });
+    }
   }
 
   function resolveOpenEndedRangeCap(req, defaultCap = 0) {
@@ -1629,6 +1882,7 @@ export async function createMediaServer(opts = {}) {
       token = '',
       isPreview = false,
       knownStat = null,
+      trackPayload = false,
     } = {},
   ) {
     let st = knownStat;
@@ -1727,12 +1981,24 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
+    let payloadId = 0;
+    if (trackPayload && token && contentLength > 0) {
+      payloadId = payloadBegin(token, contentLength);
+      res.once('finish', () => payloadSettle(payloadId, true));
+      res.once('close', () => payloadSettle(payloadId, Boolean(res.writableFinished)));
+    }
+
     if (layout.kind === 'plain' && !isSlice && totalSize <= SMALL_FILE_CACHE_MAX_SINGLE_BYTES) {
       const buf = await readSmallFileCachedAsync(absPath, st);
-      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      if (res.headersSent || res.writableEnded || res.destroyed) {
+        if (payloadId) payloadSettle(payloadId, false);
+        return;
+      }
       if (buf && buf.byteLength === totalSize) {
+        const outBuf = range ? buf.subarray(start, end + 1) : buf;
+        if (payloadId) payloadBytes(payloadId, outBuf.length);
         res.writeHead(status, headers);
-        res.end(range ? buf.subarray(start, end + 1) : buf);
+        res.end(outBuf);
         return;
       }
     }
@@ -1742,7 +2008,7 @@ export async function createMediaServer(opts = {}) {
     const stream = layout.kind === 'virtual'
       ? createVirtualSegmentStream(absPath, layout, start, end)
       : createReadStream(absPath, { start: baseOff + start, end: baseOff + end, highWaterMark: 512 * 1024 });
-    pipeTrackedStream(stream, req, res, { token, isPreview });
+    pipeTrackedStream(stream, req, res, { token, isPreview, payloadId });
   }
 
   async function resolveMseVideoSourceAsync(entry, token) {
@@ -1798,7 +2064,8 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'PUT' && method !== 'DELETE') {
       sendJson(req, res, 405, { error: 'Method Not Allowed' });
       return;
     }
@@ -1819,6 +2086,10 @@ export async function createMediaServer(opts = {}) {
 
     const parts = parsedUrl.pathname.split('/').filter(Boolean);
     if (parts.length === 0 || (parts.length === 1 && parts[0] === 'health')) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(req, res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
       sendJson(req, res, 200, {
         ok: true,
         entries: registry.size,
@@ -1828,7 +2099,29 @@ export async function createMediaServer(opts = {}) {
       return;
     }
 
+    if (parts[0] === 'scene-payload-progress') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(req, res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+      let targetToken = parsedUrl.searchParams.get('token') || '';
+      if (!targetToken && parts[1]) {
+        try {
+          targetToken = decodeURIComponent(parts[1]);
+        } catch {
+          sendJson(req, res, 400, { ok: false, error: 'Malformed media token' });
+          return;
+        }
+      }
+      sendJson(req, res, 200, getPayloadProgress(targetToken));
+      return;
+    }
+
     if (parts[0] === 'api' && parts[1] === 'local-assets') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(req, res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
       await handleLocalAssetsRequest(req, res, {
         getAssetsDir: weAssetsDirGetter,
         sendJson,
@@ -1842,6 +2135,10 @@ export async function createMediaServer(opts = {}) {
     }
 
     if (parts[0] === 'scene-live' && parts[1] === 'engine') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(req, res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
       const pkgDir = resolveWebWallGLPkgDir();
       if (!pkgDir) {
         sendJson(req, res, 404, { error: 'webwallgl engine package not installed' });
@@ -1870,6 +2167,11 @@ export async function createMediaServer(opts = {}) {
     }
 
     const route = parts[0];
+    if (route !== 'scene-frame-cache' && method !== 'GET' && method !== 'HEAD') {
+      sendJson(req, res, 405, { error: 'Method Not Allowed' });
+      return;
+    }
+
     let token = '';
     if (parts[1]) {
       try {
@@ -1889,6 +2191,145 @@ export async function createMediaServer(opts = {}) {
     }
 
     const fsMeta = entry._fs || {};
+
+    if (route === 'scene-frame') {
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene-frame request' });
+        return;
+      }
+      const slot = resolveGpuFrameSlot(token, entry);
+      let st = null;
+      try {
+        const lst = await lstatAsync(slot.gpuPath);
+        if (!lst.isSymbolicLink() && lst.isFile()) st = lst;
+      } catch { /* missing */ }
+      if (!st) {
+        sendJson(req, res, 404, { ok: false, error: 'no-frame' });
+        return;
+      }
+      const dim = await readPngIhdrFromFileAsync(slot.gpuPath);
+      if (!dim) {
+        sendJson(req, res, 404, { ok: false, error: 'no-frame' });
+        return;
+      }
+      const etag = `"gpu-${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}-${dim.width}x${dim.height}"`;
+      const gpuHeaders = {
+        'X-WE-GPU': '1',
+        'X-WE-GPU-W': String(dim.width),
+        'X-WE-GPU-H': String(dim.height),
+        'X-WE-GPU-AR': dim.ar,
+        ETag: etag,
+        'Cache-Control': 'no-cache',
+      };
+      if (method === 'HEAD') {
+        res.writeHead(204, gpuHeaders);
+        res.end();
+        return;
+      }
+      if (etagMatchesHeader(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, {
+          ...gpuHeaders,
+          'Content-Type': 'image/png',
+          'Last-Modified': st.mtime.toUTCString(),
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...gpuHeaders,
+        'Content-Type': 'image/png',
+        'Content-Length': st.size,
+        'Last-Modified': st.mtime.toUTCString(),
+      });
+      pipeTrackedStream(createReadStream(slot.gpuPath), req, res, { token, isPreview: false });
+      return;
+    }
+
+    if (route === 'scene-frame-cache') {
+      const slot = resolveGpuFrameSlot(token, entry);
+      if (method === 'DELETE') {
+        const delRes = await runSerializedGpuSlot(slot.gpuPath, async () => {
+          try {
+            await unlinkAsync(slot.gpuPath);
+            return { status: 200, payload: { ok: true, deleted: true } };
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              return { status: 200, payload: { ok: true, deleted: false } };
+            }
+            return {
+              status: 500,
+              payload: { ok: false, deleted: false, error: String(err?.message || err) },
+            };
+          }
+        });
+        sendJson(req, res, delRes.status, delRes.payload);
+        return;
+      }
+      if (method !== 'PUT') {
+        sendJson(req, res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { ok: false, error: 'Wallpaper switch superseded stale scene-frame-cache write' });
+        return;
+      }
+      const bodyRes = await readRequestBodyBounded(req, GPU_FRAME_MAX_BYTES);
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { ok: false, error: 'Wallpaper switch superseded stale scene-frame-cache write' });
+        return;
+      }
+      if (!bodyRes.ok) {
+        sendJson(req, res, bodyRes.status, {
+          ok: false,
+          error: bodyRes.error,
+          ...(bodyRes.status === 413 ? { maxBytes: GPU_FRAME_MAX_BYTES } : {}),
+        });
+        return;
+      }
+      const dim = parsePngIhdr(bodyRes.body);
+      if (!dim) {
+        sendJson(req, res, 415, { ok: false, error: 'invalid-png' });
+        return;
+      }
+      const writeRes = await runSerializedGpuSlot(slot.gpuPath, async () => {
+        const existingDim = await readPngIhdrFromFileAsync(slot.gpuPath);
+        if (existingDim && existingDim.area >= dim.area * (1 - GPU_FRAME_AREA_TOL)) {
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              error: 'frame-smaller',
+              existing: { width: existingDim.width, height: existingDim.height, area: existingDim.area },
+              incoming: { width: dim.width, height: dim.height, area: dim.area },
+            },
+          };
+        }
+        mkdirSync(slot.frameDir, { recursive: true });
+        const tmpPath = `${slot.gpuPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+        try {
+          await writeFileAsync(tmpPath, bodyRes.body);
+          await renameAsync(tmpPath, slot.gpuPath);
+        } catch (err) {
+          try { await unlinkAsync(tmpPath); } catch { /* ignore */ }
+          return {
+            status: 500,
+            payload: { ok: false, error: String(err?.message || err) },
+          };
+        }
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            width: dim.width,
+            height: dim.height,
+            area: dim.area,
+            bytes: bodyRes.body.length,
+          },
+        };
+      });
+      sendJson(req, res, writeRes.status, writeRes.payload);
+      return;
+    }
 
     if (route === 'media') {
       if (!fsMeta.primaryAbs) {
@@ -2258,27 +2699,46 @@ export async function createMediaServer(opts = {}) {
     }
 
     if (route === 'scene-image') {
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene image request' });
+        return;
+      }
       if (!fsMeta.sceneContainerAbs) {
         sendJson(req, res, 404, { error: 'No scene container' });
         return;
       }
       const mtimeTag = await getMtimeTagAsync(fsMeta.sceneContainerAbs);
       const cacheDir = cacheDirGetter();
-      const payload = await getOrExtractScenePayloadAsync(
-        `img:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
-        () => Promise.resolve(extractSceneImagePayload(fsMeta.sceneContainerAbs, { cacheDir })),
-      );
-      if (res.writableEnded || res.destroyed) return;
-      if (!payload) {
-        sendJson(req, res, 404, { error: 'No static image texture inside scene container' });
-        return;
-      }
-      if (payload.kind === 'file' && payload.absPath) {
-        await serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400' });
-      } else if (payload.kind === 'buffer' && payload.bytes) {
-        serveBufferWithRange(req, res, payload.bytes, payload.mime || 'image/png', `"si-${token}-${mtimeTag}"`);
-      } else {
-        sendJson(req, res, 404, { error: 'Empty scene image payload' });
+      try {
+        const payload = await getOrExtractScenePayloadAsync(
+          `img:${token}:${mtimeTag}:${cacheDir ? 'disk' : 'mem'}`,
+          (signal) => extractSceneImagePayloadAsync(fsMeta.sceneContainerAbs, { cacheDir, signal }),
+          { token },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        if (activeWallpaperToken && token !== activeWallpaperToken) {
+          sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene image extraction' });
+          return;
+        }
+        if (!payload) {
+          sendJson(req, res, 404, { error: 'No static image texture inside scene container' });
+          return;
+        }
+        if (payload.kind === 'file' && payload.absPath) {
+          await serveFileWithRange(req, res, payload.absPath, { cacheControl: 'public, max-age=86400', token });
+        } else if (payload.kind === 'buffer' && payload.bytes) {
+          serveBufferWithRange(req, res, payload.bytes, payload.mime || 'image/png', `"si-${token}-${mtimeTag}"`);
+        } else {
+          sendJson(req, res, 404, { error: 'Empty scene image payload' });
+        }
+      } catch {
+        if (!res.writableEnded && !res.destroyed) {
+          if (activeWallpaperToken && token !== activeWallpaperToken) {
+            sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene image extraction' });
+          } else {
+            sendJson(req, res, 500, { error: 'Scene image extraction failed' });
+          }
+        }
       }
       return;
     }
@@ -2549,6 +3009,10 @@ export async function createMediaServer(opts = {}) {
     }
 
     if (route === 'scene-live') {
+      if (activeWallpaperToken && token !== activeWallpaperToken) {
+        sendJson(req, res, 503, { error: 'Wallpaper switch superseded stale scene-live request' });
+        return;
+      }
       const ctx = runtimeContextGetter(entry) || {};
       const cfg = ctx.config || {};
       const encToken = encodeURIComponent(token);
@@ -2732,6 +3196,7 @@ export async function createMediaServer(opts = {}) {
         cacheControl: 'private, max-age=0, must-revalidate',
         token,
         knownStat: resolved.stat,
+        trackPayload: true,
       });
       return;
     }
@@ -2756,6 +3221,10 @@ export async function createMediaServer(opts = {}) {
         return;
       }
 
+      const webCorsHeaders = {
+        'Access-Control-Allow-Origin': '*',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      };
       const ext = extname(resolved.absPath).toLowerCase();
       if (route === 'web' && (ext === '.html' || ext === '.htm')) {
         let rawHtml = '';
@@ -2766,10 +3235,18 @@ export async function createMediaServer(opts = {}) {
           return;
         }
         if (res.writableEnded || res.destroyed) return;
+        let projectJson = null;
+        try {
+          const pjText = await readFileAsync(join(fsMeta.projectDir, 'project.json'), 'utf8');
+          projectJson = JSON.parse(pjText);
+        } catch { /* optional project.json */ }
+        if (res.writableEnded || res.destroyed) return;
         const ctx = runtimeContextGetter(entry) || {};
         const cfg = ctx.config || {};
         const seedProps = ctx.wireProps || entry.wireProps || {};
-        const fps = Number(cfg.fpsCap) > 0 ? Number(cfg.fpsCap) : 30;
+        const userOverrides = ctx.userOverrides || cfg.userProps?.[entry?.id] || {};
+        const sceneLiveFps = Number(cfg.sceneLiveFps) > 0 ? Number(cfg.sceneLiveFps) : 0;
+        const fps = Number(cfg.fpsCap) > 0 ? Number(cfg.fpsCap) : (sceneLiveFps || 30);
         const dirRel = posix.dirname(resolved.relPosix);
         const baseSuffix = dirRel && dirRel !== '.' ? `${encodeUrlSubpath(dirRel)}/` : '';
         const webOrigin = resolveProxyOriginBase(req) || origin;
@@ -2777,11 +3254,15 @@ export async function createMediaServer(opts = {}) {
         const injected = injectWebWallpaperHtml(rawHtml, {
           baseHref,
           seedProps,
+          projectJson,
+          userOverrides,
           fps,
+          sceneLiveFps,
           paused: Boolean(cfg.paused),
         });
         const body = Buffer.from(injected, 'utf8');
         res.writeHead(200, {
+          ...webCorsHeaders,
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Length': body.length,
           'Cache-Control': 'no-store',
@@ -2796,6 +3277,7 @@ export async function createMediaServer(opts = {}) {
         sessionKey: `web:${token}:${resolved.relPosix}`,
         token,
         knownStat: resolved.stat,
+        extraHeaders: webCorsHeaders,
       });
       return;
     }
@@ -2867,6 +3349,9 @@ export async function createMediaServer(opts = {}) {
       const sceneVideoUrl = fsMeta.hasSceneVideo ? `${origin}/scene-video/${encToken}` : '';
       const sceneImageUrl = fsMeta.hasSceneImage ? `${origin}/scene-image/${encToken}` : '';
       const sceneLiveUrl = raw.kind === 'scene' ? `${origin}/scene-live/${encToken}` : '';
+      const sceneFrameUrl = raw.kind === 'scene' ? `${origin}/scene-frame/${encToken}` : '';
+      const sceneFrameCacheUrl = raw.kind === 'scene' ? `${origin}/scene-frame-cache/${encToken}` : '';
+      const sceneProgressUrl = raw.kind === 'scene' ? `${origin}/scene-payload-progress?token=${encToken}` : '';
       const sceneBgUrl = raw.kind === 'scene' && !fsMeta.isBuiltinAurora && fsMeta.sceneContainerAbs
         ? `${origin}/scene-bg/${encToken}`
         : '';
@@ -2919,6 +3404,9 @@ export async function createMediaServer(opts = {}) {
         sceneVideoUrl,
         sceneImageUrl,
         sceneLiveUrl,
+        sceneFrameUrl,
+        sceneFrameCacheUrl,
+        sceneProgressUrl,
         sceneBgUrl,
         videoStageUrl,
         mseFmp4Url,
@@ -3072,17 +3560,30 @@ export async function createMediaServer(opts = {}) {
    * Exercises the exact `server` request listener (including `Range`, `403`, `mp4-vfs` streams)
    * even inside network-isolated AppContainer sandboxes where loopback TCP `connect` is restricted.
    */
-  function inject({ method = 'GET', url = '/', headers = {} } = {}) {
+  function inject({ method = 'GET', url = '/', headers = {}, body = null } = {}) {
     return new Promise((resolveInject, rejectInject) => {
       const normHeaders = {};
       for (const [k, v] of Object.entries(headers || {})) {
         normHeaders[String(k).toLowerCase()] = v;
       }
 
+      const bodyBuf = body == null
+        ? null
+        : (Buffer.isBuffer(body)
+            ? body
+            : (body instanceof Uint8Array
+                ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+                : Buffer.from(String(body), 'utf8')));
+      if (bodyBuf && normHeaders['content-length'] === undefined) {
+        normHeaders['content-length'] = String(bodyBuf.length);
+      }
+
       const req = new EventEmitter();
       req.method = String(method || 'GET').toUpperCase();
       req.url = String(url || '/');
       req.headers = normHeaders;
+      req.resume = () => req;
+      req.destroy = () => {};
 
       const resHeaders = {};
       const chunks = [];
@@ -3115,18 +3616,26 @@ export async function createMediaServer(opts = {}) {
       };
 
       res.on('finish', () => {
-        res.emit('close');
-        resolveInject({
-          status: statusCode,
-          statusCode,
-          headers: resHeaders,
-          body: Buffer.concat(chunks),
+        queueMicrotask(() => {
+          res.emit('close');
+          resolveInject({
+            status: statusCode,
+            statusCode,
+            headers: resHeaders,
+            body: Buffer.concat(chunks),
+          });
         });
       });
       res.on('error', rejectInject);
 
       try {
         server.emit('request', req, res);
+        if (req.method === 'PUT' || req.method === 'POST' || bodyBuf !== null) {
+          queueMicrotask(() => {
+            if (bodyBuf && bodyBuf.length > 0) req.emit('data', bodyBuf);
+            req.emit('end');
+          });
+        }
       } catch (err) {
         rejectInject(err);
       }
@@ -3220,6 +3729,9 @@ export async function createMediaServer(opts = {}) {
     smallFileInflight.clear();
     containerStatCache.clear();
     manifestCheckCache.clear();
+    payloadLedger.clear();
+    payloadOpen.clear();
+    gpuFrameLocks.clear();
     sceneCacheBytes = 0;
     smallFileCacheBytes = 0;
     vfsKit.clear();
@@ -3250,6 +3762,7 @@ export async function createMediaServer(opts = {}) {
     setActiveWallpaper,
     prunePinnedSessions,
     releaseOldVideoPins: prunePinnedSessions,
+    getPayloadProgress,
     inject,
     close,
   };

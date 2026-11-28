@@ -166,6 +166,25 @@ export function buildClientSkinPayload(config = DEFAULT_CONFIG, activeItem = nul
       mediaUrl = sceneBgUrl;
     }
 
+    const sceneImageUrl = resolveMediaUrl(rawItem.sceneImageUrl, mediaOrigin);
+    const sceneTokenMatch = /\/scene-(?:live|image|frame|files)\/([^/?#]+)/i.exec(sceneLiveUrl || sceneImageUrl || '');
+    const sceneToken = sceneTokenMatch ? sceneTokenMatch[1] : '';
+    const sceneProgressUrl = resolveMediaUrl(
+      rawItem.sceneProgressUrl || (kind === 'scene' && sceneToken ? `/scene-payload-progress?token=${sceneToken}` : ''),
+      mediaOrigin
+    );
+    const sceneFrameUrl = resolveMediaUrl(
+      rawItem.sceneFrameUrl || (kind === 'scene' && sceneToken ? `/scene-frame/${sceneToken}` : ''),
+      mediaOrigin
+    );
+    const sceneFrameCacheUrl = resolveMediaUrl(
+      rawItem.sceneFrameCacheUrl || (kind === 'scene' && sceneToken ? `/scene-frame-cache/${sceneToken}` : ''),
+      mediaOrigin
+    );
+    const pkgBytes = Number(
+      rawItem.pkgBytes || rawItem.scenePayloadBytes || rawItem.scenePkgBytes || (kind === 'scene' ? rawItem.fileSize : 0) || 0
+    );
+
     const pluginMediaUrl =
       toPluginProxyUrl(mediaUrl, mediaOrigin, pluginOrigin) || String(rawItem.pluginMediaUrl || '').trim();
     const pluginThumbUrl =
@@ -182,6 +201,12 @@ export function buildClientSkinPayload(config = DEFAULT_CONFIG, activeItem = nul
       toPluginProxyUrl(webUrl, mediaOrigin, pluginOrigin) || String(rawItem.pluginWebUrl || '').trim();
     const pluginSceneLiveUrl =
       toPluginProxyUrl(sceneLiveUrl, mediaOrigin, pluginOrigin) || String(rawItem.pluginSceneLiveUrl || '').trim();
+    const pluginSceneProgressUrl =
+      toPluginProxyUrl(sceneProgressUrl, mediaOrigin, pluginOrigin) || String(rawItem.pluginSceneProgressUrl || '').trim();
+    const pluginSceneFrameUrl =
+      toPluginProxyUrl(sceneFrameUrl, mediaOrigin, pluginOrigin) || String(rawItem.pluginSceneFrameUrl || '').trim();
+    const pluginSceneFrameCacheUrl =
+      toPluginProxyUrl(sceneFrameCacheUrl, mediaOrigin, pluginOrigin) || String(rawItem.pluginSceneFrameCacheUrl || '').trim();
 
     return {
       id: String(rawItem.id || fallbackId),
@@ -207,7 +232,14 @@ export function buildClientSkinPayload(config = DEFAULT_CONFIG, activeItem = nul
       pluginSceneLiveUrl,
       sceneVideoUrl,
       sceneLiveUrl,
-      sceneImageUrl: resolveMediaUrl(rawItem.sceneImageUrl, mediaOrigin),
+      sceneImageUrl,
+      ...(sceneProgressUrl ? { sceneProgressUrl } : {}),
+      ...(sceneFrameUrl ? { sceneFrameUrl } : {}),
+      ...(sceneFrameCacheUrl ? { sceneFrameCacheUrl } : {}),
+      ...(pluginSceneProgressUrl ? { pluginSceneProgressUrl } : {}),
+      ...(pluginSceneFrameUrl ? { pluginSceneFrameUrl } : {}),
+      ...(pluginSceneFrameCacheUrl ? { pluginSceneFrameCacheUrl } : {}),
+      ...(Number.isFinite(pkgBytes) && pkgBytes > 0 && kind === 'scene' ? { pkgBytes, scenePayloadBytes: pkgBytes } : {}),
       webUrl,
       audioUrl,
       slidesUrl,
@@ -234,6 +266,8 @@ export function buildClientSkinPayload(config = DEFAULT_CONFIG, activeItem = nul
   const stateEpochProp = extra?.stateEpoch ? { stateEpoch: String(extra.stateEpoch) } : {};
   const rawIntroNonce = Number(extra?.introPreviewNonce);
   const introPreviewNonceProp = Number.isFinite(rawIntroNonce) && rawIntroNonce > 0 ? { introPreviewNonce: Math.floor(rawIntroNonce) } : {};
+  const sceneLiveFps = Number(effective.sceneLiveFps) > 0 ? Number(effective.sceneLiveFps) : 30;
+  const webFpsCap = Number(effective.fpsCap) > 0 ? Number(effective.fpsCap) : sceneLiveFps;
 
   return {
     version: PRISM_DOM.skinVersion,
@@ -241,6 +275,8 @@ export function buildClientSkinPayload(config = DEFAULT_CONFIG, activeItem = nul
     ...stateRevProp,
     ...stateEpochProp,
     ...introPreviewNonceProp,
+    webFpsCap,
+    sceneLiveFps,
     config: effective,
     activeItem: normalizedItem,
     introItem: normalizedIntroItem,

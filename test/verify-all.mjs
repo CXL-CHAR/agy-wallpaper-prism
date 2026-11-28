@@ -11887,6 +11887,7 @@ async function main() {
           getActivePayload: () => engine.getActivePayload(),
           getConfig: () => engine.getConfig(),
           applyWallpaper: (id, patch) => engine.applyWallpaper(id, patch),
+          close: async () => {},
         },
       });
       try {
@@ -13721,6 +13722,1161 @@ async function main() {
           surfaceTints: null,
         }).catch(() => {});
       }
+    });
+
+    await check('S3-12: Wave 2 `live-guard`, `warmVideoUrl`, Scene Payload Progress + GPU Frame Cache + Luma Gate & Full `webwallgl` Web Shim + Strict Sandbox E2E', '@v241-verifier', async () => {
+      const { buildClientSkinPayload } = await import(pathToFileURL(path.join(REPO_ROOT, 'src', 'host', 'index.mjs')).href);
+      const { buildHostMicroBootstrap } = await import(pathToFileURL(path.join(REPO_ROOT, 'sidecars', 'prism_studio', 'cdp-bridge.mjs')).href);
+      const { tokenForWallpaperId } = await import(pathToFileURL(path.join(REPO_ROOT, 'src', 'engine', 'media-server.mjs')).href);
+      const {
+        extractWebShim,
+        getWebWallGLWebShim,
+        buildSeedPropsScript,
+        injectWebWallpaperHtml,
+        buildLiveSceneHtml,
+        evaluateFrameLumaGate,
+      } = await import(pathToFileURL(path.join(REPO_ROOT, 'src', 'engine', 'runtime', 'web-shim.mjs')).href);
+
+      const wallInjectSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'host', 'wallpaper-inject.js'), 'utf8');
+      for (const sym of ['LIVE_GUARD_LONG_TASK_MS', 'PerformanceObserver', 'longtask', 'prism-live-guard', 'getLiveGuardState', 'reportLivePressure', 'warmVideoUrl', 'consumeWarmVideo', 'disposeWarmVideo', 'liveFirstFrameBudget']) {
+        assert.ok(wallInjectSrc.includes(sym), `wallpaper-inject.js missing Wave 2 contract symbol: ${sym}`);
+      }
+
+      // ---------------------------------------------------------------------
+      // Feature 1: `live-guard` (contracts + Headless Chrome longtask/glass + VM hold-window expiry)
+      // ---------------------------------------------------------------------
+      const s312SceneLiveHtml = buildLiveSceneHtml(
+        { id: 's312-lg', title: 'S312 Live Guard Scene', kind: 'scene' },
+        { sceneLiveFps: 30, paused: false, muted: true },
+        { useWebWallGL: true, token: 's312-lg', sceneFilesBase: '../scene-files/s312-lg' },
+      );
+      for (const tok of ['prism-live-guard', 'prism-scene-resume', 'agy-prism-scene', 'heartbeat', 'setFps']) {
+        assert.ok(s312SceneLiveHtml.includes(tok), `buildLiveSceneHtml missing ${tok}`);
+      }
+
+      const s312MockEngineJs = `
+        window.WebWallGL = {
+          httpSource: function(b) { return { type: 'http', base: b }; },
+          createScene: function(host, opts) {
+            var fps = Number(opts && opts.fps) || 30;
+            var paused = false;
+            var frames = 0;
+            var canvas = document.createElement('canvas');
+            canvas.width = 320;
+            canvas.height = 180;
+            var ctx = canvas.getContext('2d');
+            if (ctx) {
+              var g = ctx.createLinearGradient(0, 0, 320, 180);
+              g.addColorStop(0, '#38bdf8');
+              g.addColorStop(1, '#a855f7');
+              ctx.fillStyle = g;
+              ctx.fillRect(0, 0, 320, 180);
+            }
+            host.appendChild(canvas);
+            var stats = { fps: fps, running: true, frames: 0 };
+            var tick = function() {
+              if (!paused) {
+                frames += 1;
+                stats.frames = frames;
+                stats.fps = fps;
+              }
+              setTimeout(tick, Math.max(16, Math.round(1000 / Math.max(5, fps))));
+            };
+            return {
+              stats: stats,
+              canvas: canvas,
+              info: { width: 320, height: 180 },
+              on: function() {},
+              load: function() {
+                return Promise.resolve().then(function() {
+                  if (opts && opts.onLoaded) opts.onLoaded({});
+                  tick();
+                  if (opts && opts.onFirstFrame) opts.onFirstFrame();
+                });
+              },
+              setFps: function(v) {
+                fps = v;
+                stats.fps = v;
+                try { window.parent.postMessage({ source: 's312-wwgl-spy', type: 'setFps', fps: v }, '*'); } catch (_) {}
+              },
+              pause: function() { paused = true; stats.running = false; },
+              setVolume: function() {},
+              setPaused: function(p) { paused = Boolean(p); stats.running = !paused; },
+              setFit: function() {},
+              setRenderDpr: function() {},
+              setAutoQuality: function() {},
+              setProperties: function() {},
+              pushPointer: function() {},
+              pointerLeave: function() {},
+              pushWheel: function() {},
+              setOcclusion: function() {},
+              resume: function() {
+                paused = false;
+                stats.running = true;
+                try { window.parent.postMessage({ source: 's312-wwgl-spy', type: 'resume' }, '*'); } catch (_) {}
+              },
+              play: function() { paused = false; stats.running = true; },
+              release: function() {},
+              destroy: function() { paused = true; },
+            };
+          }
+        };
+      `;
+
+      const s312LgRouter = async (reqInfo) => {
+        const u = new URL(reqInfo.url);
+        if (u.pathname === '/scene-live/s312-lg' || u.pathname === '/media-proxy/scene-live/s312-lg') {
+          return {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'Access-Control-Allow-Origin': '*',
+              'Cross-Origin-Resource-Policy': 'cross-origin',
+            },
+            body: s312SceneLiveHtml,
+          };
+        }
+        if (u.pathname === '/scene-live/engine/webwallgl.global.min.js' || u.pathname === '/media-proxy/scene-live/engine/webwallgl.global.min.js') {
+          return {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/javascript; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+              'Cross-Origin-Resource-Policy': 'cross-origin',
+            },
+            body: s312MockEngineJs,
+          };
+        }
+        if (u.pathname.endsWith('/scene-payload-progress')) {
+          return {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            body: JSON.stringify({ ok: true, token: 's312-lg', served: 4096, size: 4096, active: 0, transfers: 1, completed: 1 }),
+          };
+        }
+        if (u.pathname === '/scene-frame/s312-lg' || u.pathname === '/media-proxy/scene-frame/s312-lg') {
+          return { status: 404, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: '{"error":"no-frame"}' };
+        }
+        return universalHttpRouter(reqInfo);
+      };
+
+      const hubLgPage = await browser.openPage({
+        url: `${HUB_MOCK_ORIGIN}/hub`,
+        requestHandler: s312LgRouter,
+        initScript: `
+          window.__s312SpyFps = [];
+          window.__s312Heartbeats = [];
+          window.__s312IframeLoads = 0;
+          window.addEventListener('message', function(ev) {
+            var d = ev && ev.data;
+            if (!d || typeof d !== 'object') return;
+            if (d.source === 's312-wwgl-spy' && d.type === 'setFps') window.__s312SpyFps.push(d.fps);
+            if (d.source === 'agy-prism-scene' && d.type === 'heartbeat') window.__s312Heartbeats.push(d);
+          });
+          var origCreate = Document.prototype.createElement;
+          Document.prototype.createElement = function(tag) {
+            var el = origCreate.apply(this, arguments);
+            if (String(tag).toLowerCase() === 'iframe') {
+              el.addEventListener('load', function() { window.__s312IframeLoads += 1; });
+            }
+            return el;
+          };
+        `,
+      });
+      try {
+        await hubLgPage.evaluate(
+          buildHostMicroBootstrap({
+            hostOrigin: studio.origin,
+            capToken: studio.hostCapToken,
+            triggerMode: 'both',
+            startupMode: 'gentle-auto',
+            skinEnabled: true,
+          }),
+        );
+        const stBootLg = await studio.getState();
+        const lgPayload = buildClientSkinPayload(
+          { skinEnabled: true, glassSurfaces: true, glassBlur: 16, sceneLiveFps: 30, fpsCap: 30, paused: false, muted: true },
+          {
+            id: 's312-lg',
+            title: 'S312 Live Guard Scene',
+            kind: 'scene',
+            sceneMode: 'live',
+            mediaUrl: `${mediaOrigin}/scene-live/s312-lg`,
+            sceneLiveUrl: `${mediaOrigin}/scene-live/s312-lg`,
+          },
+          mediaOrigin,
+          { skinEnabled: true, stateRev: (stBootLg.stateRev || 1) + 1000, stateEpoch: stBootLg.stateEpoch },
+        );
+        const lgWait = Date.now() + 4000;
+        while (Date.now() < lgWait) {
+          if (await hubLgPage.evaluate(`Boolean(window.__agyPrism && typeof window.__agyPrism.applyPayload === 'function' && window.__agyPrism.status().wallpaperId)`)) break;
+          await sleep(30);
+        }
+        await sleep(80);
+        await hubLgPage.evaluate(`window.__agyPrism.applyPayload(${JSON.stringify(lgPayload)})`);
+        const lgReadyDeadline = Date.now() + 5000;
+        while (Date.now() < lgReadyDeadline) {
+          const st = await hubLgPage.evaluate(`({ ready: document.documentElement.getAttribute('data-agy-prism-wallpaper'), hb: window.__s312Heartbeats.length })`);
+          if (st.ready === 'ready' && st.hb >= 1) break;
+          await sleep(50);
+        }
+        const initialLg = await hubLgPage.evaluate(`({ loads: window.__s312IframeLoads, guard: window.__agyPrism.getLiveGuardState() })`);
+        assert.equal(initialLg.loads, 1, `Expected single live scene iframe mount before longtask, got ${initialLg.loads}`);
+        assert.equal(initialLg.guard?.active, false, 'live-guard should start inactive before pressure');
+
+        // Trigger a real >1200ms main-thread longtask in its own macrotask while glass is active
+        await hubLgPage.evaluate(`new Promise(function(resolve) {
+          setTimeout(function() {
+            var t0 = performance.now();
+            while (performance.now() - t0 < 1300) {}
+            setTimeout(resolve, 180);
+          }, 30);
+        })`);
+        const afterLongTask = await hubLgPage.evaluate(`({
+          loads: window.__s312IframeLoads,
+          guard: window.__agyPrism.getLiveGuardState(),
+          spyFps: window.__s312SpyFps.slice(),
+        })`);
+        assert.equal(afterLongTask.guard?.active, true, `live-guard failed to activate on >1200ms longtask: ${JSON.stringify(afterLongTask)}`);
+        assert.equal(afterLongTask.guard?.fps, 15, `live-guard should lower fps to 15, got ${afterLongTask.guard?.fps}`);
+        assert.equal(afterLongTask.guard?.configuredFps, 30);
+        assert.ok(afterLongTask.spyFps.includes(15), `Scene iframe inst.setFps(15) was not invoked (${JSON.stringify(afterLongTask.spyFps)})`);
+        assert.equal(afterLongTask.loads, 1, 'live-guard reloaded the live scene iframe when lowering fps!');
+
+        // Wait for next 1s heartbeat and confirm scene reports fps=15
+        const hbBaseCount = await hubLgPage.evaluate(`window.__s312Heartbeats.length`);
+        const hbWait = Date.now() + 2500;
+        while (Date.now() < hbWait) {
+          if (await hubLgPage.evaluate(`window.__s312Heartbeats.length > ${hbBaseCount}`)) break;
+          await sleep(50);
+        }
+        const latestHb = await hubLgPage.evaluate(`window.__s312Heartbeats[window.__s312Heartbeats.length - 1]`);
+        assert.equal(latestHb?.fps, 15, `Expected scene heartbeat fps=15 under live-guard, got ${JSON.stringify(latestHb)}`);
+
+        // Disable glass -> immediate restore to configuredFps (30) without iframe reload
+        await hubLgPage.evaluate(`window.__agyPrism.updateConfig({ glassSurfaces: false })`);
+        await sleep(150);
+        const afterGlassOff = await hubLgPage.evaluate(`({
+          loads: window.__s312IframeLoads,
+          guard: window.__agyPrism.getLiveGuardState(),
+          spyFps: window.__s312SpyFps.slice(),
+        })`);
+        assert.equal(afterGlassOff.guard?.active, false, 'live-guard must deactivate immediately when glass turns off');
+        assert.equal(afterGlassOff.guard?.fps, 30);
+        assert.equal(afterGlassOff.spyFps[afterGlassOff.spyFps.length - 1], 30, `Expected inst.setFps(30) restore on glass off, got ${JSON.stringify(afterGlassOff.spyFps)}`);
+        assert.equal(afterGlassOff.loads, 1, 'live-guard reloaded the live scene iframe on glass-off restore!');
+      } finally {
+        await browser.closePage(hubLgPage).catch(() => {});
+      }
+
+      // Deterministic VM check: 30s hold-window expiry auto-restore & liveFirstFrameBudget(bytes) scaling
+      {
+        let vmClockOffset = 0;
+        class LgVmDate extends Date {
+          static now() { return Date.now() + vmClockOffset; }
+        }
+        const vmPosted = [];
+        const vmById = new Map();
+        const mkStyle = () => {
+          const props = new Map();
+          return {
+            props,
+            setProperty(k, v) { props.set(k, String(v)); },
+            getPropertyValue(k) { return props.get(k) || ''; },
+            removeProperty(k) { props.delete(k); },
+          };
+        };
+        const mkNode = (tag) => {
+          const t = String(tag || 'DIV').toUpperCase();
+          const n = {
+            tagName: t,
+            className: '',
+            style: mkStyle(),
+            children: [],
+            parentNode: null,
+            _attrs: new Map(),
+            _listeners: new Map(),
+            _src: '',
+            _id: '',
+            contentWindow: t === 'IFRAME' ? { postMessage(msg, tgt) { vmPosted.push({ msg, tgt }); } } : null,
+            classList: { contains: (c) => String(n.className || '').split(/\s+/).includes(c), add() {}, remove() {} },
+            appendChild(c) { c.parentNode = n; n.children.push(c); return c; },
+            insertBefore(c) { c.parentNode = n; n.children.push(c); return c; },
+            removeChild(c) { const i = n.children.indexOf(c); if (i >= 0) n.children.splice(i, 1); c.parentNode = null; return c; },
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            contains: (x) => (n.children || []).includes(x),
+            setAttribute(k, v) { n._attrs.set(k, String(v)); },
+            removeAttribute(k) { n._attrs.delete(k); if (k === 'src') n._src = ''; },
+            getAttribute(k) { return n._attrs.get(k) || null; },
+            hasAttribute(k) { return n._attrs.has(k); },
+            addEventListener(type, fn) { const arr = n._listeners.get(type) || []; arr.push(fn); n._listeners.set(type, arr); },
+            removeEventListener() {},
+            dispatchEvent(ev) { for (const fn of (n._listeners.get(ev.type) || []).slice()) fn(ev); },
+          };
+          Object.defineProperty(n, 'id', { get: () => n._id, set: (v) => { n._id = String(v || ''); if (n._id) vmById.set(n._id, n); } });
+          Object.defineProperty(n, 'firstChild', { get: () => n.children[0] || null });
+          Object.defineProperty(n, 'src', {
+            configurable: true,
+            get: () => n._src,
+            set: (v) => {
+              n._src = String(v || '');
+              if (t === 'IFRAME' && n._src) queueMicrotask(() => n.dispatchEvent({ type: 'load' }));
+            },
+          });
+          Object.defineProperty(n, 'isConnected', {
+            get: () => {
+              let c = n;
+              while (c) { if (c === vmHtml) return true; c = c.parentNode; }
+              return false;
+            },
+          });
+          return n;
+        };
+        const vmHtml = mkNode('HTML');
+        const vmHead = mkNode('HEAD');
+        const vmBody = mkNode('BODY');
+        vmHtml.appendChild(vmHead);
+        vmHtml.appendChild(vmBody);
+        vmById.set('root', vmBody);
+        const vmDoc = {
+          hidden: false,
+          documentElement: vmHtml,
+          head: vmHead,
+          body: vmBody,
+          createElement: mkNode,
+          getElementById: (id) => vmById.get(id) || null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener() {},
+          removeEventListener() {},
+        };
+        const vmWinListeners = new Map();
+        const vmWin = {
+          document: vmDoc,
+          location: { protocol: 'https:', href: 'https://127.0.0.1:9443/' },
+          innerWidth: 1920,
+          innerHeight: 1080,
+          fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, served: 1024, active: 0 }) }),
+          Date: LgVmDate,
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          requestAnimationFrame: (cb) => setTimeout(() => cb(LgVmDate.now()), 16),
+          cancelAnimationFrame: clearTimeout,
+          getComputedStyle: () => ({ backgroundColor: 'rgb(7,7,8)', backdropFilter: 'blur(16px)', getPropertyValue: () => '' }),
+          matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+          addEventListener(t, fn) { const arr = vmWinListeners.get(t) || []; arr.push(fn); vmWinListeners.set(t, arr); },
+          removeEventListener() {},
+          dispatchEvent(ev) { for (const fn of (vmWinListeners.get(ev.type) || []).slice()) fn(ev); },
+          navigator: {},
+        };
+        vmWin.window = vmWin;
+        vmWin.top = vmWin;
+        const lgCtx = vm.createContext({
+          window: vmWin,
+          document: vmDoc,
+          location: vmWin.location,
+          Date: LgVmDate,
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          requestAnimationFrame: vmWin.requestAnimationFrame,
+          cancelAnimationFrame: clearTimeout,
+          getComputedStyle: vmWin.getComputedStyle,
+        });
+        vm.runInContext(wallInjectSrc, lgCtx, { filename: 'wallpaper-inject.js' });
+        const pLg = vmWin.__agyPrism;
+        try {
+          pLg.applyPayload({
+            skinEnabled: true,
+            config: { skinEnabled: true, glassSurfaces: true, glassBlur: 16, sceneLiveFps: 45, paused: false },
+            activeItem: {
+              id: 's312-vm-lg',
+              kind: 'scene',
+              sceneMode: 'live',
+              mediaUrl: 'http://127.0.0.1:49152/scene-live/s312-vm-lg',
+              sceneLiveUrl: 'http://127.0.0.1:49152/scene-live/s312-vm-lg',
+            },
+          });
+          await sleep(40);
+          if (typeof pLg.liveFirstFrameBudget === 'function') {
+            assert.equal(pLg.liveFirstFrameBudget(0), 15000);
+            assert.equal(pLg.liveFirstFrameBudget(20 * 1024 * 1024), 25000);
+            assert.equal(pLg.liveFirstFrameBudget(300 * 1024 * 1024), 90000);
+          }
+          pLg.reportLivePressure('heartbeat-lag', 1400);
+          const st1 = pLg.getLiveGuardState();
+          assert.equal(st1.active, true);
+          assert.equal(st1.fps, 15);
+          assert.equal(st1.configuredFps, 45);
+          assert.ok(vmPosted.some((m) => m.msg?.type === 'prism-live-guard' && m.msg?.fps === 15 && m.msg?.active === true));
+
+          vmClockOffset += 31000;
+          await sleep(1150);
+          const st2 = pLg.getLiveGuardState();
+          assert.equal(st2.active, false, `live-guard hold window should expire after 30s, got ${JSON.stringify(st2)}`);
+          assert.equal(st2.fps, 45);
+          assert.ok(vmPosted.some((m) => m.msg?.type === 'prism-live-guard' && m.msg?.fps === 45 && m.msg?.active === false));
+        } finally {
+          pLg?.destroy?.();
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // Feature 2: `warmVideoUrl` (API auth/ignore + SSE `event: warm` + Studio hover/press + Host adopt/dispose)
+      // ---------------------------------------------------------------------
+      const warmUnauth = await invokeServerInMemory(studio.server, {
+        method: 'POST',
+        url: '/api/media/warm',
+        headers: { Host: '127.0.0.1:53040', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: videoItem.id }),
+      });
+      assert.equal(warmUnauth.status, 401, 'POST /api/media/warm without token must return 401');
+
+      const warmNonVideo = await invokeServerInMemory(studio.server, {
+        method: 'POST',
+        url: '/api/media/warm',
+        headers: { Host: '127.0.0.1:53040', 'Content-Type': 'application/json', 'X-Sidecar-Token': SIDECAR_TEST_TOKEN },
+        body: JSON.stringify({ id: auroraItem.id }),
+      });
+      assert.equal(warmNonVideo.status, 200);
+      assert.equal(warmNonVideo.json().warmed, false);
+      assert.equal(warmNonVideo.json().reason, 'not-video');
+
+      // Spin up isolated CDP-bridge-enabled server (cdpPort=1 so zero real CDP probes) to verify Host SSE `event: warm`
+      const s312WarmDataDir = path.join(SCRATCH_ROOT, 's312-warm-data');
+      const s312WarmProfile = path.join(SCRATCH_ROOT, 's312-warm-profile');
+      const s312WarmHostCfg = path.join(SCRATCH_ROOT, 's312-warm-host-cfg.json');
+      fs.mkdirSync(s312WarmDataDir, { recursive: true });
+      fs.mkdirSync(s312WarmProfile, { recursive: true });
+      fs.writeFileSync(s312WarmHostCfg, JSON.stringify({ plugins: { 'agy-wallpaper-prism': { enabled: true } } }), 'utf8');
+      const prevDisableCdpWarm = process.env.AGY_PRISM_DISABLE_CDP;
+      delete process.env.AGY_PRISM_DISABLE_CDP;
+      let warmSrv = null;
+      let warmSseSocket = null;
+      let warmSseReq = null;
+      let warmSseRes = null;
+      try {
+        warmSrv = await createPrismStudioServer({
+          dataDir: s312WarmDataDir,
+          token: 's312-warm-tok',
+          startCdp: true,
+          cdpPort: 1,
+          cdpPollMs: 0,
+          profileDir: s312WarmProfile,
+          hostConfigPath: s312WarmHostCfg,
+          autoCheckUpdates: false,
+          inspectShortcuts: false,
+        });
+        await warmSrv.engine.listLibrary({ refresh: true });
+        await invokeServerInMemory(warmSrv.server, {
+          method: 'GET',
+          url: '/api/library?refresh=1',
+          headers: { Host: '127.0.0.1:53040', 'X-Sidecar-Token': 's312-warm-tok' },
+        });
+
+        let warmSseBuf = '';
+        await new Promise((resolveSse) => {
+          warmSseSocket = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+          warmSseSocket.remoteAddress = '127.0.0.1';
+          warmSseSocket.writable = true;
+          warmSseSocket.readable = true;
+          warmSseSocket.destroyed = false;
+          warmSseSocket.setNoDelay = () => warmSseSocket;
+          warmSseReq = new IncomingMessage(warmSseSocket);
+          warmSseReq.method = 'GET';
+          warmSseReq.url = `/host/${encodeURIComponent(warmSrv.hostCapToken)}/events`;
+          warmSseReq.httpVersion = '1.1';
+          warmSseReq.httpVersionMajor = 1;
+          warmSseReq.httpVersionMinor = 1;
+          warmSseReq.headers = { host: '127.0.0.1:53040', accept: 'text/event-stream' };
+          warmSseRes = new ServerResponse(warmSseReq);
+          warmSseRes.socket = warmSseSocket;
+          let opened = false;
+          warmSseRes.write = function (chunk, encoding, cb) {
+            if (chunk) warmSseBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+            if (!opened && warmSseBuf.includes('"event":"state"') && warmSseBuf.includes('\n\n')) {
+              opened = true;
+              resolveSse();
+            }
+            if (typeof encoding === 'function') encoding();
+            else if (typeof cb === 'function') cb();
+            return true;
+          };
+          warmSseRes.end = function () { return warmSseRes; };
+          warmSrv.server.emit('request', warmSseReq, warmSseRes);
+          queueMicrotask(() => warmSseReq.push(null));
+        });
+        warmSseBuf = '';
+
+        const revBefore = (await invokeServerInMemory(warmSrv.server, {
+          method: 'GET',
+          url: '/api/status?token=s312-warm-tok',
+          headers: { Host: '127.0.0.1:53040' },
+        })).json().stateRev;
+
+        const warmHit = await invokeServerInMemory(warmSrv.server, {
+          method: 'POST',
+          url: '/api/media/warm',
+          headers: { Host: '127.0.0.1:53040', 'Content-Type': 'application/json', 'X-Sidecar-Token': 's312-warm-tok' },
+          body: JSON.stringify({ id: videoItem.id }),
+        });
+        assert.equal(warmHit.status, 200);
+        assert.equal(warmHit.json().ok, true);
+        assert.equal(warmHit.json().warmed, true);
+
+        const sseDeadline = Date.now() + 800;
+        while (Date.now() < sseDeadline && !warmSseBuf.includes('event: warm')) {
+          await sleep(20);
+        }
+        assert.ok(warmSseBuf.includes('event: warm'), `Host SSE missed event: warm, got: ${warmSseBuf}`);
+        const warmDataMatch = /event:\s*warm\s*\ndata:\s*(\{[^\n]+\})/.exec(warmSseBuf);
+        assert.ok(warmDataMatch, `Malformed SSE warm frame: ${warmSseBuf}`);
+        const warmEventData = JSON.parse(warmDataMatch[1]);
+        assert.equal(warmEventData.id, videoItem.id);
+        assert.ok(String(warmEventData.url || warmEventData.mediaUrl || '').includes('/media/'));
+
+        const revAfter = (await invokeServerInMemory(warmSrv.server, {
+          method: 'GET',
+          url: '/api/status?token=s312-warm-tok',
+          headers: { Host: '127.0.0.1:53040' },
+        })).json().stateRev;
+        assert.equal(revAfter, revBefore, 'POST /api/media/warm must NOT mutate stateRev!');
+      } finally {
+        try { warmSseReq?.emit('close'); warmSseRes?.emit('close'); } catch {}
+        if (warmSrv) await warmSrv.close().catch(() => {});
+        if (prevDisableCdpWarm === undefined) delete process.env.AGY_PRISM_DISABLE_CDP;
+        else process.env.AGY_PRISM_DISABLE_CDP = prevDisableCdpWarm;
+      }
+
+      // Studio card hover 120ms debounce & pointerdown immediate trigger in Headless Chrome
+      const warmUiCalls = [];
+      const s312StudioRouter = async (reqInfo) => {
+        const u = new URL(reqInfo.url);
+        if (u.origin === studio.origin && u.pathname === '/api/library') {
+          return {
+            status: 200,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({
+              items: [
+                { id: 's312-img-idle', title: 'S312 Image', kind: 'image', type: 'image', source: 'local', schemeColor: '#669DF6' },
+                { id: 's312-vid-hover', title: 'S312 Video Hover', kind: 'video', type: 'video', source: 'local', mediaUrl: `${mediaOrigin}/media/s312-vid-hover`, schemeColor: '#10b981' },
+                { id: 's312-vid-press', title: 'S312 Video Press', kind: 'video', type: 'video', source: 'local', mediaUrl: `${mediaOrigin}/media/s312-vid-press`, schemeColor: '#8b5cf6' },
+              ],
+              playlists: [],
+              favorites: [],
+              hidden: [],
+            }),
+          };
+        }
+        if (u.origin === studio.origin && reqInfo.method === 'POST' && u.pathname === '/api/media/warm') {
+          let bodyObj = {};
+          try { bodyObj = JSON.parse(Buffer.isBuffer(reqInfo.postData) ? reqInfo.postData.toString('utf8') : String(reqInfo.postData || '{}')); } catch {}
+          warmUiCalls.push({ ts: Date.now(), body: bodyObj });
+          return { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify({ ok: true, warmed: true }) };
+        }
+        if (u.origin === studio.origin && reqInfo.method === 'POST' && u.pathname === '/api/wallpaper/apply') {
+          return { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify({ ok: true }) };
+        }
+        return universalHttpRouter(reqInfo);
+      };
+      const studioWarmPage = await browser.openPage({
+        url: `${studio.origin}/?token=${encodeURIComponent(SIDECAR_TEST_TOKEN)}`,
+        requestHandler: s312StudioRouter,
+      });
+      try {
+        const waitCards = Date.now() + 5000;
+        while (Date.now() < waitCards) {
+          if (await studioWarmPage.evaluate(`Boolean(document.querySelector('.prism-wall-card[data-id="s312-vid-hover"]'))`)) break;
+          await sleep(40);
+        }
+        const cardRects = await studioWarmPage.evaluate(`(() => {
+          const getPt = (id) => {
+            const r = document.querySelector('.prism-wall-card[data-id="' + id + '"]').getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          };
+          return { img: getPt('s312-img-idle'), hover: getPt('s312-vid-hover'), press: getPt('s312-vid-press') };
+        })()`);
+
+        // 1) Hover <120ms then move away -> 0 warm calls
+        await studioWarmPage.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cardRects.hover.x, y: cardRects.hover.y });
+        await sleep(45);
+        await studioWarmPage.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cardRects.img.x, y: cardRects.img.y });
+        await sleep(170);
+        assert.equal(warmUiCalls.length, 0, `Short <120ms hover + image card must not warm, saw: ${JSON.stringify(warmUiCalls)}`);
+
+        // 2) Hover >=120ms -> 1 warm call for s312-vid-hover
+        await studioWarmPage.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cardRects.hover.x, y: cardRects.hover.y });
+        await sleep(180);
+        assert.equal(warmUiCalls.length, 1, `Expected 1 warm call after 120ms hover, got: ${JSON.stringify(warmUiCalls)}`);
+        assert.equal(warmUiCalls[0].body?.id, 's312-vid-hover');
+
+        // 3) pointerdown on s312-vid-press -> immediate warm call (<80ms)
+        const tPress0 = Date.now();
+        await studioWarmPage.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cardRects.press.x, y: cardRects.press.y });
+        await studioWarmPage.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: cardRects.press.x, y: cardRects.press.y, button: 'left', clickCount: 1 });
+        const waitImmediate = Date.now() + 80;
+        while (Date.now() < waitImmediate && warmUiCalls.length < 2) {
+          await sleep(10);
+        }
+        assert.equal(warmUiCalls.length, 2, `pointerdown must trigger /api/media/warm immediately, got: ${JSON.stringify(warmUiCalls)}`);
+        assert.equal(warmUiCalls[1].body?.id, 's312-vid-press');
+        assert.ok(warmUiCalls[1].ts - tPress0 < 100, `pointerdown warm took ${warmUiCalls[1].ts - tPress0}ms`);
+      } finally {
+        await browser.closePage(studioWarmPage).catch(() => {});
+      }
+
+      // Host single-slot `warmVideoUrl` -> `consumeWarmVideo` element adoption -> `disposeWarmVideo` in Headless Chrome
+      const hubWarmPage = await browser.openPage({
+        url: `${HUB_MOCK_ORIGIN}/hub`,
+        requestHandler: universalHttpRouter,
+        initScript: `
+          window.__s312VidSeq = 0;
+          window.__s312PlayCalls = 0;
+          var origPlay = HTMLVideoElement.prototype.play;
+          HTMLVideoElement.prototype.play = function() {
+            window.__s312PlayCalls += 1;
+            return origPlay ? origPlay.apply(this, arguments) : Promise.resolve();
+          };
+          var origCreate = Document.prototype.createElement;
+          Document.prototype.createElement = function(tag) {
+            var el = origCreate.apply(this, arguments);
+            if (String(tag).toLowerCase() === 'video') {
+              el.__s312VidId = ++window.__s312VidSeq;
+              window.__s312LastCreatedVid = el;
+            }
+            return el;
+          };
+        `,
+      });
+      try {
+        await hubWarmPage.evaluate(
+          buildHostMicroBootstrap({
+            hostOrigin: studio.origin,
+            capToken: studio.hostCapToken,
+            triggerMode: 'both',
+            startupMode: 'gentle-auto',
+            skinEnabled: true,
+          }),
+        );
+        const wHostWait = Date.now() + 4000;
+        while (Date.now() < wHostWait) {
+          if (await hubWarmPage.evaluate(`Boolean(window.__agyPrism && typeof window.__agyPrism.warmVideo === 'function' && window.__agyPrism.status().wallpaperId)`)) break;
+          await sleep(30);
+        }
+        await sleep(80);
+        const stBootWarm = await studio.getState();
+        const vidPayload = buildClientSkinPayload(
+          { skinEnabled: true, paused: false, muted: true, switchTransition: 'cut' },
+          videoItem,
+          mediaOrigin,
+          { skinEnabled: true, stateRev: (stBootWarm.stateRev || 1) + 2000, stateEpoch: stBootWarm.stateEpoch },
+        );
+        const targetVideoUrl = vidPayload.activeItem.mediaUrl;
+        const warmCheck1 = await hubWarmPage.evaluate(`(() => {
+          window.__s312PlayCalls = 0;
+          window.__agyPrism.warmVideo(${JSON.stringify(targetVideoUrl)});
+          const st = window.__agyPrism.getWarmVideoState();
+          const el = window.__s312LastCreatedVid;
+          return {
+            playCalls: window.__s312PlayCalls,
+            preload: el?.preload,
+            autoplay: el?.autoplay,
+            muted: el?.muted,
+            vidId: el?.__s312VidId,
+            state: st,
+          };
+        })()`);
+        assert.equal(warmCheck1.playCalls, 0, 'warmVideoUrl must NEVER call play()');
+        assert.equal(warmCheck1.preload, 'metadata');
+        assert.equal(warmCheck1.autoplay, false);
+        assert.equal(warmCheck1.muted, true);
+        assert.ok(warmCheck1.state && warmCheck1.state.url === targetVideoUrl, `Unexpected warmVideoState: ${JSON.stringify(warmCheck1.state)}`);
+
+        // Adopt warmed element when switching to videoItem
+        await hubWarmPage.evaluate(`window.__agyPrism.applyPayload(${JSON.stringify(vidPayload)})`);
+        const adoptWait = Date.now() + 4000;
+        while (Date.now() < adoptWait) {
+          if (await hubWarmPage.evaluate(`Boolean(document.querySelector('#agy-prism-stage video'))`)) break;
+          await sleep(30);
+        }
+        const adoptResult = await hubWarmPage.evaluate(`(() => {
+          const mounted = document.querySelector('#agy-prism-stage video');
+          return {
+            mountedVidId: mounted ? mounted.__s312VidId : 0,
+            totalCreated: window.__s312VidSeq,
+            warmAfter: window.__agyPrism.getWarmVideoState(),
+          };
+        })()`);
+        assert.equal(adoptResult.mountedVidId, warmCheck1.vidId, 'consumeWarmVideo did not adopt the exact same <video> element!');
+
+        // Warm another URL then test disposeWarmVideo + skin off cleanup
+        await hubWarmPage.evaluate(`window.__agyPrism.warmVideo(${JSON.stringify(`${targetVideoUrl}?alt=1`)})`);
+        const beforeDispose = await hubWarmPage.evaluate(`({ st: window.__agyPrism.getWarmVideoState(), el: Boolean(window.__s312LastCreatedVid?.getAttribute('src')) })`);
+        assert.equal(beforeDispose.el, true);
+        await hubWarmPage.evaluate(`window.__agyPrism.disposeWarmVideo()`);
+        const afterDispose = await hubWarmPage.evaluate(`({ st: window.__agyPrism.getWarmVideoState(), hasSrc: Boolean(window.__s312LastCreatedVid?.getAttribute('src')) })`);
+        assert.equal(afterDispose.hasSrc, false, 'disposeWarmVideo must strip src from warmed <video>');
+        assert.ok(!afterDispose.st || !afterDispose.st.url, 'getWarmVideoState should clear after disposeWarmVideo');
+      } finally {
+        await browser.closePage(hubWarmPage).catch(() => {});
+      }
+
+      // ---------------------------------------------------------------------
+      // Feature 3: Scene Payload Progress + GPU Frame Cache + 64x64 Black-Frame Luma Gate
+      // ---------------------------------------------------------------------
+      const s312SceneDir = path.join(SCRATCH_ROOT, 's312-progress-scene');
+      fs.mkdirSync(s312SceneDir, { recursive: true });
+      const bigPayloadBuf = Buffer.alloc(1024 * 1024 + 64, 0x5a);
+      fs.writeFileSync(path.join(s312SceneDir, 'big.bin'), bigPayloadBuf);
+      fs.writeFileSync(path.join(s312SceneDir, 'scene.json'), '{"camera":{}}', 'utf8');
+      const s312SceneEntry = engine.mediaServer.registerEntry({
+        id: 's312-progress-scene',
+        title: 'S312 Progress Scene',
+        kind: 'scene',
+        source: 'local',
+        sceneMode: 'live',
+        _fs: {
+          projectDir: s312SceneDir,
+          sceneContainerAbs: s312SceneDir,
+          primaryAbs: null,
+          previewAbs: null,
+          slidesAbs: [],
+          hasSceneVideo: false,
+          hasSceneImage: false,
+          hasSceneAudio: false,
+          looseAudioAbs: null,
+          webEntryRel: '',
+        },
+      });
+      const s312Tok = encodeURIComponent(tokenForWallpaperId(s312SceneEntry.id));
+      engine.mediaServer.setActiveWallpaper?.(s312SceneEntry.id);
+
+      // Stream /scene-files/<tok>/big.bin in-memory (backpressure-paused on chunk 1) and verify /scene-payload-progress & /media-proxy/scene-payload-progress
+      await new Promise((resolveStream, rejectStream) => {
+        const sSock = new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+        sSock.remoteAddress = '127.0.0.1';
+        sSock.writable = true;
+        sSock.readable = true;
+        const sReq = new IncomingMessage(sSock);
+        sReq.method = 'GET';
+        sReq.url = `/scene-files/${s312Tok}/big.bin`;
+        sReq.httpVersion = '1.1';
+        sReq.httpVersionMajor = 1;
+        sReq.httpVersionMinor = 1;
+        sReq.headers = { host: '127.0.0.1:53040' };
+        const sRes = new ServerResponse(sReq);
+        let streamedBytes = 0;
+        let checkedMid = false;
+        sRes.write = function (chunk, encoding, cb) {
+          if (chunk) streamedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk), encoding || 'utf8');
+          if (typeof encoding === 'function') encoding();
+          else if (typeof cb === 'function') cb();
+          if (!checkedMid) {
+            checkedMid = true;
+            queueMicrotask(async () => {
+              try {
+                assert.equal(sRes.statusCode, 200);
+                const progMid = await invokeServerInMemory(mediaHttpServer, {
+                  method: 'GET',
+                  url: `/scene-payload-progress?token=${s312Tok}`,
+                });
+                assert.equal(progMid.status, 200);
+                assert.equal(progMid.headers['cache-control'], 'no-store');
+                const midJson = progMid.json();
+                assert.equal(midJson.ok, true);
+                assert.ok(midJson.active >= 1 || midJson.served > 0, `Expected active>=1 or served>0 mid-stream: ${JSON.stringify(midJson)}`);
+
+                const progProxy = await invokeServerInMemory(studio.server, {
+                  method: 'GET',
+                  url: `/media-proxy/scene-payload-progress?token=${s312Tok}`,
+                });
+                assert.equal(progProxy.status, 200);
+                assert.equal(progProxy.headers['cache-control'], 'no-store');
+                assert.equal(progProxy.json().ok, true);
+                sRes.emit('drain');
+              } catch (err) {
+                rejectStream(err);
+              }
+            });
+            return false;
+          }
+          return true;
+        };
+        sRes.end = function (chunk, encoding, cb) {
+          if (chunk && typeof chunk !== 'function') {
+            streamedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk), encoding || 'utf8');
+          }
+          queueMicrotask(() => {
+            try {
+              sReq.emit('close');
+              sRes.emit('finish');
+              sRes.emit('close');
+              assert.equal(sRes.statusCode, 200, `Unexpected /scene-files status ${sRes.statusCode}`);
+              assert.equal(checkedMid, true, 'Expected mid-stream progress check during chunked transfer');
+              assert.equal(streamedBytes, bigPayloadBuf.length);
+              resolveStream();
+            } catch (err) {
+              rejectStream(err);
+            }
+          });
+          if (typeof chunk === 'function') chunk();
+          else if (typeof encoding === 'function') encoding();
+          else if (typeof cb === 'function') cb();
+          return sRes;
+        };
+        sRes.on('error', rejectStream);
+        mediaHttpServer.emit('request', sReq, sRes);
+        queueMicrotask(() => sReq.push(null));
+      });
+      const progDone = (await invokeServerInMemory(studio.server, {
+        method: 'GET',
+        url: `/media-proxy/scene-payload-progress?token=${s312Tok}`,
+      })).json();
+      assert.equal(progDone.active, 0);
+      assert.ok(progDone.served >= bigPayloadBuf.length, `Expected served >= ${bigPayloadBuf.length}, got ${progDone.served}`);
+      assert.ok(progDone.completed >= 1);
+
+      // GPU Frame Cache: HEAD/GET/PUT/DELETE direct & via /media-proxy/ (while s312SceneEntry is active)
+      assert.equal((await invokeServerInMemory(mediaHttpServer, { method: 'HEAD', url: `/scene-frame/${s312Tok}` })).status, 404);
+      assert.equal((await invokeServerInMemory(studio.server, { method: 'HEAD', url: `/media-proxy/scene-frame/${s312Tok}` })).status, 404);
+
+      const putInvalid = await invokeServerInMemory(studio.server, {
+        method: 'PUT',
+        url: `/media-proxy/scene-frame-cache/${s312Tok}`,
+        headers: { 'Content-Type': 'image/png' },
+        body: Buffer.from('NOT_A_VALID_PNG_PAYLOAD'),
+      });
+      assert.equal(putInvalid.status, 415, `Expected 415 for non-PNG, got ${putInvalid.status}: ${putInvalid.text()}`);
+
+      const oversizedPng = Buffer.alloc(12 * 1024 * 1024 + 64, 0);
+      const putTooBig = await invokeServerInMemory(studio.server, {
+        method: 'PUT',
+        url: `/media-proxy/scene-frame-cache/${s312Tok}`,
+        headers: { 'Content-Type': 'image/png' },
+        body: oversizedPng,
+      });
+      assert.equal(putTooBig.status, 413, `Expected 413 for >12MiB payload, got ${putTooBig.status}`);
+
+      const png320 = createPrismArtworkPng(320, 180, 'obsidian-aurora');
+      const png160 = createPrismArtworkPng(160, 90, 'nordic-daylight');
+      const png640 = createPrismArtworkPng(640, 360, 'emerald-cyber');
+
+      const put320 = await invokeServerInMemory(studio.server, {
+        method: 'PUT',
+        url: `/media-proxy/scene-frame-cache/${s312Tok}`,
+        headers: { 'Content-Type': 'image/png' },
+        body: png320,
+      });
+      assert.equal(put320.status, 200, `Expected 200 on valid PNG PUT, got ${put320.status}: ${put320.text()}`);
+      assert.equal(put320.json().ok, true);
+
+      const headDirect = await invokeServerInMemory(mediaHttpServer, { method: 'HEAD', url: `/scene-frame/${s312Tok}` });
+      assert.equal(headDirect.status, 204);
+      assert.equal(headDirect.headers['x-we-gpu'], '1');
+      assert.equal(headDirect.headers['x-we-gpu-w'], '320');
+      assert.equal(headDirect.headers['x-we-gpu-h'], '180');
+      assert.equal(headDirect.headers['x-we-gpu-ar'], (320 / 180).toFixed(4));
+      assert.ok(headDirect.headers['etag']);
+
+      const headProxy = await invokeServerInMemory(studio.server, { method: 'HEAD', url: `/media-proxy/scene-frame/${s312Tok}` });
+      assert.equal(headProxy.status, 204);
+      assert.equal(headProxy.headers['x-we-gpu'], '1');
+      assert.equal(headProxy.headers['x-we-gpu-w'], '320');
+      assert.equal(headProxy.headers['x-we-gpu-h'], '180');
+      assert.equal(headProxy.headers['x-we-gpu-ar'], (320 / 180).toFixed(4));
+
+      const getProxy = await invokeServerInMemory(studio.server, { method: 'GET', url: `/media-proxy/scene-frame/${s312Tok}` });
+      assert.equal(getProxy.status, 200);
+      assert.equal(getProxy.headers['content-type'], 'image/png');
+      assert.ok(getProxy.body.equals(png320));
+
+      const get304 = await invokeServerInMemory(studio.server, {
+        method: 'GET',
+        url: `/media-proxy/scene-frame/${s312Tok}`,
+        headers: { 'If-None-Match': String(headProxy.headers['etag']) },
+      });
+      assert.equal(get304.status, 304);
+
+      const putSmaller = await invokeServerInMemory(studio.server, {
+        method: 'PUT',
+        url: `/media-proxy/scene-frame-cache/${s312Tok}`,
+        headers: { 'Content-Type': 'image/png' },
+        body: png160,
+      });
+      assert.equal(putSmaller.status, 409);
+      assert.equal(putSmaller.json().error, 'frame-smaller');
+
+      const putLarger = await invokeServerInMemory(studio.server, {
+        method: 'PUT',
+        url: `/media-proxy/scene-frame-cache/${s312Tok}`,
+        headers: { 'Content-Type': 'image/png' },
+        body: png640,
+      });
+      assert.equal(putLarger.status, 200);
+      const headUpgraded = await invokeServerInMemory(studio.server, { method: 'HEAD', url: `/media-proxy/scene-frame/${s312Tok}` });
+      assert.equal(headUpgraded.status, 204);
+      assert.equal(headUpgraded.headers['x-we-gpu-w'], '640');
+      assert.equal(headUpgraded.headers['x-we-gpu-h'], '360');
+
+      // Rapid-switch 503 cancellation regression: switching active wallpaper MUST cancel stale scene-live/scene-image/scene-frame/scene-frame-cache/scene-files with 503
+      engine.mediaServer.setActiveWallpaper?.(auroraItem.id);
+      assert.equal((await invokeServerInMemory(mediaHttpServer, { method: 'GET', url: `/scene-live/${s312Tok}` })).status, 503, 'Stale /scene-live/ must return 503 after switch');
+      assert.equal((await invokeServerInMemory(mediaHttpServer, { method: 'GET', url: `/scene-image/${s312Tok}` })).status, 503, 'Stale /scene-image/ must return 503 after switch');
+      assert.equal((await invokeServerInMemory(studio.server, { method: 'HEAD', url: `/media-proxy/scene-frame/${s312Tok}` })).status, 503, 'Stale HEAD /media-proxy/scene-frame/ must return 503 after switch');
+      assert.equal((await invokeServerInMemory(studio.server, { method: 'GET', url: `/media-proxy/scene-frame/${s312Tok}` })).status, 503, 'Stale GET /media-proxy/scene-frame/ must return 503 after switch');
+      assert.equal((await invokeServerInMemory(studio.server, { method: 'GET', url: `/media-proxy/scene-files/${s312Tok}/big.bin` })).status, 503, 'Stale /media-proxy/scene-files/ must return 503 after switch');
+      const stalePutRes = await invokeServerInMemory(studio.server, {
+        method: 'PUT',
+        url: `/media-proxy/scene-frame-cache/${s312Tok}`,
+        headers: { 'Content-Type': 'image/png' },
+        body: png640,
+      });
+      assert.equal(stalePutRes.status, 503, `Stale PUT /media-proxy/scene-frame-cache/ must return 503 after switch, got ${stalePutRes.status}`);
+
+      // DELETE cleanup remains allowed regardless of activeWallpaperToken; switch back to verify 404 after delete
+      const delRes = await invokeServerInMemory(studio.server, { method: 'DELETE', url: `/media-proxy/scene-frame-cache/${s312Tok}` });
+      assert.equal(delRes.status, 200);
+      engine.mediaServer.setActiveWallpaper?.(s312SceneEntry.id);
+      assert.equal((await invokeServerInMemory(mediaHttpServer, { method: 'HEAD', url: `/scene-frame/${s312Tok}` })).status, 404);
+      engine.mediaServer.setActiveWallpaper?.(auroraItem.id);
+
+      // WebWallGL scene runtime must treat 503 as silent switch-cancel (never trigger activateFallback / /scene-image/ storm)
+      const wwgl503Html = buildLiveSceneHtml(
+        { id: 's312-503-test', kind: 'scene', title: 'S312 503 Guard' },
+        { sceneLiveFps: 30 },
+        { useWebWallGL: true, token: 's312-503-test', sceneFilesBase: '../scene-files/s312-503-test', sceneImageUrl: '../scene-image/s312-503-test' },
+      );
+      assert.ok(wwgl503Html.includes('isSuperseded503Error'), 'WebWallGL runtime must guard 503 against fallback storms');
+
+      // Luma Gate (`evaluateFrameLumaGate`)
+      const isGateOk = (res) => Boolean(res && typeof res === 'object' ? res.ok : res);
+      const black64 = new Uint8ClampedArray(64 * 64 * 4);
+      for (let i = 0; i < black64.length; i += 4) black64[i + 3] = 255;
+      assert.equal(isGateOk(evaluateFrameLumaGate(black64, 64, 64, 16384, 640, 360)), false, 'Luma gate must reject pure black frame');
+
+      const vivid64 = new Uint8ClampedArray(64 * 64 * 4);
+      for (let i = 0; i < 64 * 64; i += 1) {
+        const bright = i % 2 === 0;
+        vivid64[i * 4] = bright ? 180 : 12;
+        vivid64[i * 4 + 1] = bright ? 220 : 18;
+        vivid64[i * 4 + 2] = bright ? 255 : 28;
+        vivid64[i * 4 + 3] = 255;
+      }
+      assert.equal(isGateOk(evaluateFrameLumaGate(vivid64, 64, 64, 512, 640, 360)), false, 'Luma gate must reject undersized blob');
+      assert.equal(isGateOk(evaluateFrameLumaGate(vivid64, 64, 64, 16384, 640, 360)), true, 'Luma gate must accept valid non-black frame');
+
+      // ---------------------------------------------------------------------
+      // Feature 4: Full `webwallgl` Web Shim + Vsync rAF + Strict Sandbox + CORS `*`
+      // ---------------------------------------------------------------------
+      const extractedShim = getWebWallGLWebShim();
+      assert.ok(typeof extractedShim === 'string' && extractedShim.length > 2000, 'getWebWallGLWebShim() returned empty/short shim');
+      assert.equal(/(^|[^\\])\$\{/.test(extractedShim), false, 'Extracted webwallgl shim still contains uninterpolated ${!');
+      assert.equal(typeof extractWebShim, 'function');
+      for (const sTok of ['wallpaperRegisterAudioListener', 'wallpaperRequestRandomFileForProperty', 'wallpaperPropertyListener', '__weSeedProps', '__weThrottled']) {
+        assert.ok(extractedShim.includes(sTok), `Extracted webwallgl shim missing ${sTok}`);
+      }
+
+      const seedScript = buildSeedPropsScript({ general: { properties: { speed: { value: 4 } } } }, { speed: 9 });
+      assert.ok(seedScript.includes('__weSeedProps') && seedScript.includes('9'), `Unexpected buildSeedPropsScript output: ${seedScript}`);
+
+      const injectedWeb = injectWebWallpaperHtml('<!doctype html><html><head></head><body></body></html>', {
+        baseHref: 'http://127.0.0.1/web/s312-web/',
+        seedProps: { speed: { value: 7 } },
+        fps: 24,
+      });
+      assert.ok(injectedWeb.includes('window.__agyDomTranslatorInitialized = true'));
+      assert.ok(injectedWeb.includes('__weSeedProps'));
+      assert.ok(injectedWeb.includes('wallpaperRegisterAudioListener'));
+      assert.ok(injectedWeb.includes('wallpaperRequestRandomFileForProperty'));
+      assert.ok(injectedWeb.includes('__weThrottled') || injectedWeb.includes('requestAnimationFrame'));
+
+      const s312WebDir = path.join(SCRATCH_ROOT, 's312-web-strict');
+      fs.mkdirSync(s312WebDir, { recursive: true });
+      fs.writeFileSync(path.join(s312WebDir, 'scene-data.json'), JSON.stringify({ glow: true, factor: 42 }), 'utf8');
+      fs.writeFileSync(
+        path.join(s312WebDir, 'project.json'),
+        JSON.stringify({
+          title: 'S312 Strict Sandbox Web',
+          type: 'web',
+          file: 'index.html',
+          general: { properties: { speed: { type: 'slider', value: 8 } } },
+        }),
+        'utf8',
+      );
+      const s312WebHtmlPath = path.join(s312WebDir, 'index.html');
+      fs.writeFileSync(
+        s312WebHtmlPath,
+        `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>S312 Web</title></head>
+<body style="margin:0;background:#101426;color:#fff">
+  <input id="s312-thief" value="trap" />
+  <script>
+    (async function() {
+      var seededSpeed = null;
+      var audioOk = false;
+      window.wallpaperPropertyListener = {
+        applyUserProperties: function(p) {
+          if (p && p.speed) seededSpeed = p.speed.value;
+        }
+      };
+      if (typeof window.wallpaperRegisterAudioListener === 'function') {
+        window.wallpaperRegisterAudioListener(function() {});
+        audioOk = true;
+      }
+      try { window.focus(); } catch (_) {}
+      try { document.getElementById('s312-thief').focus(); } catch (_) {}
+      var fetched = null;
+      var fetchStatus = 0;
+      try {
+        var r = await fetch('./scene-data.json');
+        fetchStatus = r.status;
+        fetched = await r.json();
+      } catch (err) {
+        fetchStatus = -1;
+      }
+      window.parent.postMessage({
+        source: 's312-web-probe',
+        origin: window.origin,
+        hasDomTranslator: Boolean(window.__agyDomTranslatorInitialized),
+        hasRandomPropApi: typeof window.wallpaperRequestRandomFileForProperty === 'function',
+        audioOk: audioOk,
+        seededSpeed: seededSpeed,
+        rafThrottled: Boolean(window.requestAnimationFrame && window.requestAnimationFrame.__weThrottled),
+        fetchStatus: fetchStatus,
+        fetchedGlow: Boolean(fetched && fetched.glow),
+      }, '*');
+    })();
+  </script>
+</body>
+</html>`,
+        'utf8',
+      );
+      const regS312Web = engine.mediaServer.registerFile('s312-web-strict', s312WebHtmlPath, 'web');
+      const s312WebTok = encodeURIComponent(tokenForWallpaperId('s312-web-strict'));
+
+      // Verify Access-Control-Allow-Origin: * directly and via /media-proxy/ (plus OPTIONS preflight)
+      const directWebCors = await invokeServerInMemory(mediaHttpServer, { method: 'GET', url: `/web/${s312WebTok}/scene-data.json` });
+      assert.equal(directWebCors.status, 200);
+      assert.equal(directWebCors.headers['access-control-allow-origin'], '*');
+      const proxyWebCors = await invokeServerInMemory(studio.server, { method: 'GET', url: `/media-proxy/web/${s312WebTok}/scene-data.json` });
+      assert.equal(proxyWebCors.status, 200);
+      assert.equal(proxyWebCors.headers['access-control-allow-origin'], '*');
+      assert.equal(proxyWebCors.headers['cross-origin-resource-policy'], 'cross-origin');
+      const proxyWebOpt = await invokeServerInMemory(studio.server, { method: 'OPTIONS', url: `/media-proxy/web/${s312WebTok}/scene-data.json` });
+      assert.ok(proxyWebOpt.status === 200 || proxyWebOpt.status === 204, `OPTIONS /media-proxy/web/... expected 200/204, got ${proxyWebOpt.status}`);
+      assert.equal(proxyWebOpt.headers['access-control-allow-origin'], '*');
+
+      const seenJsonOrigins = [];
+      const seenWebReqs = [];
+      const onS312OriginSpy = (req) => {
+        const reqPath = String(req?.url || '').split('?')[0];
+        if (reqPath.includes(s312WebTok)) {
+          seenWebReqs.push({ method: req?.method, url: req?.url, origin: req.headers?.origin || req.headers?.Origin || '' });
+        }
+        if (reqPath.endsWith(`/web/${s312WebTok}/scene-data.json`)) {
+          seenJsonOrigins.push(req.headers?.origin || req.headers?.Origin || '');
+        }
+      };
+      studio.server.on('request', onS312OriginSpy);
+      mediaHttpServer.on('request', onS312OriginSpy);
+      const s312HubSrv = http.createServer((req, res) => {
+        const reqPath = String(req.url || '/').split('?')[0];
+        if (reqPath === '/hub' || reqPath === '/workbench.html') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(buildMockAntigravityHubHtml({ initialTheme: 'dark', browserHoleActive: false }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+      });
+      await new Promise((resolve) => s312HubSrv.listen(0, '127.0.0.1', resolve));
+      const s312HubOrigin = `http://127.0.0.1:${s312HubSrv.address().port}`;
+      const hubWebPage = await browser.openPage({
+        url: `${s312HubOrigin}/hub`,
+        initScript: `
+          window.__s312WebProbes = [];
+          window.addEventListener('message', function(ev) {
+            if (ev && ev.data && ev.data.source === 's312-web-probe') {
+              window.__s312WebProbes.push(ev.data);
+            }
+          });
+        `,
+      });
+      try {
+        await hubWebPage.evaluate(
+          buildHostMicroBootstrap({
+            hostOrigin: studio.origin,
+            capToken: studio.hostCapToken,
+            triggerMode: 'both',
+            startupMode: 'gentle-auto',
+            skinEnabled: true,
+          }),
+        );
+        const wBoot = Date.now() + 4000;
+        while (Date.now() < wBoot) {
+          if (await hubWebPage.evaluate(`Boolean(window.__agyPrism && typeof window.__agyPrism.applyPayload === 'function' && window.__agyPrism.status().wallpaperId)`)) break;
+          await sleep(30);
+        }
+        await sleep(80);
+        await hubWebPage.evaluate(`document.getElementById('hub-composer-input').focus()`);
+        const stBootWeb = await studio.getState();
+        const webProxyPayload = buildClientSkinPayload(
+          { skinEnabled: true, sceneLiveFps: 30, paused: false },
+          {
+            id: 's312-web-strict',
+            kind: 'web',
+            mediaUrl: regS312Web.webUrl,
+            webUrl: regS312Web.webUrl,
+          },
+          mediaOrigin,
+          { skinEnabled: true, stateRev: (stBootWeb.stateRev || 1) + 3000, stateEpoch: stBootWeb.stateEpoch },
+        );
+        await hubWebPage.evaluate(`window.__agyPrism.applyPayload(${JSON.stringify(webProxyPayload)})`);
+        const webProbeDeadline = Date.now() + 5000;
+        while (Date.now() < webProbeDeadline) {
+          const st = await hubWebPage.evaluate(`({ ready: document.documentElement.getAttribute('data-agy-prism-wallpaper'), probes: window.__s312WebProbes.length })`);
+          if (st.ready === 'ready' && st.probes >= 1) break;
+          await sleep(40);
+        }
+        const webAudit = await hubWebPage.evaluate(`(() => {
+          const iframe = document.querySelector('#agy-prism-stage iframe');
+          return {
+            ready: document.documentElement.getAttribute('data-agy-prism-wallpaper'),
+            sandbox: iframe ? iframe.getAttribute('sandbox') : '',
+            src: iframe ? iframe.src : '',
+            status: window.__agyPrism ? window.__agyPrism.status() : null,
+            activeId: document.activeElement ? document.activeElement.id : '',
+            probe: window.__s312WebProbes[0] || null,
+          };
+        })()`);
+        assert.equal(webAudit.ready, 'ready', 'Web wallpaper failed to reach ready state on onload');
+        assert.equal(webAudit.sandbox, 'allow-scripts', `Web iframe must use strict sandbox="allow-scripts" (NO allow-same-origin), got: "${webAudit.sandbox}"`);
+        assert.equal(webAudit.activeId, 'hub-composer-input', 'Strict sandbox web wallpaper stole focus from #hub-composer-input!');
+        assert.ok(webAudit.probe, `Missing s312-web-probe postMessage from sandboxed web wallpaper: src=${webAudit.src} reqs=${JSON.stringify(seenWebReqs)} wp=${webAudit.status?.wallpaperId} kind=${webAudit.status?.kind} errs=${JSON.stringify(hubWebPage.consoleErrors)}`);
+        assert.equal(webAudit.probe.origin, 'null', `Expected opaque null origin inside strict sandbox, got: ${webAudit.probe.origin}`);
+        assert.equal(webAudit.probe.hasDomTranslator, true);
+        assert.equal(webAudit.probe.hasRandomPropApi, true);
+        assert.equal(webAudit.probe.audioOk, true);
+        assert.equal(webAudit.probe.rafThrottled, true, 'Missing vsync rAF frame-skipper (__weThrottled) inside web wallpaper');
+        assert.equal(webAudit.probe.fetchStatus, 200, 'Relative JSON fetch failed inside strict sandbox');
+        assert.equal(webAudit.probe.fetchedGlow, true);
+        assert.ok(seenJsonOrigins.includes('null'), `Expected Origin: null request on .../web/${s312WebTok}/scene-data.json, saw: ${JSON.stringify(seenJsonOrigins)}`);
+        assert.deepEqual(hubWebPage.pageExceptions, []);
+        assert.deepEqual(hubWebPage.consoleErrors, []);
+      } finally {
+        studio.server.off('request', onS312OriginSpy);
+        mediaHttpServer.off('request', onS312OriginSpy);
+        try { s312HubSrv.close(); } catch {}
+        await browser.closePage(hubWebPage).catch(() => {});
+      }
+
+      return 'S3-12 Wave 2 verified: live-guard + warmVideoUrl + progress/GPU-cache/luma + webwallgl-shim/CORS/strict-sandbox';
     });
   } finally {
     await browser.close().catch(() => {});

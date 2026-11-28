@@ -49,6 +49,7 @@ const PLUGIN_ROOT = resolve(__dirname, '..', '..');
 const INDEX_HTML_PATH = join(__dirname, 'index.html');
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+const MAX_SCENE_FRAME_BYTES = 12 * 1024 * 1024;
 const POPOUT_MODES = new Set(['visual-editor']);
 const FALLBACK_REGION_IDS = Object.freeze([
   'topbar',
@@ -1147,6 +1148,92 @@ export async function createPrismStudioServer(options = {}) {
     return lib.items.find((i) => i.id === activeId) || null;
   };
 
+  const findWallpaperItemById = async (wallpaperId) => {
+    const targetId = String(wallpaperId || '').trim();
+    if (!targetId) return null;
+    if (typeof engine.getById === 'function') {
+      const direct = await Promise.resolve(engine.getById(targetId)).catch(() => null);
+      if (direct && direct.id === targetId) return direct;
+    }
+    if (typeof engine.getItem === 'function') {
+      const direct = await Promise.resolve(engine.getItem(targetId)).catch(() => null);
+      if (direct && direct.id === targetId) return direct;
+    }
+    if (typeof engine.getActivePayload === 'function') {
+      const p = await Promise.resolve(engine.getActivePayload()).catch(() => null);
+      if (p?.activeItem?.id === targetId) return p.activeItem;
+      if (p?.item?.id === targetId) return p.item;
+    } else if (typeof engine.getActiveItem === 'function') {
+      const act = await Promise.resolve(engine.getActiveItem()).catch(() => null);
+      if (act?.id === targetId) return act;
+    }
+    const lib = await normalizeLibrary(false);
+    return lib.items.find((i) => i && i.id === targetId) || null;
+  };
+
+  const resolveWarmMediaUrls = ({ item = null, rawUrl = '', mediaOrigin = '', pluginOrigin = '' } = {}) => {
+    const mOrigin = String(mediaOrigin || '').trim().replace(/\/+$/, '');
+    const pOrigin = String(pluginOrigin || '').trim().replace(/\/+$/, '');
+    const normalizeHttpMedia = (u) => {
+      const raw = String(u || '').trim();
+      if (!raw || /[\r\n<>]/.test(raw)) return '';
+      if (/^(https?:|plugin:|data:|blob:)/i.test(raw)) return raw;
+      if (!mOrigin) return raw.startsWith('/') ? raw : '';
+      return raw.startsWith('/') ? `${mOrigin}${raw}` : `${mOrigin}/${raw}`;
+    };
+    const toProxyUrl = (httpUrl) => {
+      if (!httpUrl || !mOrigin || !pOrigin) return '';
+      const prefix = `${mOrigin}/`;
+      if (!httpUrl.startsWith(prefix)) return '';
+      const sub = httpUrl.slice(prefix.length);
+      return sub ? `${pOrigin}/media-proxy/${sub}` : '';
+    };
+
+    if (item) {
+      let mediaUrl = normalizeHttpMedia(item.mediaUrl);
+      if (!mediaUrl && item.token) {
+        mediaUrl = normalizeHttpMedia(`/media/${encodeURIComponent(String(item.token))}`);
+      }
+      if (!mediaUrl && rawUrl) {
+        mediaUrl = normalizeHttpMedia(rawUrl);
+      }
+      const explicitPlugin = String(item.pluginMediaUrl || '').trim();
+      const pluginMediaUrl = toProxyUrl(mediaUrl) || (/^plugin:\/\//i.test(explicitPlugin) ? explicitPlugin : '');
+      const url = pluginMediaUrl || mediaUrl;
+      return { url, mediaUrl, pluginMediaUrl };
+    }
+
+    const candidate = String(rawUrl || '').trim();
+    if (!candidate || /[\r\n<>]/.test(candidate) || hasRawTraversalAttempt(candidate)) {
+      return { url: '', mediaUrl: '', pluginMediaUrl: '' };
+    }
+    if (candidate.startsWith('/media-proxy/')) {
+      const pluginMediaUrl = pOrigin ? `${pOrigin}${candidate}` : candidate;
+      const sub = candidate.slice('/media-proxy/'.length);
+      const mediaUrl = mOrigin && sub ? `${mOrigin}/${sub}` : '';
+      return { url: pluginMediaUrl, mediaUrl, pluginMediaUrl };
+    }
+    if (pOrigin && candidate.startsWith(`${pOrigin}/media-proxy/`)) {
+      const sub = candidate.slice(`${pOrigin}/media-proxy/`.length);
+      const mediaUrl = mOrigin && sub ? `${mOrigin}/${sub}` : '';
+      return { url: candidate, mediaUrl, pluginMediaUrl: candidate };
+    }
+    if (/^plugin:\/\//i.test(candidate)) {
+      return { url: candidate, mediaUrl: '', pluginMediaUrl: candidate };
+    }
+    if (candidate.startsWith('/')) {
+      const mediaUrl = mOrigin ? `${mOrigin}${candidate}` : candidate;
+      const pluginMediaUrl = pOrigin ? `${pOrigin}/media-proxy${candidate}` : '';
+      return { url: pluginMediaUrl || mediaUrl, mediaUrl, pluginMediaUrl };
+    }
+    if (/^https?:\/\//i.test(candidate)) {
+      const mediaUrl = candidate;
+      const pluginMediaUrl = toProxyUrl(mediaUrl);
+      return { url: pluginMediaUrl || mediaUrl, mediaUrl, pluginMediaUrl };
+    }
+    return { url: '', mediaUrl: '', pluginMediaUrl: '' };
+  };
+
   let inspectorState = {
     active: false,
     sessionId: '',
@@ -1299,6 +1386,8 @@ export async function createPrismStudioServer(options = {}) {
 
   const studioSseClients = new Map(); // ServerResponse -> 'aux' | 'popout'
   const studioSseKeepalives = new Set();
+  const fallbackHostSseClients = new Set();
+  const fallbackHostSseKeepalives = new Set();
   let studioBroadcastScheduled = false;
   let studioBroadcastPending = false;
   let studioBroadcastForce = false;
@@ -1320,6 +1409,9 @@ export async function createPrismStudioServer(options = {}) {
     'slide',
     'slides',
     'scene-files',
+    'scene-frame',
+    'scene-frame-cache',
+    'scene-payload-progress',
   ]);
   const MAX_CONCURRENT_STREAM_PROXIES = Math.max(1, Number(options.maxConcurrentStreamProxies || 4));
   const STREAM_BACKPRESSURE_STALL_MS = Math.max(50, Number(options.streamBackpressureStallMs || 10000));
@@ -1537,11 +1629,84 @@ export async function createPrismStudioServer(options = {}) {
     }
   };
 
+  const buildFallbackHostStateEnvelope = async () => {
+    const st = await buildCanonicalState();
+    const rev = Number(st.stateRev) || 0;
+    const skinPayload = hostModule.buildClientSkinPayload(st.config, st.activeItem, st.mediaOrigin, {
+      skinEnabled: st.skinEnabled,
+      slides: st.activeItem?.slides,
+      introItem: st.introItem || null,
+      introPreviewNonce: st.introPreviewNonce || 0,
+      pluginOrigin: getPluginOrigin(),
+      stateRev: rev,
+      stateEpoch,
+    });
+    if (rev > 0 && skinPayload && typeof skinPayload === 'object' && !Number.isInteger(skinPayload.stateRev)) {
+      skinPayload.stateRev = rev;
+    }
+    return {
+      event: 'state',
+      stateRev: rev,
+      stateEpoch,
+      skinVersion: PRISM_DOM.skinVersion,
+      startupMode: st.config.startupMode,
+      skinEnabled: st.skinEnabled,
+      skinPayload,
+      data: st,
+    };
+  };
+
+  const broadcastHostSseEvent = (eventName, payload = {}) => {
+    if (cdpBridge && typeof cdpBridge.broadcastHostEvent === 'function') {
+      return cdpBridge.broadcastHostEvent(eventName, payload);
+    }
+    const safeName = String(eventName || '').replace(/[\r\n]+/g, '').trim();
+    if (!safeName || fallbackHostSseClients.size === 0) {
+      return { ok: Boolean(safeName), event: safeName, deliveredCount: 0 };
+    }
+    const frameBuf = Buffer.from(`event: ${safeName}\ndata: ${JSON.stringify(payload === undefined ? {} : payload)}\n\n`, 'utf8');
+    let deliveredCount = 0;
+    for (const clientRes of [...fallbackHostSseClients]) {
+      if (clientRes.writableEnded || clientRes.destroyed) {
+        fallbackHostSseClients.delete(clientRes);
+        continue;
+      }
+      try {
+        clientRes.write(frameBuf);
+        deliveredCount += 1;
+      } catch {
+        fallbackHostSseClients.delete(clientRes);
+      }
+    }
+    return { ok: true, event: safeName, deliveredCount };
+  };
+
   let pushScheduled = false;
   let pushPending = false;
   const pushToHost = async () => {
     void broadcastStudioState();
-    if (!cdpBridge) return;
+    if (!cdpBridge) {
+      if (fallbackHostSseClients.size > 0) {
+        try {
+          const env = await buildFallbackHostStateEnvelope();
+          const frameBuf = Buffer.from(`data: ${JSON.stringify(env)}\n\n`, 'utf8');
+          for (const clientRes of [...fallbackHostSseClients]) {
+            if (clientRes.writableEnded || clientRes.destroyed) {
+              fallbackHostSseClients.delete(clientRes);
+              continue;
+            }
+            try {
+              clientRes.write(frameBuf);
+            } catch {
+              fallbackHostSseClients.delete(clientRes);
+            }
+          }
+        } catch {
+          /* ignore fallback host sse broadcast error */
+        }
+      }
+      return;
+    }
     if (pushScheduled) {
       pushPending = true;
       return;
@@ -2278,6 +2443,22 @@ export async function createPrismStudioServer(options = {}) {
       return;
     }
 
+    if (req.method === 'OPTIONS' && pathname.startsWith('/media-proxy/')) {
+      const isFrameCacheOpt = /^\/media-proxy\/scene-frame-cache(?:\/|$)/.test(pathname);
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': isFrameCacheOpt ? 'PUT, DELETE, OPTIONS' : 'GET, HEAD, OPTIONS',
+        'Access-Control-Allow-Headers': 'Range, If-Range, If-None-Match, If-Modified-Since, Content-Type, X-Prism-Token',
+        'Access-Control-Expose-Headers':
+          'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Cache-Control, X-Prism-Mse-Mime, X-Prism-Animated-Preview, X-WE-GPU, X-WE-GPU-W, X-WE-GPU-H, X-WE-GPU-AR',
+        'Access-Control-Allow-Private-Network': 'true',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': reqOrigin,
@@ -2569,22 +2750,49 @@ export async function createPrismStudioServer(options = {}) {
         if (cdpBridge) {
           await cdpBridge.registerSseClient(req, res, isInMemory);
         } else {
-          const st = await buildCanonicalState();
-          const rev = Number(st.stateRev) || 0;
-          const skinPayload = hostModule.buildClientSkinPayload(st.config, st.activeItem, st.mediaOrigin, {
-            skinEnabled: st.skinEnabled,
-            slides: st.activeItem?.slides,
-            introItem: st.introItem || null,
-            introPreviewNonce: st.introPreviewNonce || 0,
-            pluginOrigin: getPluginOrigin(),
-            stateRev: rev,
-            stateEpoch,
-          });
-          if (rev > 0 && skinPayload && typeof skinPayload === 'object' && !Number.isInteger(skinPayload.stateRev)) {
-            skinPayload.stateRev = rev;
+          const env = await buildFallbackHostStateEnvelope();
+          const initialFrame = `retry: 2500\ndata: ${JSON.stringify(env)}\n\n`;
+          if (isInMemory) {
+            res.write(initialFrame);
+            res.end();
+          } else {
+            while (fallbackHostSseClients.size >= 8) {
+              const oldest = fallbackHostSseClients.values().next().value;
+              if (!oldest) break;
+              fallbackHostSseClients.delete(oldest);
+              try { oldest.end(); } catch { /* ignore */ }
+            }
+            fallbackHostSseClients.add(res);
+            res.write(initialFrame);
+            let ka = null;
+            let cleaned = false;
+            const cleanup = () => {
+              if (cleaned) return;
+              cleaned = true;
+              if (ka) {
+                clearInterval(ka);
+                fallbackHostSseKeepalives.delete(ka);
+                ka = null;
+              }
+              fallbackHostSseClients.delete(res);
+            };
+            ka = setInterval(() => {
+              if (res.writableEnded || res.destroyed) {
+                cleanup();
+                return;
+              }
+              try {
+                res.write(': keepalive\n\n');
+              } catch {
+                cleanup();
+              }
+            }, 15_000);
+            ka.unref?.();
+            fallbackHostSseKeepalives.add(ka);
+            req.on('close', cleanup);
+            res.on('close', cleanup);
+            res.on('error', cleanup);
           }
-          res.write(`retry: 2500\ndata: ${JSON.stringify({ event: 'state', stateRev: rev, stateEpoch, skinVersion: PRISM_DOM.skinVersion, startupMode: st.config.startupMode, skinEnabled: st.skinEnabled, skinPayload, data: st })}\n\n`);
-          res.end();
         }
         return;
       }
@@ -2595,10 +2803,61 @@ export async function createPrismStudioServer(options = {}) {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
       'Access-Control-Allow-Headers': 'Range, If-Range, If-None-Match, If-Modified-Since, Content-Type',
-      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, X-Prism-Mse-Mime, X-Prism-Animated-Preview',
+      'Access-Control-Expose-Headers':
+        'Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Cache-Control, X-Prism-Mse-Mime, X-Prism-Animated-Preview, X-WE-GPU, X-WE-GPU-W, X-WE-GPU-H, X-WE-GPU-AR',
       'Access-Control-Allow-Private-Network': 'true',
       'Cross-Origin-Resource-Policy': 'cross-origin',
     };
+    const proxyCorsCache = {
+      ...proxyCors,
+      'Access-Control-Allow-Methods': 'PUT, DELETE, OPTIONS',
+    };
+
+    const readCappedProxyBody = (request, maxBytes) =>
+      new Promise((resolveBody, rejectBody) => {
+        const chunks = [];
+        let total = 0;
+        let settled = false;
+        const onData = (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > maxBytes) {
+            settled = true;
+            request.off?.('data', onData);
+            request.off?.('end', onEnd);
+            request.off?.('error', onErr);
+            request.off?.('aborted', onAborted);
+            request.resume?.();
+            const err = new Error(`Payload exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+            err.statusCode = 413;
+            rejectBody(err);
+            return;
+          }
+          chunks.push(buf);
+        };
+        const onEnd = () => {
+          if (settled) return;
+          settled = true;
+          resolveBody(Buffer.concat(chunks));
+        };
+        const onErr = (err) => {
+          if (settled) return;
+          settled = true;
+          rejectBody(err);
+        };
+        const onAborted = () => {
+          if (settled) return;
+          settled = true;
+          const err = new Error('Request aborted');
+          err.statusCode = 499;
+          rejectBody(err);
+        };
+        request.on('data', onData);
+        request.on('end', onEnd);
+        request.on('error', onErr);
+        request.on('aborted', onAborted);
+      });
 
     const forwardToMediaServer = async ({
       upstreamPath,
@@ -2607,6 +2866,8 @@ export async function createPrismStudioServer(options = {}) {
       isStageProxy = false,
       subRoute = '',
       proxyToken = '',
+      reqBody = null,
+      responseCors = proxyCors,
     }) => {
       const passthroughKeys = [
         'content-type',
@@ -2618,6 +2879,10 @@ export async function createPrismStudioServer(options = {}) {
         'last-modified',
         'x-prism-mse-mime',
         'x-prism-animated-preview',
+        'x-we-gpu',
+        'x-we-gpu-w',
+        'x-we-gpu-h',
+        'x-we-gpu-ar',
       ];
       const isStreamingRoute = MEDIA_PROXY_STREAM_ROUTES.has(subRoute);
 
@@ -2627,18 +2892,20 @@ export async function createPrismStudioServer(options = {}) {
           method: req.method,
           url: upstreamPath,
           headers: fwdHeaders,
+          ...(reqBody && reqBody.length > 0 ? { body: reqBody } : {}),
         });
-        const outHeaders = { ...proxyCors };
+        const outHeaders = { ...responseCors };
         for (const hk of passthroughKeys) {
           if (up.headers && up.headers[hk] !== undefined) {
             outHeaders[hk] = up.headers[hk];
           }
         }
-        if (isStreamingRoute) {
+        if (isStreamingRoute || subRoute === 'scene-payload-progress') {
           outHeaders['cache-control'] = 'no-store';
         }
-        res.writeHead(up.status || up.statusCode || 200, outHeaders);
-        if (req.method === 'HEAD') res.end();
+        const upStatus = up.status || up.statusCode || 200;
+        res.writeHead(upStatus, outHeaders);
+        if (req.method === 'HEAD' || upStatus === 204 || upStatus === 304) res.end();
         else res.end(up.body);
         return;
       }
@@ -2647,7 +2914,7 @@ export async function createPrismStudioServer(options = {}) {
         ? String(engine.getMediaOrigin() || '').replace(/\/+$/, '')
         : '';
       if (!mediaOrigin) {
-        sendJson(res, 503, { ok: false, error: 'Media server unavailable' }, proxyCors);
+        sendJson(res, 503, { ok: false, error: 'Media server unavailable' }, responseCors);
         return;
       }
       if (isStreamingProxy) {
@@ -2657,7 +2924,15 @@ export async function createPrismStudioServer(options = {}) {
           oldest.abort('concurrency-cap');
         }
       }
-      if (req.destroyed || res.writableEnded || res.destroyed) return;
+      const hasPreReadBody = reqBody !== null;
+      const isClientGone = () =>
+        Boolean(
+          (hasPreReadBody ? (req.destroyed && !req.complete) : req.destroyed)
+          || res.writableEnded
+          || res.destroyed
+          || res.socket?.destroyed,
+        );
+      if (isClientGone()) return;
       const targetUrl = new URL(`${mediaOrigin}${upstreamPath}`);
       await new Promise((resolveProxy) => {
         let settled = false;
@@ -2740,12 +3015,12 @@ export async function createPrismStudioServer(options = {}) {
           },
           (upRes) => {
             activeUpRes = upRes;
-            if (settled || req.destroyed || res.writableEnded || res.destroyed) {
+            if (settled || isClientGone()) {
               try { upRes.destroy(); } catch { /* ignore */ }
               finish();
               return;
             }
-            const outHeaders = { ...proxyCors };
+            const outHeaders = { ...responseCors };
             for (const hk of passthroughKeys) {
               if (upRes.headers[hk] !== undefined) {
                 outHeaders[hk] = upRes.headers[hk];
@@ -2756,9 +3031,15 @@ export async function createPrismStudioServer(options = {}) {
               if (req.method !== 'HEAD') {
                 outHeaders.Connection = 'close';
               }
+            } else if (subRoute === 'scene-payload-progress') {
+              outHeaders['cache-control'] = 'no-store';
             }
-            res.writeHead(upRes.statusCode || 200, outHeaders);
-            if (req.method === 'HEAD') {
+            const upStatus = upRes.statusCode || 200;
+            if ((upStatus === 204 || upStatus === 304) && req.method !== 'HEAD') {
+              delete outHeaders['content-length'];
+            }
+            res.writeHead(upStatus, outHeaders);
+            if (req.method === 'HEAD' || upStatus === 204 || upStatus === 304) {
               upRes.resume();
               res.end();
               finish();
@@ -2840,7 +3121,7 @@ export async function createPrismStudioServer(options = {}) {
         req.once('aborted', () => abortUpstream(false));
         res.once('error', () => abortUpstream(false));
         req.once('close', () => {
-          if (!res.writableEnded) abortUpstream(false);
+          if (!res.writableEnded && (!hasPreReadBody || !req.complete)) abortUpstream(false);
         });
         res.once('close', () => {
           if (!res.writableEnded) abortUpstream(false);
@@ -2852,13 +3133,17 @@ export async function createPrismStudioServer(options = {}) {
             return;
           }
           if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-            sendJson(res, 502, { ok: false, error: `Media proxy upstream error: ${err?.message || String(err)}` }, proxyCors);
+            sendJson(res, 502, { ok: false, error: `Media proxy upstream error: ${err?.message || String(err)}` }, responseCors);
           } else if (!res.writableEnded && !res.destroyed) {
             try { res.end(); } catch { /* ignore */ }
           }
           finish();
         });
-        upReq.end();
+        if (reqBody && reqBody.length > 0) {
+          upReq.end(reqBody);
+        } else {
+          upReq.end();
+        }
       });
     };
 
@@ -2886,27 +3171,40 @@ export async function createPrismStudioServer(options = {}) {
 
     // ---- Secure `plugin://` Same-Origin Streaming Media Proxy (`/media-proxy/<subRoute>/*`) ----
     if (pathname.startsWith('/media-proxy/')) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, proxyCors);
-        return;
-      }
       if (hasRawTraversalAttempt(req.url || '')) {
         sendJson(res, 403, { ok: false, error: 'Forbidden: path traversal blocked' }, proxyCors);
         return;
       }
-      const proxyMatch = /^\/media-proxy\/(media|preview|slide|slides|audio|scene-video|scene-audio|scene-bg|scene-mesh|scene-mask|scene-image|video-stage|scene-live|web|scene-files|mse-fmp4)(\/.*)?$/.exec(pathname);
+      const proxyMatch = /^\/media-proxy\/(media|preview|slide|slides|audio|scene-video|scene-audio|scene-bg|scene-mesh|scene-mask|scene-image|video-stage|scene-live|web|scene-files|mse-fmp4|scene-payload-progress|scene-frame|scene-frame-cache)(\/.*)?$/.exec(pathname);
       if (!proxyMatch) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, proxyCors);
+          return;
+        }
         sendJson(res, 404, { ok: false, error: 'Unsupported media-proxy sub-route' }, proxyCors);
         return;
       }
       const [, subRoute, rest = ''] = proxyMatch;
+      const isFrameCacheRoute = subRoute === 'scene-frame-cache';
+      const responseCors = isFrameCacheRoute ? proxyCorsCache : proxyCors;
+      if (isFrameCacheRoute) {
+        if (req.method !== 'PUT' && req.method !== 'DELETE') {
+          sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, responseCors);
+          return;
+        }
+      } else if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, responseCors);
+        return;
+      }
       const upstreamPath = `/${subRoute}${rest}${urlObj.search}`;
       const rawSeg = rest.split('/').filter(Boolean)[0] || '';
-      let proxyToken = rawSeg;
-      try {
-        proxyToken = decodeURIComponent(rawSeg);
-      } catch {
-        /* keep raw token */
+      let proxyToken = rawSeg || String(urlObj.searchParams.get('token') || '');
+      if (rawSeg) {
+        try {
+          proxyToken = decodeURIComponent(rawSeg);
+        } catch {
+          /* keep raw token */
+        }
       }
       const isStreamingProxy = req.method === 'GET' && MEDIA_PROXY_STREAM_ROUTES.has(subRoute);
       const isSharedSceneAsset = subRoute === 'scene-live' && (proxyToken === 'engine' || proxyToken === 'renderer.js');
@@ -2918,9 +3216,42 @@ export async function createPrismStudioServer(options = {}) {
       if (req.headers['if-range']) fwdHeaders['if-range'] = String(req.headers['if-range']);
       if (req.headers['if-none-match']) fwdHeaders['if-none-match'] = String(req.headers['if-none-match']);
       if (req.headers['if-modified-since']) fwdHeaders['if-modified-since'] = String(req.headers['if-modified-since']);
+      if (req.headers['content-type']) fwdHeaders['content-type'] = String(req.headers['content-type']);
       const proxyOriginHeader = getPluginOrigin();
       if (proxyOriginHeader && (subRoute === 'slides' || subRoute === 'web')) {
         fwdHeaders['x-prism-proxy-base'] = `${proxyOriginHeader}/media-proxy`;
+      }
+
+      let reqBody = null;
+      if (req.method === 'PUT' && isFrameCacheRoute) {
+        const declaredLen = Number(req.headers['content-length']);
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_SCENE_FRAME_BYTES) {
+          req.resume?.();
+          sendJson(
+            res,
+            413,
+            { ok: false, error: 'frame-too-large', maxBytes: MAX_SCENE_FRAME_BYTES },
+            responseCors,
+          );
+          return;
+        }
+        try {
+          reqBody = await readCappedProxyBody(req, MAX_SCENE_FRAME_BYTES);
+        } catch (err) {
+          if (err?.statusCode === 413) {
+            sendJson(
+              res,
+              413,
+              { ok: false, error: 'frame-too-large', maxBytes: MAX_SCENE_FRAME_BYTES },
+              responseCors,
+            );
+            return;
+          }
+          if (err?.statusCode === 499) return;
+          sendJson(res, 400, { ok: false, error: err?.message || 'Invalid request body' }, responseCors);
+          return;
+        }
+        fwdHeaders['content-length'] = String(reqBody.length);
       }
 
       await forwardToMediaServer({
@@ -2930,6 +3261,8 @@ export async function createPrismStudioServer(options = {}) {
         isStageProxy,
         subRoute,
         proxyToken,
+        reqBody,
+        responseCors,
       });
       return;
     }
@@ -3716,6 +4049,54 @@ export async function createPrismStudioServer(options = {}) {
         return;
       }
 
+      if (pathname === '/api/media/warm') {
+        const reqId = typeof body?.id === 'string' ? body.id.trim() : '';
+        const reqUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+        const mediaOrigin =
+          typeof engine.getMediaOrigin === 'function'
+            ? String(engine.getMediaOrigin() || '').trim().replace(/\/+$/, '')
+            : '';
+        const pluginOrigin = getPluginOrigin();
+
+        let item = null;
+        if (reqId) {
+          item = await findWallpaperItemById(reqId);
+          const itemKind = String(item?.kind || item?.type || '').trim().toLowerCase();
+          if (!item || itemKind !== 'video') {
+            sendJson(res, 200, { ok: true, warmed: false, reason: 'not-video' });
+            return;
+          }
+        }
+
+        const resolved = resolveWarmMediaUrls({
+          item,
+          rawUrl: reqUrl,
+          mediaOrigin,
+          pluginOrigin,
+        });
+        if (!resolved.url) {
+          sendJson(res, 200, { ok: true, warmed: false, reason: 'not-video' });
+          return;
+        }
+
+        const warmPayload = {
+          ...(reqId ? { id: reqId } : item?.id ? { id: String(item.id) } : {}),
+          url: resolved.url,
+          mediaUrl: resolved.mediaUrl,
+          pluginMediaUrl: resolved.pluginMediaUrl,
+          ts: Date.now(),
+        };
+        const bc = broadcastHostSseEvent('warm', warmPayload);
+        const deliveredCount = Number(bc?.deliveredCount || 0);
+        sendJson(res, 200, {
+          ok: true,
+          warmed: true,
+          deliveredCount,
+          url: resolved.url,
+        });
+        return;
+      }
+
       if (pathname === '/api/playlist/step') {
         const direction = Number(body?.direction) === -1 ? -1 : 1;
         await withDeferredPush(
@@ -4217,6 +4598,12 @@ export async function createPrismStudioServer(options = {}) {
         try { clientRes.end(); } catch { /* ignore */ }
       }
       studioSseClients.clear();
+      for (const ka of fallbackHostSseKeepalives) clearInterval(ka);
+      fallbackHostSseKeepalives.clear();
+      for (const clientRes of fallbackHostSseClients) {
+        try { clientRes.end(); } catch { /* ignore */ }
+      }
+      fallbackHostSseClients.clear();
       if (cdpBridge) {
         await cdpBridge
           .stop({

@@ -2036,7 +2036,37 @@
     fxRaf: 0,
     lastFxFrameAt: 0,
     lastTrailAt: 0,
+    glassBackdropActive: false,
+    sceneWatch: null,
+    sceneSessionFailures: Object.create(null),
+    sceneRetryTimer: 0,
   };
+
+  var LIVE_GUARD_FPS = 15;
+  var LIVE_GUARD_HOLD_MS = 30000;
+  var LIVE_GUARD_LONG_TASK_MS = 1200;
+  var LIVE_GUARD_HEARTBEAT_LAG_MS = 500;
+  var VIDEO_WARM_TTL_MS = 20000;
+  var LIVE_FRAME_BACKFILL_DELAY_MS = 2500;
+  var SCENE_SOFT_RETRY_DELAY_MS = 20000;
+  var SCENE_SOFT_RETRY_LIMIT = 2;
+
+  var liveGuard = {
+    active: false,
+    fps: 30,
+    configuredFps: 30,
+    until: 0,
+    triggers: 0,
+    lastReason: '',
+    lastSentFrame: null,
+    lastSentActive: false,
+    lastSentFps: 0,
+    restoreTimer: 0,
+    observer: null,
+  };
+  var videoWarm = null; // { url, el, timer, createdAt }
+  var boundWarmSseRef = null;
+  var sceneMessageListenerBound = false;
 
   var domObs = null;
   var themeObs = null;
@@ -2126,12 +2156,19 @@
 
   function receive(msg) {
     if (destroyed) return false;
+    syncWarmSseBinding();
     try {
       if (typeof msg === 'string') msg = JSON.parse(msg);
     } catch (_) {
       return false;
     }
     if (!msg || typeof msg !== 'object') return false;
+    if (msg.event === 'warm') {
+      var warmData = msg.data && typeof msg.data === 'object' ? msg.data : msg;
+      var warmTarget = String(warmData.pluginMediaUrl || warmData.mediaUrl || warmData.url || '').trim();
+      if (warmTarget && state.skinEnabled) warmVideoUrl(warmTarget);
+      return true;
+    }
     if (msg.event === 'payload' || msg.event === 'skin') {
       var payloadData = msg.data && typeof msg.data === 'object' ? msg.data : {};
       if (
@@ -5601,6 +5638,7 @@
   function isActiveSceneLiveIframe() {
     var f = state.activeIframe;
     if (!f || !f.isConnected) return false;
+    if (f.__prismIsSceneLive) return true;
     var s = '';
     try {
       s = String(f.src || (typeof f.getAttribute === 'function' ? f.getAttribute('src') : '') || '');
@@ -5622,9 +5660,769 @@
         if (frames[j].contentWindow) {
           frames[j].contentWindow.postMessage({ type: 'prism-video-ctl', paused: true }, '*');
           frames[j].contentWindow.postMessage({ source: 'agy-prism-stage', type: 'pause', paused: true }, '*');
+          frames[j].contentWindow.postMessage({ source: 'agy-prism-stage', type: 'we-pause', paused: true }, '*');
         }
       } catch (_) {}
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave 2 Feature 2: Single-Slot Video Metadata Pre-Warmer (`warmVideoUrl`)
+  // ---------------------------------------------------------------------------
+  function normalizeComparableUrl(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      var base = (W.location && W.location.href) || 'http://127.0.0.1/';
+      var parsed = new W.URL(s, base);
+      parsed.hash = '';
+      return parsed.href;
+    } catch (_) {
+      return s.split('#')[0];
+    }
+  }
+
+  function sameVideoUrl(a, b) {
+    var sa = String(a || '').trim();
+    var sb = String(b || '').trim();
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    return normalizeComparableUrl(sa) === normalizeComparableUrl(sb);
+  }
+
+  function isCurrentlyPlayingVideoUrl(url) {
+    if (!url) return false;
+    var vid = state.activeVideo;
+    if (vid && vid.isConnected) {
+      if (sameVideoUrl(vid.currentSrc, url) || sameVideoUrl(vid.src, url)) return true;
+      try {
+        if (typeof vid.getAttribute === 'function' && sameVideoUrl(vid.getAttribute('src'), url)) return true;
+      } catch (_) {}
+    }
+    if (
+      state.item &&
+      resolveEffectiveKind(state.item, state.cfg) === 'video' &&
+      (state.activeVideo || state.activeVideoStageFrame)
+    ) {
+      if (
+        sameVideoUrl(state.item.pluginMediaUrl, url) ||
+        sameVideoUrl(state.item.mediaUrl, url) ||
+        sameVideoUrl(state.item.sceneVideoUrl, url)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function disposeWarmVideo() {
+    var w = videoWarm;
+    videoWarm = null;
+    if (!w) return false;
+    if (w.timer) {
+      try { clearTimeout(w.timer); } catch (_) {}
+    }
+    try {
+      if (w.el) {
+        if (typeof w.el.removeAttribute === 'function') w.el.removeAttribute('src');
+        else w.el.src = '';
+        if (typeof w.el.load === 'function') w.el.load();
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  function warmVideoUrl(url) {
+    if (destroyed) return null;
+    var u = String(url || '').trim();
+    if (!u) return null;
+    if (isCurrentlyPlayingVideoUrl(u)) return null;
+    if (videoWarm && sameVideoUrl(videoWarm.url, u)) {
+      if (videoWarm.timer) {
+        try { clearTimeout(videoWarm.timer); } catch (_) {}
+      }
+      var existingEl = videoWarm.el;
+      videoWarm.createdAt = Date.now();
+      videoWarm.timer = setTimeout(function () {
+        if (videoWarm && videoWarm.el === existingEl) disposeWarmVideo();
+      }, VIDEO_WARM_TTL_MS);
+      return existingEl;
+    }
+    disposeWarmVideo();
+    var el;
+    try {
+      el = doc.createElement('video');
+    } catch (_) {
+      return null;
+    }
+    if (!el) return null;
+    try {
+      el.preload = 'metadata';
+      el.muted = true;
+      el.defaultMuted = true;
+      el.autoplay = false;
+      el.playsInline = true;
+      if (typeof el.setAttribute === 'function') {
+        el.setAttribute('playsinline', '');
+        el.setAttribute('muted', '');
+      }
+      el.src = u;
+    } catch (_) {
+      return null;
+    }
+    var timer = setTimeout(function () {
+      if (videoWarm && videoWarm.el === el) disposeWarmVideo();
+    }, VIDEO_WARM_TTL_MS);
+    videoWarm = {
+      url: u,
+      el: el,
+      timer: timer,
+      createdAt: Date.now(),
+    };
+    return el;
+  }
+
+  function consumeWarmVideo(url) {
+    var w = videoWarm;
+    if (!w) return null;
+    if (sameVideoUrl(w.url, url)) {
+      videoWarm = null;
+      if (w.timer) {
+        try { clearTimeout(w.timer); } catch (_) {}
+      }
+      return w.el;
+    }
+    disposeWarmVideo();
+    return null;
+  }
+
+  function getWarmVideoState() {
+    if (!videoWarm || !videoWarm.el) {
+      return {
+        active: false,
+        url: '',
+        readyState: -1,
+        createdAt: 0,
+        ttlMs: VIDEO_WARM_TTL_MS,
+        preload: '',
+        autoplay: false,
+        muted: false,
+        el: null,
+      };
+    }
+    return {
+      active: true,
+      url: videoWarm.url,
+      readyState: typeof videoWarm.el.readyState === 'number' ? videoWarm.el.readyState : 0,
+      createdAt: videoWarm.createdAt,
+      ttlMs: VIDEO_WARM_TTL_MS,
+      preload: String(videoWarm.el.preload || ''),
+      autoplay: Boolean(videoWarm.el.autoplay),
+      muted: Boolean(videoWarm.el.muted),
+      el: videoWarm.el,
+    };
+  }
+
+  function onWarmSseEvent(ev) {
+    if (destroyed || !state.skinEnabled) return;
+    try {
+      var raw = ev && ev.data;
+      var msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!msg || typeof msg !== 'object') return;
+      var candidate = String(msg.pluginMediaUrl || msg.mediaUrl || msg.url || '').trim();
+      if (candidate) warmVideoUrl(candidate);
+    } catch (_) {}
+  }
+
+  function unbindWarmSse() {
+    if (boundWarmSseRef && typeof boundWarmSseRef.removeEventListener === 'function') {
+      try {
+        boundWarmSseRef.removeEventListener('warm', onWarmSseEvent);
+      } catch (_) {}
+    }
+    boundWarmSseRef = null;
+  }
+
+  function syncWarmSseBinding() {
+    if (destroyed) {
+      unbindWarmSse();
+      return;
+    }
+    var es = W.__agyPrismSse;
+    if (es === boundWarmSseRef) return;
+    unbindWarmSse();
+    if (es && typeof es.addEventListener === 'function') {
+      try {
+        es.addEventListener('warm', onWarmSseEvent);
+        boundWarmSseRef = es;
+      } catch (_) {}
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave 2 Feature 1: Live-Guard UI Pressure FPS Throttle (`prism-live-guard`)
+  // ---------------------------------------------------------------------------
+  function getConfiguredLiveFps() {
+    var cfg = state.cfg || {};
+    var raw = Number(cfg.fpsCap) > 0 ? Number(cfg.fpsCap) : (Number(cfg.sceneLiveFps) || 30);
+    return clamp(Math.round(raw), 5, 120);
+  }
+
+  function isLiveGuardGlassActive() {
+    if (destroyed || !state.skinEnabled) return false;
+    if (!state.cfg || state.cfg.glassSurfaces === false) return false;
+    var root = doc.documentElement;
+    if (root && root.getAttribute('data-prism-glass') === 'off') return false;
+    return Boolean(state.glassBackdropActive);
+  }
+
+  function isSceneLivePlaying() {
+    if (destroyed || !state.skinEnabled) return false;
+    if (!isActiveSceneLiveIframe()) return false;
+    if (doc.hidden) return false;
+    if (state.cfg && (state.cfg.paused || state.cfg.agentBusyPaused)) return false;
+    if (state.autoPaused) return false;
+    return true;
+  }
+
+  function postLiveGuardMessage(frame, fps, active) {
+    if (!frame || !frame.contentWindow) return false;
+    var effActive = Boolean(active);
+    var effFps = clamp(Math.round(Number(fps) || 30), 5, 120);
+    if (
+      liveGuard.lastSentFrame === frame &&
+      liveGuard.lastSentActive === effActive &&
+      liveGuard.lastSentFps === effFps
+    ) {
+      return false;
+    }
+    try {
+      frame.contentWindow.postMessage(
+        {
+          source: 'agy-prism-stage',
+          type: 'prism-live-guard',
+          fps: effFps,
+          active: effActive,
+        },
+        '*'
+      );
+      liveGuard.lastSentFrame = frame;
+      liveGuard.lastSentActive = effActive;
+      liveGuard.lastSentFps = effFps;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getLiveGuardState() {
+    var configured = getConfiguredLiveFps();
+    var active = Boolean(liveGuard.active && liveGuard.until > Date.now());
+    var fps = active ? Math.min(LIVE_GUARD_FPS, configured) : configured;
+    return {
+      active: active,
+      fps: fps,
+      configuredFps: configured,
+      until: active ? liveGuard.until : 0,
+      triggers: Number(liveGuard.triggers || 0),
+    };
+  }
+
+  function restoreLiveGuard(targetFrameOpt) {
+    clearTimeout(liveGuard.restoreTimer);
+    liveGuard.restoreTimer = 0;
+    var configured = getConfiguredLiveFps();
+    var wasActive = Boolean(liveGuard.active || liveGuard.lastSentActive);
+    var frame = targetFrameOpt || liveGuard.lastSentFrame || (isActiveSceneLiveIframe() ? state.activeIframe : null);
+    liveGuard.active = false;
+    liveGuard.until = 0;
+    liveGuard.configuredFps = configured;
+    liveGuard.fps = configured;
+    if (wasActive && frame && frame.contentWindow) {
+      postLiveGuardMessage(frame, configured, false);
+    }
+    liveGuard.lastSentFrame = null;
+    liveGuard.lastSentActive = false;
+    liveGuard.lastSentFps = 0;
+    return getLiveGuardState();
+  }
+
+  function syncLiveGuardState() {
+    var configured = getConfiguredLiveFps();
+    liveGuard.configuredFps = configured;
+    if (!liveGuard.active) {
+      liveGuard.fps = configured;
+      return;
+    }
+    var now = Date.now();
+    if (!isLiveGuardGlassActive() || !isSceneLivePlaying() || liveGuard.until <= now) {
+      restoreLiveGuard();
+      return;
+    }
+    var guardFps = Math.min(LIVE_GUARD_FPS, configured);
+    liveGuard.fps = guardFps;
+    postLiveGuardMessage(state.activeIframe, guardFps, true);
+  }
+
+  function reportLivePressure(reason, durationMs, opts) {
+    var r = String(reason || 'pressure');
+    var dur = durationMs !== undefined && durationMs !== null ? Number(durationMs) : NaN;
+    if (r === 'longtask' && Number.isFinite(dur) && dur < LIVE_GUARD_LONG_TASK_MS) {
+      return getLiveGuardState();
+    }
+    if ((r === 'heartbeat-lag' || r === 'heartbeat') && Number.isFinite(dur) && dur < LIVE_GUARD_HEARTBEAT_LAG_MS) {
+      return getLiveGuardState();
+    }
+    if (!isLiveGuardGlassActive() || !isSceneLivePlaying()) {
+      if (liveGuard.active) restoreLiveGuard();
+      return getLiveGuardState();
+    }
+    var configured = getConfiguredLiveFps();
+    var guardFps = Math.min(LIVE_GUARD_FPS, configured);
+    var holdMs = LIVE_GUARD_HOLD_MS;
+    if (opts && typeof opts === 'object' && Number.isFinite(Number(opts.holdMs)) && Number(opts.holdMs) > 0) {
+      holdMs = clamp(Math.round(Number(opts.holdMs)), 20, LIVE_GUARD_HOLD_MS);
+    }
+    var now = Date.now();
+    liveGuard.active = true;
+    liveGuard.configuredFps = configured;
+    liveGuard.fps = guardFps;
+    liveGuard.until = now + holdMs;
+    liveGuard.triggers += 1;
+    liveGuard.lastReason = r;
+    postLiveGuardMessage(state.activeIframe, guardFps, true);
+    clearTimeout(liveGuard.restoreTimer);
+    liveGuard.restoreTimer = setTimeout(function () {
+      liveGuard.restoreTimer = 0;
+      syncLiveGuardState();
+    }, holdMs + 16);
+    return getLiveGuardState();
+  }
+
+  function disarmLiveGuardObserver() {
+    if (liveGuard.observer) {
+      try { liveGuard.observer.disconnect(); } catch (_) {}
+      liveGuard.observer = null;
+    }
+  }
+
+  function armLiveGuardObserver() {
+    if (destroyed || liveGuard.observer || typeof W.PerformanceObserver !== 'function') return;
+    try {
+      var obs = new W.PerformanceObserver(function (list) {
+        if (destroyed || !isLiveGuardGlassActive() || !isSceneLivePlaying()) return;
+        var entries = list && typeof list.getEntries === 'function' ? list.getEntries() : [];
+        for (var i = 0; i < entries.length; i += 1) {
+          var ent = entries[i];
+          if (ent && Number(ent.duration) >= LIVE_GUARD_LONG_TASK_MS) {
+            reportLivePressure('longtask', Number(ent.duration));
+          }
+        }
+      });
+      obs.observe({ entryTypes: ['longtask'] });
+      liveGuard.observer = obs;
+    } catch (_) {
+      disarmLiveGuardObserver();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave 2 Feature 3: Dynamic Scene Budget, Payload Progress, Heartbeat & GPU Frame Backfill
+  // ---------------------------------------------------------------------------
+  function liveFirstFrameBudget(bytes) {
+    var b = Number(bytes);
+    if (!Number.isFinite(b) || b < 0) b = 0;
+    return Math.min(90000, Math.max(15000, 15000 + Math.ceil(b / (2 * 1024 * 1024)) * 1000));
+  }
+
+  function deriveSceneHelperUrls(activeSrc, item) {
+    var src = String(activeSrc || '').trim();
+    var m = /^(.*?)\/scene-live\/([^/?#]+)/i.exec(src);
+    var basePrefix = m ? String(m[1] || '').replace(/\/+$/, '') : '';
+    var token = m ? String(m[2] || '') : '';
+    if (!token && item) {
+      var m2 = /\/scene-(?:live|image|frame|files)\/([^/?#]+)/i.exec(
+        String(item.pluginSceneLiveUrl || item.sceneLiveUrl || item.sceneImageUrl || '')
+      );
+      if (m2) token = String(m2[1] || '');
+    }
+    var isPlugin = /^plugin:\/\//i.test(src);
+    var progressUrl = token && basePrefix
+      ? basePrefix + '/scene-payload-progress?token=' + token
+      : String((item && (isPlugin ? item.pluginSceneProgressUrl || item.sceneProgressUrl : item.sceneProgressUrl)) || '').trim();
+    var frameUrl = token && basePrefix
+      ? basePrefix + '/scene-frame/' + token
+      : String((item && (isPlugin ? item.pluginSceneFrameUrl || item.sceneFrameUrl : item.sceneFrameUrl)) || '').trim();
+    var cacheUrl = token && basePrefix
+      ? basePrefix + '/scene-frame-cache/' + token
+      : String((item && (isPlugin ? item.pluginSceneFrameCacheUrl || item.sceneFrameCacheUrl : item.sceneFrameCacheUrl)) || '').trim();
+    var sceneImgFallback = token && basePrefix
+      ? basePrefix + '/scene-image/' + token
+      : String((item && item.sceneImageUrl) || '').trim();
+    return {
+      token: token,
+      basePrefix: basePrefix,
+      progressUrl: progressUrl,
+      frameUrl: frameUrl,
+      cacheUrl: cacheUrl,
+      sceneImgFallback: sceneImgFallback,
+    };
+  }
+
+  function stopSceneLiveWatch(shouldRestoreGuard) {
+    var sw = state.sceneWatch;
+    state.sceneWatch = null;
+    if (sw) {
+      if (sw.watchTimer) {
+        try { clearInterval(sw.watchTimer); } catch (_) {}
+        sw.watchTimer = 0;
+      }
+      if (sw.backfillTimer) {
+        try { clearTimeout(sw.backfillTimer); } catch (_) {}
+        sw.backfillTimer = 0;
+      }
+      if (sw.progressAc) {
+        try { sw.progressAc.abort(); } catch (_) {}
+        sw.progressAc = null;
+      }
+    }
+    if (shouldRestoreGuard !== false) {
+      restoreLiveGuard(sw ? sw.iframe : null);
+    }
+    disarmLiveGuardObserver();
+  }
+
+  function clearSceneSoftRetryTimer() {
+    if (state.sceneRetryTimer) {
+      try { clearTimeout(state.sceneRetryTimer); } catch (_) {}
+      state.sceneRetryTimer = 0;
+    }
+  }
+
+  function getSceneWatchState() {
+    var sw = state.sceneWatch;
+    if (!sw) {
+      return {
+        active: false,
+        token: '',
+        firstFrame: false,
+        budgetMs: 0,
+        deadlineAt: 0,
+        lastServed: -1,
+        lastActive: 0,
+        missedBeats: 0,
+        frozenBeats: 0,
+        resumeSent: false,
+        captureFrameSent: false,
+        posterSrc: '',
+      };
+    }
+    return {
+      active: true,
+      token: sw.token,
+      firstFrame: Boolean(sw.firstFrame),
+      budgetMs: sw.budgetMs,
+      deadlineAt: sw.deadlineAt,
+      lastServed: sw.lastServed,
+      lastActive: sw.lastActive,
+      missedBeats: sw.missedBeats,
+      frozenBeats: sw.frozenBeats,
+      resumeSent: Boolean(sw.resumeSent),
+      captureFrameSent: Boolean(sw.captureFrameSent),
+      posterSrc: sw.posterSrc || '',
+    };
+  }
+
+  function scheduleSceneGpuBackfill(sw) {
+    if (!sw || sw.backfillTimer || sw.captureFrameSent || sw.internalFallback) return;
+    if (!sw.frameUrl || !sw.cacheUrl) return;
+    sw.backfillTimer = setTimeout(function () {
+      sw.backfillTimer = 0;
+      if (destroyed || state.sceneWatch !== sw || state.activeIframe !== sw.iframe) return;
+      if (!sw.iframe || !sw.iframe.isConnected || !sw.iframe.contentWindow) return;
+      if (sw.internalFallback) return;
+      try {
+        sw.iframe.contentWindow.postMessage(
+          {
+            source: 'agy-prism-stage',
+            type: 'prism-capture-frame',
+            frameUrl: sw.frameUrl,
+            cacheUrl: sw.cacheUrl,
+          },
+          '*'
+        );
+        sw.captureFrameSent = true;
+      } catch (_) {}
+    }, LIVE_FRAME_BACKFILL_DELAY_MS);
+  }
+
+  function confirmSceneFirstFrame(sw) {
+    if (!sw || sw.firstFrame || destroyed || state.sceneWatch !== sw) return;
+    sw.firstFrame = true;
+    sw.missedBeats = 0;
+    sw.frozenBeats = 0;
+    sw.resumeSent = false;
+    if (sw.itemId && state.sceneSessionFailures[sw.itemId]) {
+      delete state.sceneSessionFailures[sw.itemId];
+    }
+    clearSceneSoftRetryTimer();
+    try {
+      if (sw.iframe) sw.iframe.style.opacity = '1';
+      if (sw.posterImg) {
+        sw.posterImg.style.opacity = '0';
+      }
+    } catch (_) {}
+    if (typeof sw.onFirstFrameCommit === 'function') {
+      try { sw.onFirstFrameCommit(); } catch (_) {}
+    }
+    scheduleSceneGpuBackfill(sw);
+  }
+
+  function handleSceneSoftFailure(sw, reason) {
+    if (!sw || destroyed || state.sceneWatch !== sw) return;
+    var itemId = sw.itemId || '';
+    var prevEntry = itemId && state.sceneSessionFailures[itemId] ? state.sceneSessionFailures[itemId] : null;
+    var attempts = (prevEntry ? Number(prevEntry.attempts || 0) : 0) + 1;
+    if (itemId) {
+      state.sceneSessionFailures[itemId] = {
+        reason: String(reason || 'scene-soft-fail'),
+        attempts: attempts,
+        cooldownUntil: Date.now() + SCENE_SOFT_RETRY_DELAY_MS,
+      };
+    }
+    var failedFrame = sw.iframe;
+    var posterImg = sw.posterImg;
+    stopSceneLiveWatch(true);
+    state.degradedToPoster = true;
+    state.degradeReason = String(reason || 'scene-soft-fail');
+    if (state.activeIframe === failedFrame) {
+      state.activeIframe = null;
+    }
+    if (failedFrame) {
+      try { failedFrame.src = 'about:blank'; } catch (_) {}
+      try {
+        if (failedFrame.parentNode) failedFrame.parentNode.removeChild(failedFrame);
+      } catch (_) {}
+    }
+    if (posterImg) {
+      try { posterImg.style.opacity = '1'; } catch (_) {}
+    }
+    if (typeof sw.onSoftFallbackCommit === 'function') {
+      try { sw.onSoftFallbackCommit(); } catch (_) {}
+    }
+    if (itemId && attempts <= SCENE_SOFT_RETRY_LIMIT) {
+      clearSceneSoftRetryTimer();
+      state.sceneRetryTimer = setTimeout(function () {
+        state.sceneRetryTimer = 0;
+        if (destroyed || !state.skinEnabled || doc.hidden) return;
+        var curId = state.item && state.item.id ? String(state.item.id) : '';
+        if (curId !== itemId) return;
+        if (state.sceneSessionFailures[itemId]) {
+          state.sceneSessionFailures[itemId].cooldownUntil = 0;
+        }
+        mountStageMedia(true);
+      }, SCENE_SOFT_RETRY_DELAY_MS);
+    }
+  }
+
+  function pollScenePayloadProgress(sw) {
+    if (!sw || sw.firstFrame || sw.progressPolling || !sw.progressUrl || typeof W.fetch !== 'function') return;
+    sw.progressPolling = true;
+    var ac = typeof W.AbortController === 'function' ? new W.AbortController() : null;
+    sw.progressAc = ac;
+    W.fetch(sw.progressUrl, ac ? { cache: 'no-store', signal: ac.signal } : { cache: 'no-store' })
+      .then(function (res) {
+        if (!res || !res.ok) return null;
+        return res.json();
+      })
+      .then(function (data) {
+        sw.progressPolling = false;
+        if (sw.progressAc === ac) sw.progressAc = null;
+        if (destroyed || state.sceneWatch !== sw || sw.firstFrame) return;
+        if (!data || typeof data !== 'object' || data.ok === false) return;
+        var served = Number(data.served || 0);
+        var active = Number(data.active || 0);
+        var grew = Number.isFinite(served) && sw.lastServed >= 0 && served > sw.lastServed;
+        if (grew || (Number.isFinite(active) && active > 0)) {
+          sw.deadlineAt = Date.now() + sw.budgetMs;
+        }
+        if (Number.isFinite(served)) sw.lastServed = served;
+        if (Number.isFinite(active)) sw.lastActive = active;
+      })
+      .catch(function () {
+        sw.progressPolling = false;
+        if (sw.progressAc === ac) sw.progressAc = null;
+      });
+  }
+
+  function onSceneLiveMessage(ev) {
+    if (destroyed) return;
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object' || msg.source !== 'agy-prism-scene') return;
+    var sw = state.sceneWatch;
+    if (!sw || !sw.iframe || state.activeIframe !== sw.iframe) return;
+    if (ev.source && sw.iframe.contentWindow && ev.source !== sw.iframe.contentWindow) return;
+
+    var now = Date.now();
+    var mType = String(msg.type || '');
+    if (mType === 'ready' || mType === 'first-frame') {
+      sw.lastHeartbeatAt = now;
+      confirmSceneFirstFrame(sw);
+      return;
+    }
+    if (mType === 'fallback') {
+      sw.internalFallback = true;
+      if (sw.backfillTimer) {
+        clearTimeout(sw.backfillTimer);
+        sw.backfillTimer = 0;
+      }
+      confirmSceneFirstFrame(sw);
+      return;
+    }
+    if (mType === 'heartbeat') {
+      var shouldPause = Boolean((state.cfg && (state.cfg.paused || state.cfg.agentBusyPaused)) || state.autoPaused || doc.hidden);
+      if (!shouldPause) {
+        if (sw.lastHeartbeatAt > 0) {
+          var beatGap = now - sw.lastHeartbeatAt;
+          if (beatGap >= 1000 + LIVE_GUARD_HEARTBEAT_LAG_MS) {
+            reportLivePressure('heartbeat-lag', beatGap - 1000);
+          }
+        }
+        var msgTs = Number(msg.ts);
+        if (Number.isFinite(msgTs) && msgTs > 0) {
+          var tsLag = now - msgTs;
+          if (tsLag >= LIVE_GUARD_HEARTBEAT_LAG_MS && tsLag < 60000) {
+            reportLivePressure('heartbeat-lag', tsLag);
+          }
+        }
+      }
+      sw.lastHeartbeatAt = now;
+      sw.missedBeats = 0;
+      var frames = Number(msg.frames);
+      var fps = Number(msg.fps);
+      if (!sw.firstFrame && ((Number.isFinite(frames) && frames > 0) || (Number.isFinite(fps) && fps > 0))) {
+        confirmSceneFirstFrame(sw);
+      }
+      if (sw.firstFrame && !shouldPause) {
+        if (Number.isFinite(frames)) {
+          if (sw.lastHeartbeatFrames >= 0 && frames <= sw.lastHeartbeatFrames) {
+            sw.frozenBeats += 1;
+          } else {
+            sw.frozenBeats = 0;
+            sw.resumeSent = false;
+          }
+          sw.lastHeartbeatFrames = frames;
+        }
+        if (sw.frozenBeats >= 3 && !sw.resumeSent) {
+          sw.resumeSent = true;
+          try {
+            if (sw.iframe.contentWindow) {
+              sw.iframe.contentWindow.postMessage({ source: 'agy-prism-stage', type: 'prism-scene-resume' }, '*');
+            }
+          } catch (_) {}
+        } else if (sw.frozenBeats >= 6) {
+          handleSceneSoftFailure(sw, 'heartbeat-frozen');
+        }
+      } else {
+        sw.frozenBeats = 0;
+      }
+    }
+  }
+
+  function ensureSceneMessageListener() {
+    if (sceneMessageListenerBound) return;
+    sceneMessageListenerBound = true;
+    listen(W, 'message', onSceneLiveMessage);
+  }
+
+  function startSceneLiveWatch(opts) {
+    stopSceneLiveWatch(true);
+    ensureSceneMessageListener();
+    armLiveGuardObserver();
+    var now = Date.now();
+    var budgetMs = liveFirstFrameBudget(opts.pkgBytes || 0);
+    var sw = {
+      iframe: opts.iframe,
+      posterImg: opts.posterImg || null,
+      posterSrc: opts.posterSrc || '',
+      wrap: opts.wrap,
+      mountSeq: opts.mountSeq,
+      itemId: String(opts.itemId || ''),
+      token: String(opts.token || ''),
+      progressUrl: String(opts.progressUrl || ''),
+      frameUrl: String(opts.frameUrl || ''),
+      cacheUrl: String(opts.cacheUrl || ''),
+      onFirstFrameCommit: opts.onFirstFrameCommit || null,
+      onSoftFallbackCommit: opts.onSoftFallbackCommit || null,
+      startedAt: now,
+      budgetMs: budgetMs,
+      deadlineAt: now + budgetMs,
+      hardDeadlineAt: now + Math.max(budgetMs, 90000),
+      lastTickAt: now,
+      firstFrame: false,
+      internalFallback: false,
+      lastServed: -1,
+      lastActive: 0,
+      progressPolling: false,
+      progressAc: null,
+      lastHeartbeatAt: 0,
+      lastHeartbeatFrames: -1,
+      missedBeats: 0,
+      frozenBeats: 0,
+      resumeSent: false,
+      captureFrameSent: false,
+      backfillTimer: 0,
+      watchTimer: 0,
+    };
+    state.sceneWatch = sw;
+    sw.watchTimer = setInterval(function () {
+      if (destroyed || state.sceneWatch !== sw || !sw.iframe || !sw.iframe.isConnected || state.activeIframe !== sw.iframe) {
+        stopSceneLiveWatch(true);
+        return;
+      }
+      var tickNow = Date.now();
+      var tickGap = tickNow - (sw.lastTickAt || tickNow);
+      sw.lastTickAt = tickNow;
+      var shouldPause = Boolean((state.cfg && (state.cfg.paused || state.cfg.agentBusyPaused)) || state.autoPaused || doc.hidden);
+      syncLiveGuardState();
+      // Ignore >=15s wall-clock jumps (system sleep / resume / virtual clock jump) as non-pressure.
+      if (!shouldPause && tickGap >= 1000 + LIVE_GUARD_HEARTBEAT_LAG_MS && tickGap < 15000) {
+        reportLivePressure('heartbeat-lag', tickGap - 1000);
+      }
+
+      if (!sw.firstFrame) {
+        if (shouldPause) {
+          sw.deadlineAt = tickNow + sw.budgetMs;
+          return;
+        }
+        pollScenePayloadProgress(sw);
+        if (tickNow > sw.deadlineAt || tickNow > sw.hardDeadlineAt) {
+          handleSceneSoftFailure(sw, 'first-frame-timeout');
+        }
+        return;
+      }
+
+      if (shouldPause) {
+        sw.missedBeats = 0;
+        sw.frozenBeats = 0;
+        if (sw.lastHeartbeatAt > 0) sw.lastHeartbeatAt = tickNow;
+        return;
+      }
+      if (sw.lastHeartbeatAt > 0 && tickNow - sw.lastHeartbeatAt >= 2200) {
+        sw.missedBeats += 1;
+        if (sw.missedBeats >= 3 && !sw.resumeSent) {
+          sw.resumeSent = true;
+          try {
+            if (sw.iframe.contentWindow) {
+              sw.iframe.contentWindow.postMessage({ source: 'agy-prism-stage', type: 'prism-scene-resume' }, '*');
+            }
+          } catch (_) {}
+        } else if (sw.missedBeats >= 6) {
+          handleSceneSoftFailure(sw, 'heartbeat-stall');
+        }
+      }
+    }, 1000);
+    return sw;
   }
 
   function hasPluginProxyVideo(wrap) {
@@ -6706,14 +7504,25 @@
     }
     if (state.activeIframe && state.activeIframe.contentWindow) {
       try {
-        var targetFps = cfg.fpsCap > 0 ? cfg.fpsCap : (cfg.sceneLiveFps || 30);
+        syncLiveGuardState();
+        var targetFps = getConfiguredLiveFps();
+        var isLiveScene = isActiveSceneLiveIframe();
+        var effFps = isLiveScene && liveGuard.active && liveGuard.until > Date.now() ? liveGuard.fps : targetFps;
         var effVol = cfg.muted ? 0 : cfg.volume;
         state.activeIframe.contentWindow.postMessage(
           { source: 'agy-prism-stage', type: 'pause', paused: shouldPause },
           '*'
         );
         state.activeIframe.contentWindow.postMessage(
-          { source: 'agy-prism-stage', type: 'fps', fps: targetFps },
+          { source: 'agy-prism-stage', type: 'we-pause', paused: shouldPause },
+          '*'
+        );
+        state.activeIframe.contentWindow.postMessage(
+          { source: 'agy-prism-stage', type: 'fps', fps: effFps },
+          '*'
+        );
+        state.activeIframe.contentWindow.postMessage(
+          { source: 'agy-prism-stage', type: 'we-fps-cap', fps: effFps },
           '*'
         );
         state.activeIframe.contentWindow.postMessage(
@@ -6730,6 +7539,10 @@
             state.activeIframe.__prismLastPropsSig = propsSig;
             state.activeIframe.contentWindow.postMessage(
               { source: 'agy-prism-stage', type: 'props', props: state.item.wireProps },
+              '*'
+            );
+            state.activeIframe.contentWindow.postMessage(
+              { source: 'agy-prism-stage', type: 'we-props', props: state.item.wireProps },
               '*'
             );
           }
@@ -6924,6 +7737,44 @@
       if (!isSameMediaRemount && hasPluginProxyVideo(prevWrap)) {
         releaseWrapNetworkStreams(prevWrap);
       }
+      if (!isSameMediaRemount && prevWrap.querySelectorAll) {
+        var prevIfs = prevWrap.querySelectorAll('iframe');
+        for (var pi = 0; pi < prevIfs.length; pi += 1) {
+          var oldIf = prevIfs[pi];
+          if (!oldIf) continue;
+          var isOldSceneLive = Boolean(oldIf.__prismIsSceneLive || /\/scene-live\//i.test(String(oldIf.src || '')));
+          if (isOldSceneLive) {
+            try {
+              var prevPoster = prevWrap.querySelector('.agy-prism-scene-poster');
+              if (prevPoster && prevPoster.style && prevPoster.style.display !== 'none') {
+                prevPoster.style.opacity = '1';
+              }
+            } catch (_) {}
+            try {
+              if (oldIf.contentWindow) {
+                oldIf.contentWindow.postMessage({ source: 'agy-prism-stage', type: 'dispose' }, '*');
+              }
+            } catch (_) {}
+            try {
+              oldIf.src = 'about:blank';
+            } catch (_) {}
+          } else if (isRapidIframeSwitch) {
+            try {
+              if (oldIf.contentWindow) {
+                oldIf.contentWindow.postMessage({ source: 'agy-prism-stage', type: 'dispose' }, '*');
+              }
+            } catch (_) {}
+            try {
+              oldIf.src = 'about:blank';
+            } catch (_) {}
+          }
+        }
+      }
+    }
+    stopSceneLiveWatch(true);
+    clearSceneSoftRetryTimer();
+    if (effKind !== 'video') {
+      disposeWarmVideo();
     }
     state.activeVideo = null;
     state.activeAudio = null;
@@ -7269,7 +8120,8 @@
         var preferMseDirect = Boolean(dOpts && dOpts.preferMseDirect);
         var onMseDirectFail = dOpts && typeof dOpts.onMseDirectFail === 'function' ? dOpts.onMseDirectFail : null;
 
-        var video = doc.createElement('video');
+        var adoptedWarm = !preferMseDirect ? consumeWarmVideo(effectiveMediaUrl) : (disposeWarmVideo(), null);
+        var video = adoptedWarm || doc.createElement('video');
         video.className = 'agy-prism-media-el';
         // Always start muted & connected in DOM BEFORE setting video.src so Chromium autoplay never blocks (#31/#32).
         video.defaultMuted = true;
@@ -7700,6 +8552,14 @@
           return;
         }
 
+        if (adoptedWarm && (!isCrossSchemeLoopbackMediaUrl(effectiveMediaUrl) || video.readyState >= 1)) {
+          syncMediaPlaybackState();
+          if (video.readyState >= 2 && video.videoWidth > 0) {
+            onVideoDecoded();
+          }
+          return;
+        }
+
         attachLoopbackMediaSrc(video, effectiveMediaUrl, {
           wrap: nextWrap,
           isStale: isStaleVid,
@@ -8015,19 +8875,6 @@
     }
 
     if (effKind === 'web') {
-      var iframe = doc.createElement('iframe');
-      iframe.className = 'agy-prism-media-el';
-      iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-      iframe.setAttribute('allow', 'autoplay');
-      iframe.setAttribute('frameborder', '0');
-      iframe.setAttribute('scrolling', 'no');
-      iframe.setAttribute('tabindex', '-1');
-      var needsWebCrossfade = Boolean(validPrevWrap && cfg.switchTransition !== 'cut' && !doc.hidden);
-      nextWrap.style.opacity = needsWebCrossfade ? '0' : '0.001';
-      nextWrap.appendChild(iframe);
-      state.activeIframe = iframe;
-      state.pendingWrap = nextWrap;
-
       var effectivePluginWebUrl = pluginWebUrl || (/\/(scene-live|web)\//i.test(pluginMediaUrl) ? pluginMediaUrl : '');
       var webPluginMatch = /^plugin:\/\/[^/?#]+/i.exec(effectivePluginWebUrl);
       var webPluginOriginKey = webPluginMatch ? webPluginMatch[0].toLowerCase() : '';
@@ -8038,24 +8885,45 @@
         !(webPluginOriginKey && isPluginOriginDead(webPluginOriginKey))
       );
       var activeWebSrc = usePluginWeb ? effectivePluginWebUrl : mediaUrl;
+      var isSceneLive = Boolean(
+        (item && String(item.kind || '').toLowerCase() === 'scene') ||
+        /\/scene-live\//i.test(String(activeWebSrc || '')) ||
+        /\/scene-live\//i.test(String(mediaUrl || '')) ||
+        /\/scene-live\//i.test(String(effectivePluginWebUrl || ''))
+      );
       var webFellBack = false;
 
+      var iframe = doc.createElement('iframe');
+      iframe.className = 'agy-prism-media-el';
+      // Strict `sandbox="allow-scripts"` (NO `allow-same-origin`) for third-party Web wallpapers;
+      // trusted WebWallGL live scene runtime (`/scene-live/`) keeps same-origin for scene-files & frame cache.
+      iframe.setAttribute('sandbox', isSceneLive ? 'allow-scripts allow-same-origin' : 'allow-scripts');
+      iframe.setAttribute('allow', 'autoplay');
+      iframe.setAttribute('frameborder', '0');
+      iframe.setAttribute('scrolling', 'no');
+      iframe.setAttribute('tabindex', '-1');
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.style.pointerEvents = 'none';
+      if (isSceneLive) {
+        iframe.__prismIsSceneLive = true;
+        iframe.style.zIndex = '2';
+        iframe.style.opacity = '0';
+        iframe.style.transition = 'opacity 260ms ease';
+      }
+
+      var needsWebCrossfade = Boolean(validPrevWrap && cfg.switchTransition !== 'cut' && !doc.hidden);
+      nextWrap.style.opacity = needsWebCrossfade ? '0' : '0.001';
+
+      var scenePosterImg = null;
+      var scenePosterCandidates = [];
+      var scenePosterLoaded = false;
+      var sceneHelpers = isSceneLive ? deriveSceneHelperUrls(activeWebSrc, item) : null;
+      var sceneWrapCommitted = false;
       var settledWeb = false;
-      var onWebLoaded = function () {
-        if (settledWeb) return;
-        settledWeb = true;
-        clearTimeout(state.pendingMediaTimer);
-        state.pendingMediaTimer = 0;
-        if (destroyed || mountSeq !== state.mediaMountSeq || state.activeIframe !== iframe) {
-          disposeWrap(nextWrap);
-          return;
-        }
-        if (usePluginWeb && !webFellBack && webPluginOriginKey) {
-          state.alivePluginOrigins[webPluginOriginKey] = true;
-          delete state.deadPluginOrigins[webPluginOriginKey];
-        }
+      var commitSceneWrapOnce = function () {
+        if (sceneWrapCommitted || destroyed || mountSeq !== state.mediaMountSeq) return;
+        sceneWrapCommitted = true;
         if (!needsWebCrossfade) nextWrap.style.opacity = '';
-        iframe.__prismLastPropsSig = '';
         commitMount();
         if (shouldExtractAccent(item, state.cfg) && item && item.thumbUrl) {
           extractAccent(item.thumbUrl, item.id).then(function (acc) {
@@ -8066,6 +8934,129 @@
           });
         }
       };
+
+      if (isSceneLive && sceneHelpers) {
+        var pushPosterCand = function (u) {
+          var s = String(u || '').trim();
+          if (s && scenePosterCandidates.indexOf(s) < 0) scenePosterCandidates.push(s);
+        };
+        pushPosterCand(sceneHelpers.frameUrl);
+        if (item) {
+          pushPosterCand(item.pluginThumbUrl || item.thumbUrl);
+        }
+        pushPosterCand(sceneHelpers.sceneImgFallback);
+        if (item) {
+          pushPosterCand(item.sceneImageUrl);
+          pushPosterCand(item.pluginSceneBgUrl || item.sceneBgUrl);
+        }
+        if (scenePosterCandidates.length > 0) {
+          scenePosterImg = doc.createElement('img');
+          scenePosterImg.className = 'agy-prism-media-el agy-prism-scene-poster';
+          scenePosterImg.alt = '';
+          scenePosterImg.decoding = 'async';
+          scenePosterImg.setAttribute('aria-hidden', 'true');
+          scenePosterImg.style.pointerEvents = 'none';
+          scenePosterImg.style.zIndex = '1';
+          scenePosterImg.style.opacity = '1';
+          scenePosterImg.style.transition = 'opacity 260ms ease';
+          nextWrap.appendChild(scenePosterImg);
+
+          var posterCandIdx = 0;
+          var tryNextScenePoster = function () {
+            if (destroyed || mountSeq !== state.mediaMountSeq) return;
+            if (posterCandIdx >= scenePosterCandidates.length) {
+              scenePosterImg.style.display = 'none';
+              if (state.sceneWatch && state.sceneWatch.iframe === iframe) {
+                state.sceneWatch.posterSrc = '';
+              }
+              if (settledWeb && !sceneWrapCommitted) {
+                iframe.style.opacity = '1';
+                commitSceneWrapOnce();
+              }
+              return;
+            }
+            var candUrl = scenePosterCandidates[posterCandIdx++];
+            if (state.sceneWatch && state.sceneWatch.iframe === iframe) {
+              state.sceneWatch.posterSrc = candUrl;
+            }
+            attachStageImageSrc(
+              scenePosterImg,
+              candUrl,
+              /^plugin:\/\//i.test(candUrl) ? candUrl : '',
+              nextWrap,
+              function () {
+                tryNextScenePoster();
+              }
+            );
+          };
+          scenePosterImg.onload = function () {
+            if (destroyed || mountSeq !== state.mediaMountSeq) return;
+            if (typeof scenePosterImg.naturalWidth === 'number' && !(scenePosterImg.naturalWidth > 0)) {
+              tryNextScenePoster();
+              return;
+            }
+            scenePosterLoaded = true;
+            commitSceneWrapOnce();
+          };
+          tryNextScenePoster();
+        }
+      }
+
+      nextWrap.appendChild(iframe);
+      state.activeIframe = iframe;
+      state.pendingWrap = nextWrap;
+
+      var sceneBytes = isSceneLive
+        ? Number((item && (item.pkgBytes || item.scenePayloadBytes || item.scenePkgBytes || item.fileSize)) || 0)
+        : 0;
+      var initialLoadBudgetMs = isSceneLive ? liveFirstFrameBudget(sceneBytes) : 6000;
+
+      var onWebLoaded = function () {
+        if (settledWeb) return;
+        var curSrc = '';
+        try {
+          curSrc = String(
+            (typeof iframe.getAttribute === 'function' ? iframe.getAttribute('src') : '') || iframe.src || ''
+          ).trim();
+        } catch (_) {}
+        if (!curSrc || curSrc === 'about:blank') return;
+        settledWeb = true;
+        try {
+          iframe.removeEventListener('load', onWebLoaded);
+        } catch (_) {}
+        clearTimeout(state.pendingMediaTimer);
+        state.pendingMediaTimer = 0;
+        if (destroyed || mountSeq !== state.mediaMountSeq || state.activeIframe !== iframe) {
+          disposeWrap(nextWrap);
+          return;
+        }
+        if (usePluginWeb && !webFellBack && webPluginOriginKey) {
+          state.alivePluginOrigins[webPluginOriginKey] = true;
+          delete state.deadPluginOrigins[webPluginOriginKey];
+        }
+        iframe.__prismLastPropsSig = '';
+        if (isSceneLive) {
+          syncMediaPlaybackState();
+          if (!scenePosterImg || scenePosterImg.style.display === 'none') {
+            iframe.style.opacity = '1';
+            commitSceneWrapOnce();
+          } else if (scenePosterLoaded) {
+            commitSceneWrapOnce();
+          }
+          return;
+        }
+        if (!needsWebCrossfade) nextWrap.style.opacity = '';
+        commitMount();
+        if (shouldExtractAccent(item, state.cfg) && item && item.thumbUrl) {
+          extractAccent(item.thumbUrl, item.id).then(function (acc) {
+            if (acc && !destroyed) {
+              state.cfg.extractedAccent = acc;
+              refreshSkinStyles();
+            }
+          });
+        }
+      };
+
       var fallbackOrFailWeb = function (isTimeout) {
         if (settledWeb) return;
         if (usePluginWeb && !webFellBack && mediaUrl && mediaUrl !== effectivePluginWebUrl) {
@@ -8074,24 +9065,59 @@
           clearTimeout(state.pendingMediaTimer);
           state.pendingMediaTimer = setTimeout(function () {
             fallbackOrFailWeb(true);
-          }, 6000);
+          }, initialLoadBudgetMs);
           activeWebSrc = mediaUrl;
+          if (isSceneLive) {
+            sceneHelpers = deriveSceneHelperUrls(activeWebSrc, item);
+            if (state.sceneWatch && state.sceneWatch.iframe === iframe) {
+              state.sceneWatch.token = sceneHelpers.token;
+              state.sceneWatch.progressUrl = sceneHelpers.progressUrl;
+              state.sceneWatch.frameUrl = sceneHelpers.frameUrl;
+              state.sceneWatch.cacheUrl = sceneHelpers.cacheUrl;
+            }
+          }
           iframe.src = mediaUrl;
           return;
         }
         settledWeb = true;
+        if (isSceneLive && state.sceneWatch && state.sceneWatch.iframe === iframe) {
+          handleSceneSoftFailure(state.sceneWatch, isTimeout ? 'scene-shell-timeout' : 'scene-shell-error');
+          return;
+        }
         failMount();
       };
 
-      iframe.addEventListener('load', onWebLoaded, { once: true });
+      if (isSceneLive && sceneHelpers) {
+        startSceneLiveWatch({
+          iframe: iframe,
+          posterImg: scenePosterImg,
+          posterSrc: scenePosterCandidates.length ? scenePosterCandidates[0] : '',
+          wrap: nextWrap,
+          mountSeq: mountSeq,
+          itemId: item && item.id ? String(item.id) : '',
+          token: sceneHelpers.token,
+          progressUrl: sceneHelpers.progressUrl,
+          frameUrl: sceneHelpers.frameUrl,
+          cacheUrl: sceneHelpers.cacheUrl,
+          pkgBytes: sceneBytes,
+          onFirstFrameCommit: commitSceneWrapOnce,
+          onSoftFallbackCommit: function () {
+            if (scenePosterLoaded) commitSceneWrapOnce();
+            else if (!sceneWrapCommitted) failMount();
+          },
+        });
+      }
+
+      iframe.addEventListener('load', onWebLoaded);
       iframe.addEventListener('error', function () {
         fallbackOrFailWeb(false);
       });
       state.pendingMediaTimer = setTimeout(function () {
         fallbackOrFailWeb(true);
-      }, 6000);
-      stage.insertBefore(nextWrap, stageAnchor || null);
+      }, initialLoadBudgetMs);
+      // Set `iframe.src` BEFORE inserting into DOM so Chromium does not fire a spurious initial `about:blank` load event.
       iframe.src = activeWebSrc;
+      stage.insertBefore(nextWrap, stageAnchor || null);
     }
   }
 
@@ -10456,6 +11482,21 @@
     }
 
     var tok = computeSkinTokens(state.cfg);
+    var hasActiveBackdrop = false;
+    if (state.skinEnabled && state.cfg && state.cfg.glassSurfaces !== false && tok && tok.vars) {
+      for (var bvk in tok.vars) {
+        if (
+          Object.prototype.hasOwnProperty.call(tok.vars, bvk) &&
+          bvk.indexOf('-backdrop') > 0 &&
+          typeof tok.vars[bvk] === 'string' &&
+          tok.vars[bvk].indexOf('blur(') >= 0
+        ) {
+          hasActiveBackdrop = true;
+          break;
+        }
+      }
+    }
+    state.glassBackdropActive = hasActiveBackdrop;
     var typo = tok.regionTypo || {};
     var typoFields = ['fg', 'ff', 'fs'];
     for (var ri = 0; ri < REGION_IDS.length; ri += 1) {
@@ -10566,6 +11607,7 @@
     }
     syncSidecarIframes(state.cfg, tok);
     if (state.activeVideoStageFrame) sendVideoStageControl();
+    syncLiveGuardState();
   }
 
   function clearWcoConfirmTimers() {
@@ -11107,7 +12149,9 @@
     } else if (kind === 'web' && (item.pluginWebUrl || item.webUrl)) {
       var iframe = doc.createElement('iframe');
       iframe.src = String(item.pluginWebUrl || item.webUrl);
-      iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      iframe.setAttribute('sandbox', 'allow-scripts');
+      iframe.setAttribute('tabindex', '-1');
+      iframe.setAttribute('aria-hidden', 'true');
       iframe.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;background:#050507;pointer-events:none;';
       wrap.appendChild(iframe);
       armProgressAndTimer(effectiveDurMs);
@@ -11115,6 +12159,8 @@
       var sFrame = doc.createElement('iframe');
       sFrame.src = String(item.pluginSceneLiveUrl || item.sceneLiveUrl);
       sFrame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      sFrame.setAttribute('tabindex', '-1');
+      sFrame.setAttribute('aria-hidden', 'true');
       sFrame.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;background:#050507;pointer-events:none;';
       wrap.appendChild(sFrame);
       armProgressAndTimer(effectiveDurMs);
@@ -11233,6 +12279,10 @@
     state.fxCtxRef = null;
     state.appliedTypoAttrs = Object.create(null);
     clearWcoGeometryListener();
+    stopSceneLiveWatch(true);
+    clearSceneSoftRetryTimer();
+    disposeWarmVideo();
+    state.glassBackdropActive = false;
     if (state.pendingWrap) {
       disposeWrap(state.pendingWrap);
       state.pendingWrap = null;
@@ -11465,6 +12515,7 @@
 
   function applyPayload(payload) {
     if (destroyed) return status();
+    syncWarmSseBinding();
     var p = payload && typeof payload === 'object' ? payload : {};
     if (!shouldAcceptStateRev(p.stateRev, p.stateEpoch || p.mediaOrigin || W.__agyPrismCapToken || '')) {
       return status();
@@ -11537,6 +12588,14 @@
         pluginWebUrl: p.source.pluginWebUrl || '',
         pluginSceneLiveUrl: p.source.pluginSceneLiveUrl || '',
         sceneImageUrl: p.source.sceneImageUrl || '',
+        sceneProgressUrl: p.source.sceneProgressUrl || '',
+        sceneFrameUrl: p.source.sceneFrameUrl || '',
+        sceneFrameCacheUrl: p.source.sceneFrameCacheUrl || '',
+        pluginSceneProgressUrl: p.source.pluginSceneProgressUrl || '',
+        pluginSceneFrameUrl: p.source.pluginSceneFrameUrl || '',
+        pluginSceneFrameCacheUrl: p.source.pluginSceneFrameCacheUrl || '',
+        pkgBytes: Number(p.source.pkgBytes || p.source.scenePayloadBytes || p.source.scenePkgBytes || 0),
+        scenePayloadBytes: Number(p.source.scenePayloadBytes || p.source.pkgBytes || p.source.scenePkgBytes || 0),
         webUrl: p.source.webUrl || '',
         schemeColor: p.source.schemeColor || '',
         wireProps: p.source.wireProps || null,
@@ -11886,6 +12945,7 @@
 
   function heal() {
     if (destroyed || !state.skinEnabled) return status();
+    syncWarmSseBinding();
     if (doc.body) {
       if (!doc.getElementById(STYLE_ID)) refreshSkinStyles();
       if (!doc.getElementById(STAGE_ID)) {
@@ -12019,6 +13079,10 @@
     if (destroyed) return { installed: false };
     destroyed = true;
     state.skinEnabled = false;
+    unbindWarmSse();
+    disposeWarmVideo();
+    stopSceneLiveWatch(true);
+    clearSceneSoftRetryTimer();
     clearLifecycleTimers();
     syncPointerHooks();
     clearRootWatchdogTimers();
@@ -12066,6 +13130,8 @@
   setupLifecycleMonitors();
   setupPointerHooks();
   installContextMeterOverlayGuard();
+  ensureSceneMessageListener();
+  syncWarmSseBinding();
 
   var api = {
     version: VERSION,
@@ -12077,6 +13143,14 @@
     stepSlideshow: stepSlideshow,
     setPaused: setPaused,
     syncBrowserHoles: syncBrowserHoleCutout,
+    getLiveGuardState: getLiveGuardState,
+    reportLivePressure: reportLivePressure,
+    warmVideo: warmVideoUrl,
+    disposeWarmVideo: disposeWarmVideo,
+    getWarmVideoState: getWarmVideoState,
+    liveFirstFrameBudget: liveFirstFrameBudget,
+    getSceneWatchState: getSceneWatchState,
+    syncWarmSseBinding: syncWarmSseBinding,
     previewIntro: function () {
       return playIntroOverlay(state.introItem, state.cfg, { isPreview: true });
     },
