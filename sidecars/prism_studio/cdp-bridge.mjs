@@ -2049,6 +2049,10 @@ export function createPassiveCdpBridge({
     const stats = st.stats || {};
     const updateStatus = st.updateStatus || null;
     const updateSummary = st.updateSummary || null;
+    const introItemKey = st.introItem
+      ? `${st.introItem.id || ''}|${st.introItem.mediaUrl || ''}|${st.introItem.title || ''}`
+      : '';
+    const introNonceVal = Number(st.introPreviewNonce || 0);
     if (
       stateRev > 0 &&
       cachedEnvEntry &&
@@ -2065,6 +2069,8 @@ export function createPassiveCdpBridge({
       cachedEnvEntry.canaryTargetId === canaryStatus.windowTargetId &&
       cachedEnvEntry.configRef === st.config &&
       cachedEnvEntry.itemRef === st.activeItem &&
+      cachedEnvEntry.introItemKey === introItemKey &&
+      cachedEnvEntry.introPreviewNonce === introNonceVal &&
       cachedEnvEntry.presetsRef === st.presets &&
       cachedEnvEntry.statsRef === st.stats &&
       cachedEnvEntry.mediaOrigin === mediaOrigin &&
@@ -2078,6 +2084,8 @@ export function createPassiveCdpBridge({
       ? hostScripts.buildClientSkinPayload(st.config, st.activeItem, st.mediaOrigin, {
           skinEnabled,
           slides: st.activeItem?.slides,
+          introItem: st.introItem || null,
+          introPreviewNonce: st.introPreviewNonce || 0,
           pluginOrigin,
           stateRev,
           ...(resolvedEpoch ? { stateEpoch: resolvedEpoch } : {}),
@@ -2137,6 +2145,8 @@ export function createPassiveCdpBridge({
       canaryTargetId: canaryStatus.windowTargetId,
       configRef: st.config,
       itemRef: st.activeItem,
+      introItemKey,
+      introPreviewNonce: introNonceVal,
       presetsRef: st.presets,
       statsRef: st.stats,
       mediaOrigin,
